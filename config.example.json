@@ -4,10 +4,11 @@
   "admin_port": 8768,
   "public_url": "",
   "bearer_token": "REPLACE_WITH_LONG_RANDOM_TOKEN",
-  "default_root": "d:\\Google\\Workspace",
+  "default_root": "D:\\Google\\Gemini_Web",
   "allowed_roots": [
-    "d:\\Google\\Workspace"
+    "D:\\Google\\Gemini_Web"
   ],
+  "read_only_mode": false,
   "rg_path": "",
   "cloudflare_tunnel_token": "",
   "max_sync_timeout_sec": 45,

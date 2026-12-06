@@ -114,16 +114,18 @@ def api_status(_: Request) -> JSONResponse:
         "cloudflared_online": len(pids["cloudflared_pids"]) > 0,
         "cloudflared_pids": pids["cloudflared_pids"],
         "autostart_enabled": _check_autostart(),
+        "read_only_mode": bool(cfg.get("read_only_mode", False)),
         "endpoint_url": endpoint,
         "config": {
             "bind_host": host,
             "bind_port": port,
             "public_url": public_url,
-            "bearer_token": str(cfg.get("bearer_token", "")),
+            "bearer_token": bearer_token,
             "cloudflare_tunnel_token": cf_token,
             "default_root": str(cfg.get("default_root", "")),
             "allowed_roots": cfg.get("allowed_roots", []),
             "max_sync_timeout_sec": int(cfg.get("max_sync_timeout_sec", 45)),
+            "read_only_mode": bool(cfg.get("read_only_mode", False)),
         },
     })
 
@@ -146,9 +148,12 @@ async def api_config(request: Request) -> JSONResponse:
             cfg["allowed_roots"] = roots
     if "max_sync_timeout_sec" in body:
         cfg["max_sync_timeout_sec"] = max(5, min(int(body["max_sync_timeout_sec"]), 60))
+    if "read_only_mode" in body:
+        cfg["read_only_mode"] = bool(body["read_only_mode"])
 
     _write_cfg(cfg)
-    return JSONResponse({"ok": True, "message": "配置已保存，如修改了 Token 或白名单请点击“重启服务”使其生效。"})
+    msg = "只读模式已实时生效（无需重启）。" if list(body.keys()) == ["read_only_mode"] else "配置已保存，如修改了 Token 或白名单请点击“重启服务”使其生效。"
+    return JSONResponse({"ok": True, "message": msg})
 
 
 async def api_action(request: Request) -> JSONResponse:
@@ -266,6 +271,13 @@ DASHBOARD_HTML = """<!doctype html>
         <button id="autoBtn" onclick="toggleAutostart()">切换</button>
       </div>
     </div>
+    <div class="card">
+      <h2>远程权限模式（热生效）</h2>
+      <div class="row" style="justify-content:space-between;">
+        <div class="badge"><span id="roDot" class="dot ok"></span><span id="roText">检测中...</span></div>
+        <button id="roBtn" onclick="toggleReadOnly()">切换</button>
+      </div>
+    </div>
   </div>
 
   <div class="card">
@@ -329,6 +341,7 @@ DASHBOARD_HTML = """<!doctype html>
 <script>
 let currentLog = 'audit';
 let autostartOn = false;
+let readOnlyOn = false;
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -363,6 +376,11 @@ async function refreshStatus() {
   document.getElementById('autoDot').className = 'dot ' + (autostartOn ? 'ok' : 'warn');
   document.getElementById('autoText').textContent = autostartOn ? '已开启登录自启' : '未开启';
   document.getElementById('autoBtn').textContent = autostartOn ? '取消自启' : '开启自启';
+
+  readOnlyOn = !!d.read_only_mode;
+  document.getElementById('roDot').className = 'dot ' + (readOnlyOn ? 'warn' : 'ok');
+  document.getElementById('roText').textContent = readOnlyOn ? '只读锁定 (禁止写入/执行)' : '完整模式 (读写+执行)';
+  document.getElementById('roBtn').textContent = readOnlyOn ? '恢复完整模式' : '切为只读锁定';
 
   document.getElementById('endpointUrl').value = d.endpoint_url;
   document.getElementById('bearerToken').value = d.config.bearer_token;
@@ -415,6 +433,17 @@ async function toggleAutostart() {
   await doAction(autostartOn ? 'disable_autostart' : 'enable_autostart');
 }
 
+async function toggleReadOnly() {
+  const r = await fetch('/api/config', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({read_only_mode: !readOnlyOn}),
+  });
+  const d = await r.json();
+  toast(d.message);
+  await refreshStatus();
+}
+
 async function loadLogs(src) {
   currentLog = src || currentLog;
   const r = await fetch('/api/logs?source=' + encodeURIComponent(currentLog));
@@ -437,7 +466,7 @@ async def index(_: Request) -> HTMLResponse:
     return HTMLResponse(DASHBOARD_HTML)
 
 
-app = Starlette(
+_starlette_app = Starlette(
     routes=[
         Route("/", index),
         Route("/api/status", api_status),
@@ -447,6 +476,36 @@ app = Starlette(
     ]
 )
 
+_ADMIN_PORT = int(_read_cfg().get("admin_port", 8768))
+_ALLOWED_HOSTS = {f"127.0.0.1:{_ADMIN_PORT}", f"localhost:{_ADMIN_PORT}"}
+_ALLOWED_ORIGINS = {f"http://127.0.0.1:{_ADMIN_PORT}", f"http://localhost:{_ADMIN_PORT}"}
+
+
+async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    """CSRF & DNS-rebinding guard: only allow local loopback Host and same-origin POST."""
+    if scope["type"] == "http":
+        headers = dict(scope.get("headers", []))
+        host = headers.get(b"host", b"").decode("latin-1").strip().lower()
+        if host not in _ALLOWED_HOSTS:
+            resp = JSONResponse({"error": "Forbidden host"}, status_code=403)
+            await resp(scope, receive, send)
+            return
+
+        if scope.get("method", "GET").upper() not in ("GET", "HEAD", "OPTIONS"):
+            origin = headers.get(b"origin", b"").decode("latin-1").strip().lower()
+            referer = headers.get(b"referer", b"").decode("latin-1").strip().lower()
+            if origin and origin not in _ALLOWED_ORIGINS:
+                resp = JSONResponse({"error": "Forbidden cross-origin request"}, status_code=403)
+                await resp(scope, receive, send)
+                return
+            if referer and not any(referer.startswith(o) for o in _ALLOWED_ORIGINS):
+                resp = JSONResponse({"error": "Forbidden cross-site referer"}, status_code=403)
+                await resp(scope, receive, send)
+                return
+
+    await _starlette_app(scope, receive, send)
+
+
 if __name__ == "__main__":
     if sys.stdout is None or sys.stderr is None:
         _adm_log = (LOG_DIR / "admin.log").open("a", encoding="utf-8", buffering=1)
@@ -454,6 +513,4 @@ if __name__ == "__main__":
             sys.stdout = _adm_log
         if sys.stderr is None:
             sys.stderr = _adm_log
-    cfg = _read_cfg()
-    admin_port = int(cfg.get("admin_port", 8768))
-    uvicorn.run(app, host="127.0.0.1", port=admin_port, log_level="warning", log_config=None)
+    uvicorn.run(app, host="127.0.0.1", port=_ADMIN_PORT, log_level="warning", log_config=None)

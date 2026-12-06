@@ -1,4 +1,4 @@
-"""WinControl_MCP: Lightweight Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.1.0: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -43,9 +43,16 @@ CFG = _load_config()
 BIND_HOST: str = str(CFG.get("bind_host", "127.0.0.1"))
 BIND_PORT: int = int(CFG.get("bind_port", 8767))
 BEARER_TOKEN: str = str(CFG.get("bearer_token", ""))
-DEFAULT_ROOT: Path = Path(CFG.get("default_root", r"d:\Google\Workspace")).resolve()
+CF_TUNNEL_TOKEN: str = str(CFG.get("cloudflare_tunnel_token", ""))
+DEFAULT_ROOT: Path = Path(CFG.get("default_root", r"D:\Google\Gemini_Web")).resolve()
 ALLOWED_ROOTS: list[Path] = [Path(p).resolve() for p in CFG.get("allowed_roots", [str(DEFAULT_ROOT)])]
-RG_PATH: str = str(CFG.get("rg_path", "")).strip() or (shutil.which("rg") or "")
+
+_BUNDLED_RG = BASE_DIR / "bin" / "rg.exe"
+RG_PATH: str = (
+    str(_BUNDLED_RG)
+    if _BUNDLED_RG.is_file()
+    else (str(CFG.get("rg_path", "")).strip() or (shutil.which("rg") or ""))
+)
 MAX_SYNC_TIMEOUT: int = max(5, min(int(CFG.get("max_sync_timeout_sec", 45)), 60))
 MAX_OUTPUT_CHARS: int = max(2000, min(int(CFG.get("max_output_chars", 8000)), 16000))
 
@@ -88,6 +95,19 @@ DANGEROUS_CMD_PATTERNS = [
     re.compile(r"\bshutdown(\.exe)?\s+/[sr]\b", re.I),
     re.compile(r"\breg(\.exe)?\s+(delete|add)\s+hklm\\", re.I),
     re.compile(r"\b(remove-item|ri|del|erase|rd|rmdir)\b[^\n]*([a-z]:\\(windows|users|program files)|[a-z]:\\['\"\s]*$)", re.I),
+    re.compile(r"(?:^|\s)-(?:e|en|enc|enco|encod|encode|encoded|encodedcommand)\b", re.I),
+    re.compile(r"\b(invoke-expression|iex)\b", re.I),
+    re.compile(r"\b(downloadstring|downloadfile)\b", re.I),
+]
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+
+SECRET_PATTERNS = [
+    re.compile(r"\b(?:gho|ghp|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bwk_[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]{10,})?\b"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
 ]
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -95,6 +115,20 @@ WRITE_OP = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotent
 EXEC_OP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
 
 _AUDIT_LOCK = threading.Lock()
+_RO_CACHE: dict[str, Any] = {"mtime": 0.0, "val": bool(CFG.get("read_only_mode", False))}
+
+
+def _is_read_only() -> bool:
+    """Hot-check read_only_mode from config.json (no server restart required)."""
+    try:
+        mt = CONFIG_PATH.stat().st_mtime
+        if mt != _RO_CACHE["mtime"]:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            _RO_CACHE["val"] = bool(data.get("read_only_mode", False))
+            _RO_CACHE["mtime"] = mt
+    except OSError:
+        pass
+    return bool(_RO_CACHE["val"])
 
 
 def _audit(tool: str, detail: str) -> None:
@@ -128,7 +162,6 @@ def _safe_path(user_path: str) -> Path:
     if not any(_is_under_root(resolved, root) for root in ALLOWED_ROOTS):
         raise PermissionError(f"Path outside allowed workspace roots: {resolved}")
 
-    # Prevent remote exfiltration of server credentials / private keys
     if resolved == CONFIG_PATH.resolve() or resolved.name.lower() in BLOCKED_FILENAMES:
         raise PermissionError(f"Access denied to protected credential file: {resolved.name}")
 
@@ -144,6 +177,29 @@ def _rel_display(p: Path) -> str:
         return str(p)
 
 
+def _clean_terminal_output(text: str) -> str:
+    """Strip ANSI color escapes and collapse carriage-return progress bar spam."""
+    normalized = text.replace("\r\n", "\n")
+    cleaned_lines: list[str] = []
+    for raw_line in normalized.split("\n"):
+        if "\r" in raw_line:
+            parts = [p for p in raw_line.split("\r") if p]
+            raw_line = parts[-1] if parts else ""
+        cleaned_lines.append(ANSI_ESCAPE_RE.sub("", raw_line))
+    return "\n".join(cleaned_lines)
+
+
+def _scrub_secrets(text: str) -> str:
+    """Redact common API/OAuth/private-key secrets before returning terminal output."""
+    out = text
+    for literal in (BEARER_TOKEN, CF_TUNNEL_TOKEN):
+        if literal and len(literal) >= 12 and literal in out:
+            out = out.replace(literal, "[REDACTED]")
+    for pat in SECRET_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
 def _truncate_output(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
@@ -154,7 +210,7 @@ def _truncate_output(text: str, max_chars: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Background Task Manager for long-running commands (Cloudflare 100s safe)
+# Background Task Manager & Log Retention
 # ---------------------------------------------------------------------------
 @dataclass
 class TaskRecord:
@@ -165,6 +221,7 @@ class TaskRecord:
     log_path: Path
     started_at: float
     proc: subprocess.Popen[bytes]
+    cleanup_file: Path | None = None
     exit_code: int | None = None
     finished_at: float | None = None
     done_event: threading.Event = field(default_factory=threading.Event)
@@ -172,6 +229,30 @@ class TaskRecord:
 
 _TASKS: dict[str, TaskRecord] = {}
 _TASKS_LOCK = threading.Lock()
+MAX_RETAINED_TASKS = 50
+
+
+def _prune_old_logs() -> None:
+    cutoff = time.time() - 7 * 86400
+    try:
+        for f in LOG_DIR.iterdir():
+            if (f.name.startswith("t_") and f.suffix == ".log") or (f.name.startswith("_py_") and f.suffix == ".py"):
+                if f.stat().st_mtime < cutoff:
+                    f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _prune_task_dict() -> None:
+    with _TASKS_LOCK:
+        if len(_TASKS) <= MAX_RETAINED_TASKS:
+            return
+        finished = sorted(
+            [(tid, r) for tid, r in _TASKS.items() if r.exit_code is not None],
+            key=lambda x: x[1].finished_at or x[1].started_at,
+        )
+        for tid, _ in finished[: max(0, len(_TASKS) - MAX_RETAINED_TASKS)]:
+            _TASKS.pop(tid, None)
 
 
 def _pump_task_output(rec: TaskRecord) -> None:
@@ -183,23 +264,78 @@ def _pump_task_output(rec: TaskRecord) -> None:
                 log_f.flush()
     finally:
         rc = rec.proc.wait()
+        if rec.cleanup_file is not None:
+            rec.cleanup_file.unlink(missing_ok=True)
         with _TASKS_LOCK:
             rec.exit_code = rc
             rec.finished_at = time.time()
             rec.done_event.set()
+        _prune_task_dict()
 
 
 def _read_log_tail(log_path: Path, tail_lines: int = 50, max_chars: int = 6000) -> str:
     if not log_path.is_file():
         return ""
-    text = log_path.read_text(encoding="utf-8", errors="replace")
-    lines = text.splitlines()
+    raw = log_path.read_bytes().decode("utf-8", errors="replace")
+    cleaned = _scrub_secrets(_clean_terminal_output(raw))
+    lines = cleaned.splitlines()
     if len(lines) > tail_lines:
         omitted = len(lines) - tail_lines
         body = f"... ({omitted} earlier lines) ...\n" + "\n".join(lines[-tail_lines:])
     else:
         body = "\n".join(lines)
     return _truncate_output(body, max_chars)
+
+
+def _launch_managed_process(
+    argv: list[str],
+    work_dir: Path,
+    label: str,
+    wait_sec: int,
+    cleanup_file: Path | None = None,
+) -> str:
+    task_id = f"t_{uuid.uuid4().hex[:8]}"
+    log_path = LOG_DIR / f"{task_id}.log"
+
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(work_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+        creationflags=CREATE_NO_WINDOW,
+    )
+
+    rec = TaskRecord(
+        task_id=task_id,
+        command=label,
+        cwd=str(work_dir),
+        pid=proc.pid,
+        log_path=log_path,
+        started_at=time.time(),
+        proc=proc,
+        cleanup_file=cleanup_file,
+    )
+    with _TASKS_LOCK:
+        _TASKS[task_id] = rec
+
+    t = threading.Thread(target=_pump_task_output, args=(rec,), daemon=True)
+    t.start()
+    _audit("win_exec", f"task={task_id} pid={proc.pid} cwd={_rel_display(work_dir)} cmd={label[:200]}")
+
+    finished = rec.done_event.wait(timeout=wait_sec)
+    if finished:
+        out = _read_log_tail(log_path, tail_lines=120, max_chars=6000)
+        return f"status=finished exit_code={rec.exit_code} task_id={task_id}\n{out}"
+
+    return (
+        f"status=running task_id={task_id} pid={proc.pid} (exceeded {wait_sec}s sync wait; moved to background).\n"
+        f"Use win_task_status(task_id='{task_id}', action='status') to check progress/logs."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -210,9 +346,9 @@ INSTRUCTIONS = (
     "1) Start with win_list(depth=1) to orient; "
     "2) For code/docs >100 lines, call win_outline first, then win_read(start_line, end_line); "
     "3) Batch multi-file reads with win_read_batch; "
-    "4) Use win_edit for targeted changes instead of rewriting whole files; "
-    "5) Never inline complex multi-line/quoted Python in win_exec—write a .py file with win_write then run `py -3 <file>`; "
-    "6) If win_exec returns status=running with a task_id, poll via win_task_status."
+    "4) Use win_edit (supports single target or atomic multi-hunk `edits`) instead of rewriting whole files; "
+    "5) Prefer win_run_python for multi-line Python scripts instead of quoting inside PowerShell; "
+    "6) If win_exec/win_run_python returns status=running with a task_id, poll via win_task_status."
 )
 
 mcp = MCPServer(
@@ -255,7 +391,6 @@ def win_list(
             for d in dirs:
                 dp = cur / d
                 rel = _rel_display(dp)
-                # Inspect immediate children to auto-collapse noisy flat directories
                 should_collapse = False
                 child_files = 0
                 child_bytes = 0
@@ -330,13 +465,13 @@ def win_search(
     regex: bool = False,
     max_results: int = 25,
 ) -> str:
-    """Search text or regex in workspace files (skips binaries & ignored dirs)."""
+    """Search text or regex in workspace files (uses bundled ripgrep when available)."""
     try:
         if not query:
             return "Error: query cannot be empty"
         base = _safe_path(path)
         max_results = max(1, min(int(max_results), 50))
-        _audit("win_search", f"path={_rel_display(base)} query={query!r}")
+        _audit("win_search", f"path={_rel_display(base)} query={query!r} engine={'rg' if RG_PATH else 'py'}")
 
         if RG_PATH:
             cmd = [RG_PATH, "-n", "--no-heading", "--max-count", "3", "--max-filesize", "5M"]
@@ -360,7 +495,11 @@ def win_search(
             )
             out_lines = res.stdout.splitlines()[:max_results]
             cleaned = []
+            prefix = str(DEFAULT_ROOT)
             for ln in out_lines:
+                if ln.lower().startswith(prefix.lower()):
+                    ln = ln[len(prefix):].lstrip("\\/").replace("\\", "/")
+                ln = _scrub_secrets(ln)
                 cleaned.append(ln[:220] + ("..." if len(ln) > 220 else ""))
             return _truncate_output("\n".join(cleaned), 6000) if cleaned else "No matches found."
 
@@ -389,7 +528,7 @@ def win_search(
                     with fp.open("r", encoding="utf-8", errors="replace") as f:
                         for idx, line in enumerate(f, 1):
                             if pat.search(line):
-                                snippet = line.rstrip("\r\n")
+                                snippet = _scrub_secrets(line.rstrip("\r\n"))
                                 if len(snippet) > 200:
                                     snippet = snippet[:200] + "..."
                                 hits.append(f"{rel}:{idx}: {snippet}")
@@ -513,17 +652,48 @@ def win_read_batch(items: list[dict[str, Any]]) -> str:
 
 
 @mcp.tool(annotations=WRITE_OP)
-def win_edit(path: str, target: str, replacement: str, replace_all: bool = False) -> str:
-    """Replace exact target text in a file (requires unique match unless replace_all=True)."""
+def win_edit(
+    path: str,
+    target: str = "",
+    replacement: str = "",
+    replace_all: bool = False,
+    edits: list[dict[str, str]] | None = None,
+) -> str:
+    """Exact text replacement: pass single (target, replacement) or atomic multi-hunk `edits` list."""
     try:
+        if _is_read_only():
+            return "Blocked: server is currently in Read-Only mode."
         fp = _safe_path(path)
         if not fp.is_file():
             return f"File not found: {path}"
-        if not target:
-            return "Error: target cannot be empty"
 
-        raw_bytes = fp.read_bytes()
-        text = raw_bytes.decode("utf-8")
+        text = fp.read_bytes().decode("utf-8")
+
+        if edits:
+            # Validate all hunks first so multi-edit is atomic
+            errors: list[str] = []
+            for idx, h in enumerate(edits, 1):
+                t = str(h.get("target", ""))
+                if not t:
+                    errors.append(f"hunk #{idx}: empty target")
+                    continue
+                cnt = text.count(t)
+                if cnt == 0:
+                    errors.append(f"hunk #{idx}: target not found")
+                elif cnt > 1:
+                    errors.append(f"hunk #{idx}: target matched {cnt} times (ambiguous)")
+            if errors:
+                return f"Atomic edit aborted (0 changes applied): {'; '.join(errors)}"
+            new_text = text
+            for h in edits:
+                new_text = new_text.replace(str(h["target"]), str(h.get("replacement", "")), 1)
+            fp.write_bytes(new_text.encode("utf-8"))
+            _audit("win_edit", f"path={_rel_display(fp)} atomic_hunks={len(edits)}")
+            return f"Edited {_rel_display(fp)} ({len(edits)} atomic hunk(s) applied)."
+
+        if not target:
+            return "Error: provide either (target, replacement) or edits list"
+
         count = text.count(target)
         if count == 0:
             return f"Edit failed: target text not found in {_rel_display(fp)}"
@@ -542,8 +712,11 @@ def win_edit(path: str, target: str, replacement: str, replace_all: bool = False
 def win_write(path: str, content: str, overwrite: bool = False, append: bool = False) -> str:
     """Create, overwrite (overwrite=True), or append (append=True) a UTF-8 file."""
     try:
+        if _is_read_only():
+            return "Blocked: server is currently in Read-Only mode."
         fp = _safe_path(path)
-        if fp.exists() and not overwrite and not append:
+        existed = fp.exists()
+        if existed and not overwrite and not append:
             return f"Refused: {_rel_display(fp)} already exists. Pass overwrite=True or append=True."
         fp.parent.mkdir(parents=True, exist_ok=True)
         if append:
@@ -552,7 +725,7 @@ def win_write(path: str, content: str, overwrite: bool = False, append: bool = F
             mode = "appended"
         else:
             fp.write_text(content, encoding="utf-8", newline="\n")
-            mode = "overwritten" if fp.exists() else "created"
+            mode = "overwritten" if existed else "created"
         _audit("win_write", f"path={_rel_display(fp)} mode={mode} bytes={len(content.encode('utf-8'))}")
         return f"File {mode}: {_rel_display(fp)} ({len(content)} chars)."
     except Exception as exc:
@@ -561,73 +734,59 @@ def win_write(path: str, content: str, overwrite: bool = False, append: bool = F
 
 @mcp.tool(annotations=EXEC_OP)
 def win_exec(command: str, cwd: str = ".", timeout_sec: int = 20) -> str:
-    """Run a PowerShell command (UTF-8, no console window). Auto-backgrounds if > timeout_sec."""
+    """Run a PowerShell command (UTF-8, ANSI-cleaned, secret-scrubbed). Auto-backgrounds if > timeout_sec."""
     try:
+        if _is_read_only():
+            return "Blocked: server is currently in Read-Only mode."
         cmd_str = (command or "").strip()
         if not cmd_str:
             return "Error: command cannot be empty"
         for pat in DANGEROUS_CMD_PATTERNS:
             if pat.search(cmd_str):
                 _audit("win_exec_BLOCKED", cmd_str[:300])
-                return "Blocked: potentially destructive system command detected."
+                return "Blocked: potentially destructive or obfuscated system command detected."
 
         work_dir = _safe_path(cwd)
         if not work_dir.is_dir():
             return f"Working directory not found: {cwd}"
 
         wait_sec = max(1, min(int(timeout_sec), MAX_SYNC_TIMEOUT))
-        task_id = f"t_{uuid.uuid4().hex[:8]}"
-        log_path = LOG_DIR / f"{task_id}.log"
-
         wrapped = (
             "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             f"{cmd_str}"
         )
-        env = os.environ.copy()
-        env["PYTHONUTF8"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
+        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapped]
+        return _launch_managed_process(argv, work_dir, cmd_str, wait_sec)
+    except Exception as exc:
+        return f"Error: {exc}"
 
-        proc = subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapped],
-            cwd=str(work_dir),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=env,
-            creationflags=CREATE_NO_WINDOW,
-        )
 
-        rec = TaskRecord(
-            task_id=task_id,
-            command=cmd_str,
-            cwd=str(work_dir),
-            pid=proc.pid,
-            log_path=log_path,
-            started_at=time.time(),
-            proc=proc,
-        )
-        with _TASKS_LOCK:
-            _TASKS[task_id] = rec
+@mcp.tool(annotations=EXEC_OP)
+def win_run_python(code: str, cwd: str = ".", timeout_sec: int = 20) -> str:
+    """Execute a multi-line Python 3 script cleanly (avoids PowerShell quoting issues; auto-backgrounds on timeout)."""
+    try:
+        if _is_read_only():
+            return "Blocked: server is currently in Read-Only mode."
+        src = (code or "").strip()
+        if not src:
+            return "Error: code cannot be empty"
+        work_dir = _safe_path(cwd)
+        if not work_dir.is_dir():
+            return f"Working directory not found: {cwd}"
 
-        t = threading.Thread(target=_pump_task_output, args=(rec,), daemon=True)
-        t.start()
-        _audit("win_exec", f"task={task_id} pid={proc.pid} cwd={_rel_display(work_dir)} cmd={cmd_str[:200]}")
-
-        finished = rec.done_event.wait(timeout=wait_sec)
-        if finished:
-            out = _read_log_tail(log_path, tail_lines=120, max_chars=6000)
-            return f"status=finished exit_code={rec.exit_code} task_id={task_id}\n{out}"
-
-        return (
-            f"status=running task_id={task_id} pid={proc.pid} (exceeded {wait_sec}s sync wait; moved to background).\n"
-            f"Use win_task_status(task_id='{task_id}', action='status') to check progress/logs."
-        )
+        wait_sec = max(1, min(int(timeout_sec), MAX_SYNC_TIMEOUT))
+        tmp_script = LOG_DIR / f"_py_{uuid.uuid4().hex[:8]}.py"
+        tmp_script.write_text(src + "\n", encoding="utf-8", newline="\n")
+        py_bin = shutil.which("py") or sys.executable
+        argv = [py_bin, "-3", str(tmp_script)] if Path(py_bin).name.lower().startswith("py.") or Path(py_bin).name.lower() == "py" else [py_bin, str(tmp_script)]
+        return _launch_managed_process(argv, work_dir, f"python:{tmp_script.name}", wait_sec, cleanup_file=tmp_script)
     except Exception as exc:
         return f"Error: {exc}"
 
 
 @mcp.tool(annotations=READ_ONLY)
 def win_task_status(task_id: str = "", action: str = "list", tail_lines: int = 50) -> str:
-    """Manage background tasks launched by win_exec: action='list'|'status'|'kill'."""
+    """Manage background tasks launched by win_exec/win_run_python: action='list'|'status'|'kill'."""
     try:
         act = action.strip().lower()
         tail_lines = max(5, min(int(tail_lines), 200))
@@ -648,6 +807,8 @@ def win_task_status(task_id: str = "", action: str = "list", tail_lines: int = 5
                 return f"Task not found: {task_id}"
 
         if act == "kill":
+            if _is_read_only():
+                return "Blocked: server is currently in Read-Only mode."
             if rec.exit_code is None:
                 subprocess.run(
                     ["taskkill", "/PID", str(rec.pid), "/T", "/F"],
@@ -674,7 +835,8 @@ def win_sysinfo(include_ports: bool = False, process_filter: str = "") -> str:
         cpu = psutil.cpu_percent(interval=0.2)
         mem = psutil.virtual_memory()
         lines = [
-            f"CPU: {cpu:.1f}% | RAM: {_human_size(mem.used)}/{_human_size(mem.total)} ({mem.percent:.1f}%)"
+            f"CPU: {cpu:.1f}% | RAM: {_human_size(mem.used)}/{_human_size(mem.total)} ({mem.percent:.1f}%)",
+            f"Mode: {'READ-ONLY' if _is_read_only() else 'FULL'} | Search: {'ripgrep' if RG_PATH else 'python'}",
         ]
         for part in psutil.disk_partitions(all=False):
             if "cdrom" in part.opts.lower() or not part.fstype:
@@ -718,7 +880,7 @@ def win_sysinfo(include_ports: bool = False, process_filter: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# ASGI Wrapper with Bearer Auth & /health
+# ASGI Wrapper: Auth (Bearer + Path Secret) & Auth-Failure Rate Limiter
 # ---------------------------------------------------------------------------
 _mcp_app = mcp.streamable_http_app(
     streamable_http_path="/mcp",
@@ -727,6 +889,18 @@ _mcp_app = mcp.streamable_http_app(
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     host=BIND_HOST,
 )
+
+_AUTH_FAILS: dict[str, list[float]] = {}
+_AUTH_BANS: dict[str, float] = {}
+_RATE_LOCK = threading.Lock()
+
+
+def _client_ip(scope: dict[str, Any], headers: dict[bytes, bytes]) -> str:
+    cf_ip = headers.get(b"cf-connecting-ip", b"").decode("latin-1").strip()
+    if cf_ip:
+        return cf_ip
+    client = scope.get("client")
+    return str(client[0]) if client else "unknown"
 
 
 async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -738,8 +912,18 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             return
 
         if BEARER_TOKEN:
+            headers = dict(scope.get("headers", []))
+            ip = _client_ip(scope, headers)
+            now = time.time()
+
+            with _RATE_LOCK:
+                ban_until = _AUTH_BANS.get(ip, 0.0)
+                if ban_until > now:
+                    resp = JSONResponse({"error": "Too Many Requests"}, status_code=429)
+                    await resp(scope, receive, send)
+                    return
+
             authed = False
-            # 1) Support URL path secret: /s/<token>/mcp (for clients without static Bearer header UI)
             if path.startswith("/s/"):
                 rest = path[3:]
                 parts = rest.split("/", 1)
@@ -750,15 +934,20 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                     scope["path"] = new_path
                     scope["raw_path"] = new_path.encode("utf-8")
 
-            # 2) Support standard Authorization: Bearer <token> header
             if not authed:
-                headers = dict(scope.get("headers", []))
                 auth_val = headers.get(b"authorization", b"").decode("latin-1")
                 expected = f"Bearer {BEARER_TOKEN}"
                 if hmac.compare_digest(auth_val, expected):
                     authed = True
 
             if not authed:
+                with _RATE_LOCK:
+                    hist = [t for t in _AUTH_FAILS.get(ip, []) if now - t < 60.0]
+                    hist.append(now)
+                    _AUTH_FAILS[ip] = hist
+                    if len(hist) >= 10:
+                        _AUTH_BANS[ip] = now + 600.0
+                        _audit("auth_rate_limit", f"banned ip={ip} for 600s")
                 resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
                 await resp(scope, receive, send)
                 return
@@ -767,6 +956,7 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
 
 
 if __name__ == "__main__":
+    _prune_old_logs()
     if sys.stdout is None or sys.stderr is None:
         _srv_log = (LOG_DIR / "server.log").open("a", encoding="utf-8", buffering=1)
         if sys.stdout is None:
