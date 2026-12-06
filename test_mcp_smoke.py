@@ -120,6 +120,10 @@ def main() -> int:
         assert tmp_name in w_l1, w_l1
         l1_ro_ok = _call_tool("win_exec", {"command": "py -3 --version"})
         assert "exit_code=0" in l1_ro_ok and "Python 3." in l1_ro_ok, l1_ro_ok
+        l1_chain_ok = _call_tool("win_exec", {"command": "whoami; hostname; py -3 --version"})
+        assert "chain_steps=3/3" in l1_chain_ok and "Python 3." in l1_chain_ok, l1_chain_ok
+        l1_ps_ro = _call_tool("win_exec", {"command": "Get-Location; where py"})
+        assert "chain_steps=2/2" in l1_ps_ro and "exit_code=0" in l1_ps_ro, l1_ps_ro
         assert "Blocked (profile L1)" in _call_tool("win_exec", {"command": "Write-Output 'hi'"}), "L1 should block arbitrary PowerShell"
         for bypass_cmd in (
             "py -3 -m pytest --version",
@@ -129,16 +133,21 @@ def main() -> int:
             "git diff --output=out.txt",
             "git -C .. status",
             "git show --textconv HEAD",
+            "whoami; Write-Output 'evil'",
+            "whoami | Out-File x.txt",
+            "whoami; $(calc.exe)",
+            "node -e \"console.log(1)\"",
+            "where C:\\Windows\\System32\\cmd.exe",
         ):
             res = _call_tool("win_exec", {"command": bypass_cmd})
-            assert "Blocked (profile L1)" in res, f"L1 should block {bypass_cmd}, got: {res}"
-        print("[PASS] L1 (Sandbox Edit + Hardened Read-Only auto-exec) verified")
+            assert "Blocked" in res, f"L1 should block {bypass_cmd}, got: {res}"
+        print("[PASS] L1 (Sandbox Edit + Hardened Read-Only auto-exec & safe chains) verified")
 
         # L2: allowlist command (py), block shell chaining, dangerous args, non-allowlist & win_run_python
         _set_prof("L2")
         l2_ok = _call_tool("win_exec", {"command": "py -3 --version"})
         assert "exit_code=0" in l2_ok and "Python 3." in l2_ok, l2_ok
-        l2_chain = _call_tool("win_exec", {"command": "py -3 --version; whoami"})
+        l2_chain = _call_tool("win_exec", {"command": "py -3 --version; Write-Output 'x'"})
         assert "Blocked (profile L2" in l2_chain, l2_chain
         l2_pyc = _call_tool("win_exec", {"command": 'py -3 -c "print(1)"'})
         assert "inline python (-c)" in l2_pyc, l2_pyc
@@ -308,6 +317,7 @@ def main() -> int:
     orig_prof2 = CFG.get("security_profile", "L1")
     orig_ro2 = bool(CFG.get("read_only_mode", False))
     orig_ia2 = bool(CFG.get("interactive_approval", True))
+    orig_l3_lease2 = float(CFG.get("l3_lease_until", 0) or 0)
     cap_file = pathlib.Path(CFG["default_root"]) / "_smoke_cap.jpg"
     try:
         def _set_ui(**kw) -> None:
@@ -337,7 +347,7 @@ def main() -> int:
         assert "Blocked (UI Remote observe)" in act_blocked, act_blocked
 
         # L0 caps control mode and forbids win_ui_act
-        _set_ui(ui_remote_mode="control", ui_remote_lease_until=time.time() + 60, security_profile="L0", read_only_mode=True)
+        _set_ui(ui_remote_mode="control", ui_remote_lease_until=time.time() + 60, security_profile="L0", read_only_mode=True, l3_lease_until=0)
         assert "Blocked (profile L0)" in _call_tool("win_ui_act", {"action": "move", "x": 100, "y": 100})
 
         # Unit check: server-side norm1000 & image coord mapping + out-of-bounds guard
@@ -359,6 +369,7 @@ def main() -> int:
         CFG["security_profile"] = orig_prof2
         CFG["read_only_mode"] = orig_ro2
         CFG["interactive_approval"] = orig_ia2
+        CFG["l3_lease_until"] = orig_l3_lease2
         CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return 0
 

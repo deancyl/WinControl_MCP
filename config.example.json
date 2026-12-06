@@ -21,7 +21,9 @@
     "ffmpeg",
     "ffprobe",
     "rg",
-    "adb"
+    "adb",
+    "dotnet",
+    "cargo"
   ],
   "rg_path": "",
   "cloudflare_tunnel_token": "",

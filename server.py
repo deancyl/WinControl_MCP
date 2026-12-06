@@ -122,8 +122,9 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 WRITE_OP = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 EXEC_OP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
 
-DEFAULT_L2_ALLOWLIST = ["py", "python", "git", "ffmpeg", "ffprobe", "rg", "adb"]
+DEFAULT_L2_ALLOWLIST = ["py", "python", "git", "ffmpeg", "ffprobe", "rg", "adb", "dotnet", "cargo"]
 SHELL_META_RE = re.compile(r"[;&|`$><\r\n]")
+_READONLY_CHAIN_UNSAFE_RE = re.compile(r"[&|`><\r\n]|[$]\(")
 
 _AUDIT_LOCK = threading.Lock()
 _PROFILE_CACHE: dict[str, Any] = {
@@ -347,12 +348,60 @@ def _l2_unsafe_arg_reason(exe: str, args: list[str]) -> str | None:
     return None
 
 
-def _try_readonly_auto_exec(cmd_str: str) -> list[str] | None:
-    """Return safe argv if cmd_str is a strictly read-only, non-chained diagnostic command."""
-    if SHELL_META_RE.search(cmd_str):
+def _split_semicolon_segments(cmd_str: str) -> list[str] | None:
+    """Split cmd_str on unquoted ';' while rejecting empty/excessive chains."""
+    segs: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    for ch in cmd_str:
+        if quote:
+            if ch == quote:
+                quote = None
+            buf.append(ch)
+        elif ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch == ";":
+            part = "".join(buf).strip()
+            if not part:
+                return None
+            segs.append(part)
+            buf = []
+        else:
+            buf.append(ch)
+    if quote is not None:
+        return None
+    tail = "".join(buf).strip()
+    if not tail:
+        return None
+    segs.append(tail)
+    return segs if 1 <= len(segs) <= 6 else None
+
+
+def _try_readonly_single(seg: str) -> list[str] | None:
+    """Return safe argv if a single non-chained segment is strictly read-only."""
+    s = seg.strip()
+    if not s:
+        return None
+
+    # Fixed no-arg read-only PowerShell/system queries (never interpolate user input)
+    fixed_map: dict[str, list[str]] = {
+        "whoami": ["whoami.exe"],
+        "hostname": ["hostname.exe"],
+        "get-date": ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Get-Date"],
+        "get-location": ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "(Get-Location).Path"],
+        "pwd": ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "(Get-Location).Path"],
+        "$psversiontable.psversion": ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"],
+        "$psversiontable.psversion.tostring()": ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"],
+    }
+    sl = s.lower()
+    if sl in fixed_map:
+        return fixed_map[sl]
+
+    if SHELL_META_RE.search(s):
         return None
     try:
-        tokens = shlex.split(cmd_str, posix=False)
+        tokens = shlex.split(s, posix=False)
     except ValueError:
         return None
     if not tokens:
@@ -365,6 +414,20 @@ def _try_readonly_auto_exec(cmd_str: str) -> list[str] | None:
     if _l2_unsafe_arg_reason(exe, args):
         return None
 
+    if exe == "where" and len(args) == 1 and re.fullmatch(r"[A-Za-z0-9._-]+", args[0]):
+        return ["where.exe", args[0]]
+    if exe in {"node", "npm"} and args in (["-v"], ["--version"]):
+        return clean
+    if exe == "dotnet" and args in (["--version"], ["--info"]):
+        return clean
+    if exe == "go" and args == ["version"]:
+        return clean
+    if exe in {"cargo", "rustc"} and args in (["-V"], ["--version"]):
+        return clean
+    if exe == "java" and args == ["-version"]:
+        return clean
+    if exe == "adb" and args in (["devices"], ["devices", "-l"], ["version"]):
+        return clean
     if exe == "rg" and RG_PATH:
         clean[0] = RG_PATH
         return clean
@@ -379,6 +442,50 @@ def _try_readonly_auto_exec(cmd_str: str) -> list[str] | None:
     if exe == "ffmpeg" and args and args[0].lower() in {"-version", "-formats", "-codecs"}:
         return clean
     return None
+
+
+def _try_readonly_auto_exec(cmd_str: str) -> list[list[str]] | None:
+    """Return list of safe argvs if every ';'-separated segment is strictly read-only."""
+    if _READONLY_CHAIN_UNSAFE_RE.search(cmd_str):
+        return None
+    segs = _split_semicolon_segments(cmd_str)
+    if not segs:
+        return None
+    argvs: list[list[str]] = []
+    for seg in segs:
+        argv = _try_readonly_single(seg)
+        if argv is None:
+            return None
+        argvs.append(argv)
+    return argvs
+
+
+def _run_readonly_chain(argvs: list[list[str]], work_dir: Path, cmd_label: str, wait_sec: int) -> str:
+    """Execute 1 or more validated read-only argvs without a shell."""
+    if len(argvs) == 1:
+        return _launch_managed_process(argvs[0], work_dir, cmd_label, wait_sec)
+
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    outputs: list[str] = []
+    last_rc = 0
+    for idx, argv in enumerate(argvs, 1):
+        res = subprocess.run(
+            argv,
+            cwd=str(work_dir),
+            capture_output=True,
+            env=env,
+            timeout=wait_sec,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        raw = (res.stdout or b"") + (res.stderr or b"")
+        txt = _scrub_secrets(_clean_terminal_output(raw.decode("utf-8", errors="replace"))).strip()
+        outputs.append(f"[{idx}] {' '.join(argv)}\n{txt}")
+        last_rc = res.returncode
+        if last_rc != 0:
+            break
+    joined = _truncate_output("\n".join(outputs), MAX_OUTPUT_CHARS)
+    return f"status=finished exit_code={last_rc} chain_steps={len(outputs)}/{len(argvs)}\n{joined}"
 
 
 def _sign_transfer_token(rel_path: str, exp: int) -> str:
@@ -1068,20 +1175,20 @@ def win_exec(command: str, cwd: str = ".", timeout_sec: int = 20) -> str:
 
         if prof in {"L0", "L1"}:
             if prof == "L1":
-                ro_argv = _try_readonly_auto_exec(cmd_str)
-                if ro_argv is not None:
+                ro_argvs = _try_readonly_auto_exec(cmd_str)
+                if ro_argvs is not None:
                     _audit("win_exec_auto_ro", f"profile=L1 cmd={cmd_str[:160]}")
-                    return _launch_managed_process(ro_argv, work_dir, cmd_str, wait_sec)
+                    return _run_readonly_chain(ro_argvs, work_dir, cmd_str, wait_sec)
             ok, msg = _request_desktop_approval("win_exec", f"[{_rel_display(work_dir)}] {cmd_str}")
             if not ok:
                 _audit("win_exec_BLOCKED", f"profile={prof} ({msg}) cmd={cmd_str[:120]}")
                 return f"Blocked (profile {prof}): {msg}"
             # Approved once by user -> run as requested
         elif prof == "L2":
-            ro_argv = _try_readonly_auto_exec(cmd_str)
-            if ro_argv is not None:
+            ro_argvs = _try_readonly_auto_exec(cmd_str)
+            if ro_argvs is not None:
                 _audit("win_exec_auto_ro", f"profile=L2 cmd={cmd_str[:160]}")
-                return _launch_managed_process(ro_argv, work_dir, cmd_str, wait_sec)
+                return _run_readonly_chain(ro_argvs, work_dir, cmd_str, wait_sec)
             need_approval = False
             reason = ""
             if SHELL_META_RE.search(cmd_str):
