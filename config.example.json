@@ -1,0 +1,15 @@
+{
+  "bind_host": "127.0.0.1",
+  "bind_port": 8767,
+  "admin_port": 8768,
+  "public_url": "",
+  "bearer_token": "REPLACE_WITH_LONG_RANDOM_TOKEN",
+  "default_root": "d:\\Google\\Workspace",
+  "allowed_roots": [
+    "d:\\Google\\Workspace"
+  ],
+  "rg_path": "",
+  "cloudflare_tunnel_token": "",
+  "max_sync_timeout_sec": 45,
+  "max_output_chars": 8000
+}
