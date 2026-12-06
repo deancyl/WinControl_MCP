@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import base64
 import datetime
 import fnmatch
+import hashlib
 import hmac
 import json
 import os
@@ -15,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,7 +28,7 @@ import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("WINCONTROL_CONFIG", str(BASE_DIR / "config.json")))
@@ -274,6 +277,63 @@ def _scrub_secrets(text: str) -> str:
     return out
 
 
+def _try_readonly_auto_exec(cmd_str: str) -> list[str] | None:
+    """Return safe argv if cmd_str is a strictly read-only, non-chained diagnostic command."""
+    if SHELL_META_RE.search(cmd_str):
+        return None
+    try:
+        tokens = shlex.split(cmd_str, posix=False)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+
+    clean = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t for t in tokens]
+    exe = Path(clean[0]).stem.lower()
+    args = clean[1:]
+
+    if exe == "rg" and RG_PATH:
+        clean[0] = RG_PATH
+        return clean
+    if exe == "git" and args and args[0].lower() in {"status", "diff", "log", "show", "branch", "rev-parse"}:
+        if any(a.lower().startswith(("--exec", "-c", "--upload-pack", "--receive-pack")) for a in args):
+            return None
+        return clean
+    if exe in {"py", "python"}:
+        rest = args[1:] if (exe == "py" and args and args[0] == "-3") else args
+        if rest in (["--version"], ["-V"]) or (len(rest) >= 2 and rest[0] == "-m" and rest[1] == "pytest"):
+            return clean
+    if exe == "ffprobe":
+        return clean
+    if exe == "ffmpeg" and args and args[0].lower() in {"-version", "-formats", "-codecs"}:
+        return clean
+    return None
+
+
+def _sign_transfer_token(rel_path: str, exp: int) -> str:
+    secret = (BEARER_TOKEN or "local_fallback_key").encode("utf-8")
+    msg = f"{rel_path}|{exp}".encode("utf-8")
+    sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()
+    payload = json.dumps({"p": rel_path, "e": exp, "s": sig}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _verify_transfer_token(token: str) -> str:
+    if not token or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        raise PermissionError("Malformed transfer token")
+    padded = token + "=" * (-len(token) % 4)
+    raw = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+    obj = json.loads(raw)
+    rel_path = str(obj["p"])
+    exp = int(obj["e"])
+    sig = str(obj["s"])
+    if time.time() > exp:
+        raise PermissionError("Transfer link expired")
+    secret = (BEARER_TOKEN or "local_fallback_key").encode("utf-8")
+    expected = hmac.new(secret, f"{rel_path}|{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        raise PermissionError("Invalid transfer signature")
+    return rel_path
 def _truncate_output(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
@@ -623,18 +683,54 @@ def win_search(
 
 @mcp.tool(annotations=READ_ONLY)
 def win_outline(path: str) -> str:
-    """Get file size, line count, and structural outline (.py, .md, .ps1, .js/.ts, .json)."""
+    """Get file size, line/page count, and structural outline (.py, .md, .ps1, .js/.ts, .json, .pdf, .docx, .xlsx)."""
     try:
         fp = _safe_path(path)
         if not fp.is_file():
             return f"File not found: {path}"
         _audit("win_outline", f"path={_rel_display(fp)}")
         sz = _human_size(fp.stat().st_size)
+        ext = fp.suffix.lower()
+
+        if ext == ".pdf":
+            from pypdf import PdfReader
+            reader = PdfReader(str(fp))
+            total_pages = len(reader.pages)
+            out = [f"File: {_rel_display(fp)} | Size: {sz} | Pages: {total_pages}"]
+            for i in range(min(total_pages, 40)):
+                first = (reader.pages[i].extract_text() or "").strip().splitlines()
+                preview = first[0][:100] if first else "(blank/scanned)"
+                out.append(f"  Page {i + 1}: {preview}")
+            if total_pages > 40:
+                out.append(f"  ... ({total_pages - 40} more pages)")
+            return _truncate_output("\n".join(out), 5000)
+
+        if ext == ".docx":
+            from docx import Document
+            doc = Document(str(fp))
+            out = [f"File: {_rel_display(fp)} | Size: {sz} | Paragraphs: {len(doc.paragraphs)} | Tables: {len(doc.tables)}"]
+            for idx, p in enumerate(doc.paragraphs, 1):
+                txt = p.text.strip()
+                if txt and (p.style and "Heading" in (p.style.name or "") or len(out) < 12):
+                    out.append(f"  P{idx} [{p.style.name if p.style else ''}]: {txt[:110]}")
+                if len(out) >= 80:
+                    break
+            return _truncate_output("\n".join(out), 5000)
+
+        if ext == ".xlsx":
+            from openpyxl import load_workbook
+            wb = load_workbook(str(fp), read_only=True, data_only=True)
+            out = [f"File: {_rel_display(fp)} | Size: {sz} | Sheets: {len(wb.sheetnames)}"]
+            for name in wb.sheetnames[:30]:
+                ws = wb[name]
+                out.append(f"  Sheet '{name}': {ws.max_row} rows x {ws.max_column} cols")
+            wb.close()
+            return _truncate_output("\n".join(out), 5000)
+
         text = fp.read_text(encoding="utf-8", errors="replace")
         lines = text.splitlines()
-        ext = fp.suffix.lower()
         header = f"File: {_rel_display(fp)} | Size: {sz} | Lines: {len(lines)}"
-        out: list[str] = [header]
+        out = [header]
 
         if ext == ".py":
             try:
@@ -672,13 +768,57 @@ def win_outline(path: str) -> str:
 
 
 @mcp.tool(annotations=READ_ONLY)
-def win_read(path: str, start_line: int = 1, end_line: int = 100) -> str:
-    """Read file lines [start_line..end_line] (1-based, max span 250 lines, cap 8000 chars)."""
+def win_read(path: str, start_line: int = 1, end_line: int = 100, page_start: int = 1, page_end: int = 3) -> str:
+    """Read text lines [start_line..end_line], or .pdf/.docx/.xlsx content (cap 8000 chars)."""
     try:
         fp = _safe_path(path)
         if not fp.is_file():
             return f"File not found: {path}"
+        ext = fp.suffix.lower()
         _audit("win_read", f"path={_rel_display(fp)} {start_line}-{end_line}")
+
+        if ext == ".pdf":
+            from pypdf import PdfReader
+            reader = PdfReader(str(fp))
+            total_pages = len(reader.pages)
+            ps = max(1, int(page_start))
+            pe = max(ps, min(int(page_end), total_pages, ps + 9))
+            parts = [f"--- {_rel_display(fp)} (pages {ps}-{pe} of {total_pages}) ---"]
+            for idx in range(ps - 1, pe):
+                txt = (reader.pages[idx].extract_text() or "").strip()
+                parts.append(f"[Page {idx + 1}]\n{txt}")
+            return _truncate_output("\n\n".join(parts), MAX_OUTPUT_CHARS)
+
+        if ext == ".docx":
+            from docx import Document
+            doc = Document(str(fp))
+            lines_doc = [p.text for p in doc.paragraphs if p.text.strip()]
+            for t in doc.tables[:10]:
+                for row in t.rows[:30]:
+                    lines_doc.append(" | ".join(c.text.strip().replace("\n", " ") for c in row.cells))
+            sl = max(1, int(start_line))
+            el = max(sl, min(int(end_line), sl + 249, len(lines_doc)))
+            slice_lines = [f"{i}: {lines_doc[i - 1][:500]}" for i in range(sl, el + 1)]
+            header = f"--- {_rel_display(fp)} (paragraphs {sl}-{el} of {len(lines_doc)}) ---"
+            return _truncate_output(header + "\n" + "\n".join(slice_lines), MAX_OUTPUT_CHARS)
+
+        if ext == ".xlsx":
+            from openpyxl import load_workbook
+            wb = load_workbook(str(fp), read_only=True, data_only=True)
+            parts = [f"--- {_rel_display(fp)} (sheets: {', '.join(wb.sheetnames[:10])}) ---"]
+            for sname in wb.sheetnames[:5]:
+                ws = wb[sname]
+                parts.append(f"[Sheet: {sname}]")
+                for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+                    if r_idx > 60:
+                        parts.append("... (rows truncated at 60)")
+                        break
+                    vals = ["" if v is None else str(v) for v in row[:15]]
+                    if any(vals):
+                        parts.append(f"R{r_idx}: " + " | ".join(vals))
+            wb.close()
+            return _truncate_output("\n".join(parts), MAX_OUTPUT_CHARS)
+
         start_line = max(1, int(start_line))
         end_line = max(start_line, min(int(end_line), start_line + 249))
 
@@ -696,6 +836,26 @@ def win_read(path: str, start_line: int = 1, end_line: int = 100) -> str:
         header = f"--- {_rel_display(fp)} (lines {start_line}-{min(end_line, total_lines)} of {total_lines}) ---"
         body = header + "\n" + ("\n".join(selected) if selected else "(no lines in range)")
         return _truncate_output(body, MAX_OUTPUT_CHARS)
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=READ_ONLY)
+def win_create_transfer_url(path: str, ttl_sec: int = 300) -> str:
+    """Create a time-limited HMAC-signed download URL for a workspace file (PDF/image/archive/etc.)."""
+    try:
+        fp = _safe_path(path)
+        if not fp.is_file():
+            return f"File not found: {path}"
+        ttl = max(30, min(int(ttl_sec), 3600))
+        exp = int(time.time()) + ttl
+        rel = _rel_display(fp)
+        token = _sign_transfer_token(rel, exp)
+        pub = str(_load_config().get("public_url", "")).strip().rstrip("/")
+        base_url = pub if pub else f"http://{BIND_HOST}:{BIND_PORT}"
+        url = f"{base_url}/transfer?token={urllib.parse.quote(token, safe='')}"
+        _audit("win_create_transfer_url", f"path={rel} ttl={ttl}s size={fp.stat().st_size}")
+        return f"url={url}\nexpires_in={ttl}s\nsize={_human_size(fp.stat().st_size)}"
     except Exception as exc:
         return f"Error: {exc}"
 
@@ -834,12 +994,21 @@ def win_exec(command: str, cwd: str = ".", timeout_sec: int = 20) -> str:
         wait_sec = max(1, min(int(timeout_sec), MAX_SYNC_TIMEOUT))
 
         if prof in {"L0", "L1"}:
+            if prof == "L1":
+                ro_argv = _try_readonly_auto_exec(cmd_str)
+                if ro_argv is not None:
+                    _audit("win_exec_auto_ro", f"profile=L1 cmd={cmd_str[:160]}")
+                    return _launch_managed_process(ro_argv, work_dir, cmd_str, wait_sec)
             ok, msg = _request_desktop_approval("win_exec", f"[{_rel_display(work_dir)}] {cmd_str}")
             if not ok:
                 _audit("win_exec_BLOCKED", f"profile={prof} ({msg}) cmd={cmd_str[:120]}")
                 return f"Blocked (profile {prof}): {msg}"
             # Approved once by user -> run as requested
         elif prof == "L2":
+            ro_argv = _try_readonly_auto_exec(cmd_str)
+            if ro_argv is not None:
+                _audit("win_exec_auto_ro", f"profile=L2 cmd={cmd_str[:160]}")
+                return _launch_managed_process(ro_argv, work_dir, cmd_str, wait_sec)
             need_approval = False
             reason = ""
             if SHELL_META_RE.search(cmd_str):
@@ -1028,6 +1197,23 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         if path == "/health":
             resp = JSONResponse({"status": "ok", "service": "WinControl_MCP"})
             await resp(scope, receive, send)
+            return
+
+        if path == "/transfer":
+            qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8"))
+            tok = (qs.get("token") or [""])[0]
+            try:
+                rel_p = _verify_transfer_token(tok)
+                fp = _safe_path(rel_p)
+                if not fp.is_file():
+                    resp = JSONResponse({"error": "File not found"}, status_code=404)
+                    await resp(scope, receive, send)
+                    return
+                resp = FileResponse(str(fp), filename=fp.name)
+                await resp(scope, receive, send)
+            except Exception as exc:
+                resp = JSONResponse({"error": str(exc)}, status_code=403)
+                await resp(scope, receive, send)
             return
 
         if BEARER_TOKEN:

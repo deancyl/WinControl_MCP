@@ -107,13 +107,15 @@ def main() -> int:
         assert "Blocked (profile L0)" in _call_tool("win_exec", {"command": "py -3 --version"}), "L0 should block exec"
         print("[PASS] L0 (Read-Only) enforcement verified")
 
-        # L1: allow write/edit, block exec
+        # L1: allow write/edit & read-only auto-exec (py -3 --version), block arbitrary exec
         _set_prof("L1")
         tmp_name = "_smoke_v020.py"
         w_l1 = _call_tool("win_write", {"path": tmp_name, "content": "a = 'old1'\nb = 'old2'\n", "overwrite": True})
         assert tmp_name in w_l1, w_l1
-        assert "Blocked (profile L1)" in _call_tool("win_exec", {"command": "py -3 --version"}), "L1 should block exec"
-        print("[PASS] L1 (Sandbox Edit) enforcement verified")
+        l1_ro_ok = _call_tool("win_exec", {"command": "py -3 --version"})
+        assert "exit_code=0" in l1_ro_ok and "Python 3." in l1_ro_ok, l1_ro_ok
+        assert "Blocked (profile L1)" in _call_tool("win_exec", {"command": "Write-Output 'hi'"}), "L1 should block arbitrary PowerShell"
+        print("[PASS] L1 (Sandbox Edit + Read-Only auto-exec bypass) verified")
 
         # L2: allowlist command (py), block shell chaining & non-allowlist & win_run_python
         _set_prof("L2")
@@ -214,7 +216,48 @@ def main() -> int:
         CFG["l3_lease_until"] = orig_lease
         CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    # 9. Sysinfo confirms ripgrep engine
+    # 9. Office (.docx / .xlsx) outline/read + signed transfer URL
+    root_dir = pathlib.Path(CFG["default_root"])
+    docx_p = root_dir / "_smoke_test.docx"
+    xlsx_p = root_dir / "_smoke_test.xlsx"
+    try:
+        from docx import Document
+        from openpyxl import Workbook
+
+        doc = Document()
+        doc.add_heading("测试标题", level=1)
+        doc.add_paragraph("WinControl Office 解析正常")
+        doc.save(str(docx_p))
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "DataSheet"
+        ws.append(["项目", "状态"])
+        ws.append(["WinControl", "OK"])
+        wb.save(str(xlsx_p))
+
+        assert "测试标题" in _call_tool("win_outline", {"path": "_smoke_test.docx"})
+        assert "WinControl Office 解析正常" in _call_tool("win_read", {"path": "_smoke_test.docx"})
+        assert "DataSheet" in _call_tool("win_outline", {"path": "_smoke_test.xlsx"})
+        assert "WinControl | OK" in _call_tool("win_read", {"path": "_smoke_test.xlsx"})
+
+        tr_res = _call_tool("win_create_transfer_url", {"path": "_smoke_test.docx", "ttl_sec": 120})
+        raw_url = tr_res.splitlines()[0].split("url=", 1)[1]
+        # Replace public URL prefix with local URL for loopback test
+        local_tr_url = URL + "/transfer?" + raw_url.split("/transfer?", 1)[1]
+        with OPENER.open(local_tr_url, timeout=5) as r:
+            assert r.status == 200 and r.read() == docx_p.read_bytes()
+        try:
+            OPENER.open(local_tr_url + "tamper", timeout=5)
+            raise AssertionError("Tampered transfer token should fail!")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+        print("[PASS] DOCX/XLSX outline/read & HMAC signed /transfer download verified")
+    finally:
+        docx_p.unlink(missing_ok=True)
+        xlsx_p.unlink(missing_ok=True)
+
+    # 10. Sysinfo confirms ripgrep engine
     sys_res = _call_tool("win_sysinfo", {"include_ports": False})
     assert "Search: ripgrep" in sys_res, sys_res
     print("[PASS] win_sysinfo confirmed Search: ripgrep")

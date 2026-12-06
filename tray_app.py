@@ -157,6 +157,8 @@ class WinControlDesktopApp:
         self._show_cf = False
         self._log_src = "audit"
         self._active_approvals: set[str] = set()
+        self._explorer_pids: set[int] = set()
+        self._tray_lock = threading.Lock()
 
         self._build_ui()
         self._load_cfg_to_ui()
@@ -542,17 +544,45 @@ class WinControlDesktopApp:
         if self.root.state() != "withdrawn":
             self._refresh_logs()
 
+    def _recreate_tray(self) -> None:
+        """Rebuild tray icon after explorer.exe restart or sleep/wake resume."""
+        with self._tray_lock:
+            old = self._tray
+            self._tray = None
+        if old is not None:
+            try:
+                old.stop()
+            except Exception:
+                pass
+        self._start_tray()
+        self._refresh_once()
+
     def _poll_loop(self) -> None:
         wake_flag = LOG_DIR / "show_window.flag"
         tick = 0
+        last_wall = time.time()
+        self._explorer_pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info.get("name") or "").lower() == "explorer.exe"}
         while not self._stop_event.is_set():
             try:
+                now = time.time()
+                wall_gap = now - last_wall
+                last_wall = now
+                if wall_gap > 12.0:
+                    self._recreate_tray()
+
                 self._check_approvals()
                 if wake_flag.is_file():
                     wake_flag.unlink(missing_ok=True)
                     self.show_window()
                 if tick % 8 == 0:
-                    self._refresh_once()
+                    cur_exp = {p.pid for p in psutil.process_iter(["name"]) if (p.info.get("name") or "").lower() == "explorer.exe"}
+                    if cur_exp and self._explorer_pids and cur_exp != self._explorer_pids:
+                        self._explorer_pids = cur_exp
+                        self._recreate_tray()
+                    else:
+                        if cur_exp:
+                            self._explorer_pids = cur_exp
+                        self._refresh_once()
                 tick += 1
             except Exception:
                 pass
