@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.1.0: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.2: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -239,6 +239,9 @@ def _safe_path(user_path: str) -> Path:
     if not any(_is_under_root(resolved, root) for root in ALLOWED_ROOTS):
         raise PermissionError(f"Path outside allowed workspace roots: {resolved}")
 
+    if _is_under_root(resolved, BASE_DIR):
+        raise PermissionError(f"Access denied to WinControl_MCP internal directory: {resolved}")
+
     if resolved == CONFIG_PATH.resolve() or resolved.name.lower() in BLOCKED_FILENAMES:
         raise PermissionError(f"Access denied to protected credential file: {resolved.name}")
 
@@ -277,6 +280,36 @@ def _scrub_secrets(text: str) -> str:
     return out
 
 
+def _l2_unsafe_arg_reason(exe: str, args: list[str]) -> str | None:
+    """Return a human-readable reason if allowlisted executable args can bypass sandbox/approval."""
+    if exe == "rg":
+        for a in args:
+            al = a.lower()
+            if al in {"--pre", "--pre-glob"} or al.startswith(("--pre=", "--pre-glob=")):
+                return "ripgrep --pre preprocessor"
+    elif exe == "git":
+        unsafe_prefixes = (
+            "--exec",
+            "-c",
+            "--upload-pack",
+            "--receive-pack",
+            "--ext-diff",
+            "--textconv",
+            "--output",
+            "--git-dir",
+            "--work-tree",
+        )
+        for a in args:
+            if a.lower().startswith(unsafe_prefixes):
+                return f"git dangerous flag ({a.split('=', 1)[0]})"
+    elif exe in {"py", "python"}:
+        rest = args[1:] if (exe == "py" and args and args[0] == "-3") else args
+        for a in rest:
+            if a == "-c" or a.startswith("-c"):
+                return "inline python (-c)"
+    return None
+
+
 def _try_readonly_auto_exec(cmd_str: str) -> list[str] | None:
     """Return safe argv if cmd_str is a strictly read-only, non-chained diagnostic command."""
     if SHELL_META_RE.search(cmd_str):
@@ -292,16 +325,17 @@ def _try_readonly_auto_exec(cmd_str: str) -> list[str] | None:
     exe = Path(clean[0]).stem.lower()
     args = clean[1:]
 
+    if _l2_unsafe_arg_reason(exe, args):
+        return None
+
     if exe == "rg" and RG_PATH:
         clean[0] = RG_PATH
         return clean
     if exe == "git" and args and args[0].lower() in {"status", "diff", "log", "show", "branch", "rev-parse"}:
-        if any(a.lower().startswith(("--exec", "-c", "--upload-pack", "--receive-pack")) for a in args):
-            return None
         return clean
     if exe in {"py", "python"}:
         rest = args[1:] if (exe == "py" and args and args[0] == "-3") else args
-        if rest in (["--version"], ["-V"]) or (len(rest) >= 2 and rest[0] == "-m" and rest[1] == "pytest"):
+        if rest in (["--version"], ["-V"]):
             return clean
     if exe == "ffprobe":
         return clean
@@ -1018,15 +1052,20 @@ def win_exec(command: str, cwd: str = ".", timeout_sec: int = 20) -> str:
                 tokens = shlex.split(cmd_str, posix=False)
                 if not tokens:
                     return "Error: invalid command"
-                exe_name = Path(tokens[0].strip("\"'")).stem.lower()
+                clean_argv = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t for t in tokens]
+                exe_name = Path(clean_argv[0]).stem.lower()
                 if exe_name not in allowlist:
                     need_approval = True
                     reason = f"'{exe_name}' not in L2 allowlist"
                 else:
-                    clean_argv = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t for t in tokens]
-                    if exe_name == "rg" and RG_PATH:
-                        clean_argv[0] = RG_PATH
-                    return _launch_managed_process(clean_argv, work_dir, cmd_str, wait_sec)
+                    unsafe_reason = _l2_unsafe_arg_reason(exe_name, clean_argv[1:])
+                    if unsafe_reason:
+                        need_approval = True
+                        reason = unsafe_reason
+                    else:
+                        if exe_name == "rg" and RG_PATH:
+                            clean_argv[0] = RG_PATH
+                        return _launch_managed_process(clean_argv, work_dir, cmd_str, wait_sec)
             if need_approval:
                 ok, msg = _request_desktop_approval("win_exec", f"[{reason}] {cmd_str}")
                 if not ok:
@@ -1180,7 +1219,19 @@ _mcp_app = mcp.streamable_http_app(
 
 _AUTH_FAILS: dict[str, list[float]] = {}
 _AUTH_BANS: dict[str, float] = {}
+_LAST_RATE_PRUNE: float = 0.0
 _RATE_LOCK = threading.Lock()
+
+
+def _prune_rate_tables_locked(now: float) -> None:
+    global _LAST_RATE_PRUNE
+    if now - _LAST_RATE_PRUNE < 60.0 and len(_AUTH_FAILS) < 512 and len(_AUTH_BANS) < 512:
+        return
+    _LAST_RATE_PRUNE = now
+    for k in [ip for ip, until in _AUTH_BANS.items() if until <= now]:
+        del _AUTH_BANS[k]
+    for k in [ip for ip, ts in _AUTH_FAILS.items() if not ts or now - ts[-1] >= 60.0]:
+        del _AUTH_FAILS[k]
 
 
 def _client_ip(scope: dict[str, Any], headers: dict[bytes, bytes]) -> str:
@@ -1222,6 +1273,7 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             now = time.time()
 
             with _RATE_LOCK:
+                _prune_rate_tables_locked(now)
                 ban_until = _AUTH_BANS.get(ip, 0.0)
                 if ban_until > now:
                     resp = JSONResponse({"error": "Too Many Requests"}, status_code=429)

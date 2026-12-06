@@ -115,19 +115,36 @@ def main() -> int:
         l1_ro_ok = _call_tool("win_exec", {"command": "py -3 --version"})
         assert "exit_code=0" in l1_ro_ok and "Python 3." in l1_ro_ok, l1_ro_ok
         assert "Blocked (profile L1)" in _call_tool("win_exec", {"command": "Write-Output 'hi'"}), "L1 should block arbitrary PowerShell"
-        print("[PASS] L1 (Sandbox Edit + Read-Only auto-exec bypass) verified")
+        for bypass_cmd in (
+            "py -3 -m pytest --version",
+            "rg --pre=cmd foo",
+            "rg --pre-glob=*.py foo",
+            "git diff --ext-diff",
+            "git diff --output=out.txt",
+            "git -C .. status",
+            "git show --textconv HEAD",
+        ):
+            res = _call_tool("win_exec", {"command": bypass_cmd})
+            assert "Blocked (profile L1)" in res, f"L1 should block {bypass_cmd}, got: {res}"
+        print("[PASS] L1 (Sandbox Edit + Hardened Read-Only auto-exec) verified")
 
-        # L2: allowlist command (py), block shell chaining & non-allowlist & win_run_python
+        # L2: allowlist command (py), block shell chaining, dangerous args, non-allowlist & win_run_python
         _set_prof("L2")
         l2_ok = _call_tool("win_exec", {"command": "py -3 --version"})
         assert "exit_code=0" in l2_ok and "Python 3." in l2_ok, l2_ok
         l2_chain = _call_tool("win_exec", {"command": "py -3 --version; whoami"})
         assert "Blocked (profile L2" in l2_chain, l2_chain
+        l2_pyc = _call_tool("win_exec", {"command": 'py -3 -c "print(1)"'})
+        assert "inline python (-c)" in l2_pyc, l2_pyc
+        l2_rg_pre = _call_tool("win_exec", {"command": "rg --pre=cmd foo"})
+        assert "ripgrep --pre preprocessor" in l2_rg_pre, l2_rg_pre
+        l2_git_ext = _call_tool("win_exec", {"command": "git diff --ext-diff"})
+        assert "git dangerous flag" in l2_git_ext, l2_git_ext
         l2_non = _call_tool("win_exec", {"command": "plink -V"})
         assert "not in L2 allowlist" in l2_non, l2_non
         l2_py = _call_tool("win_run_python", {"code": "print(1)"})
         assert "Blocked (profile L2)" in l2_py, l2_py
-        print("[PASS] L2 (Allowlist Exec) enforcement verified")
+        print("[PASS] L2 (Allowlist Exec + Dangerous Arg Guard) verified")
 
         # L3 Lease: active lease overrides L1 -> L3; expired lease auto-falls back to L1
         _set_cfg(security_profile="L1", read_only_mode=False, l3_lease_until=time.time() + 60)
@@ -261,6 +278,21 @@ def main() -> int:
     sys_res = _call_tool("win_sysinfo", {"include_ports": False})
     assert "Search: ripgrep" in sys_res, sys_res
     print("[PASS] win_sysinfo confirmed Search: ripgrep")
+
+    # 11. Hard isolation of WinControl_MCP BASE_DIR even if parent dir is in ALLOWED_ROOTS
+    import server as _srv
+    orig_roots = list(_srv.ALLOWED_ROOTS)
+    try:
+        _srv.ALLOWED_ROOTS.append(_srv.BASE_DIR.parent)
+        for internal_target in (_srv.BASE_DIR / "audit.log", _srv.APPROVAL_DIR / "apr_test.json", _srv.BASE_DIR / "server.py"):
+            try:
+                _srv._safe_path(str(internal_target))
+                raise AssertionError(f"BASE_DIR isolation failed for {internal_target}")
+            except PermissionError as pe:
+                assert "WinControl_MCP internal directory" in str(pe), pe
+        print("[PASS] BASE_DIR internal directory hard isolation verified")
+    finally:
+        _srv.ALLOWED_ROOTS[:] = orig_roots
     return 0
 
 

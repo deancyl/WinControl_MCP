@@ -386,6 +386,20 @@ class WinControlDesktopApp:
             except Exception:
                 continue
 
+    def _force_window_topmost(self, win: ctk.CTkToplevel) -> None:
+        if not win.winfo_exists():
+            return
+        try:
+            win.attributes("-topmost", True)
+            win.lift()
+            win.focus_force()
+            hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+            # HWND_TOPMOST = -1, SWP_NOSIZE|SWP_NOMOVE|SWP_SHOWWINDOW = 0x0043
+            ctypes.windll.user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0043)
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
     def _show_approval_dialog(self, req_file: Path, data: dict[str, Any]) -> None:
         req_id = str(data.get("id", req_file.stem))
         tool = str(data.get("tool", "win_exec"))
@@ -396,11 +410,8 @@ class WinControlDesktopApp:
             pass
 
         dlg = ctk.CTkToplevel(self.root)
+        dlg.withdraw()
         dlg.title("WinControl MCP 安全审批请求")
-        dlg.geometry("540x290")
-        dlg.attributes("-topmost", True)
-        dlg.lift()
-        dlg.focus_force()
 
         ctk.CTkLabel(dlg, text=f"Gemini Web 请求执行提权操作: {tool}", font=ctk.CTkFont(size=15, weight="bold"), text_color="#fbbf24").pack(anchor="w", padx=16, pady=(14, 6))
         box = ctk.CTkTextbox(dlg, height=130, font=ctk.CTkFont(family="Consolas", size=12))
@@ -430,6 +441,17 @@ class WinControlDesktopApp:
         ctk.CTkButton(btn_row, text="允许本次", width=110, fg_color="#16a34a", hover_color="#15803d", command=lambda: decide("allow_once")).pack(side="left", padx=4)
         ctk.CTkButton(btn_row, text="允许并开 L3 15分钟", width=150, fg_color="#0284c7", command=lambda: decide("allow_lease_15m")).pack(side="left", padx=4)
         ctk.CTkButton(btn_row, text="拒绝", width=90, fg_color="#991b1b", hover_color="#b91c1c", command=lambda: decide("deny")).pack(side="right", padx=4)
+
+        dlg.update_idletasks()
+        w, h = 560, 310
+        x = max(0, (dlg.winfo_screenwidth() - w) // 2)
+        y = max(0, (dlg.winfo_screenheight() - h) // 2)
+        dlg.geometry(f"{w}x{h}+{x}+{y}")
+        if self.root.state() != "withdrawn":
+            dlg.transient(self.root)
+        dlg.deiconify()
+        self._force_window_topmost(dlg)
+        dlg.after(150, lambda: self._force_window_topmost(dlg))
 
         created = float(data.get("created_at", time.time()))
         def tick_cd() -> None:

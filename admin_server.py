@@ -1,7 +1,7 @@
-"""Local-only management console for WinControl_MCP (127.0.0.1:8768).
+"""[DEPRECATED] Legacy local-only web management console (127.0.0.1:8768).
 
-Physically isolated from the MCP tunnel port (8767) so it is never exposed
-through Cloudflare Tunnel.
+Replaced by the native desktop GUI & system tray (`tray_app.py`) since v0.2.0.
+Kept only for backward reference; do not run alongside `tray_app.py`.
 """
 
 from __future__ import annotations
