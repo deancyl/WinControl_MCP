@@ -95,11 +95,22 @@ def _get_capture(cid: str) -> CaptureMeta | None:
 # ---------------------------------------------------------------------------
 # Window Enumeration & Sensitive Guard
 # ---------------------------------------------------------------------------
+_PID_NAME_CACHE: dict[int, tuple[float, str]] = {}
+
+
 def _proc_name_for_pid(pid: int) -> str:
+    now = time.time()
+    cached = _PID_NAME_CACHE.get(pid)
+    if cached and (now - cached[0]) < 3.0:
+        return cached[1]
     try:
-        return psutil.Process(pid).name().lower()
+        name = psutil.Process(pid).name().lower()
     except Exception:
-        return ""
+        name = ""
+    if len(_PID_NAME_CACHE) > 256:
+        _PID_NAME_CACHE.clear()
+    _PID_NAME_CACHE[pid] = (now, name)
+    return name
 
 
 def _check_window_allowed(hwnd: int) -> None:

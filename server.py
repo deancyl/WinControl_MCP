@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.3: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.5: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -551,6 +551,13 @@ def _prune_old_logs() -> None:
             if (f.name.startswith("t_") and f.suffix == ".log") or (f.name.startswith("_py_") and f.suffix == ".py"):
                 if f.stat().st_mtime < cutoff:
                     f.unlink(missing_ok=True)
+        # Rotate audit.log if >5MB to prevent unbounded disk growth
+        if AUDIT_LOG.is_file() and AUDIT_LOG.stat().st_size > 5 * 1024 * 1024:
+            bak = AUDIT_LOG.with_suffix(".log.1")
+            with _AUDIT_LOCK:
+                if AUDIT_LOG.is_file() and AUDIT_LOG.stat().st_size > 5 * 1024 * 1024:
+                    bak.unlink(missing_ok=True)
+                    AUDIT_LOG.replace(bak)
     except OSError:
         pass
 

@@ -1,9 +1,10 @@
-"""WinControl_MCP Native Desktop GUI (CustomTkinter) + System Tray (pystray)."""
+"""WinControl_MCP v0.2.5 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
 import ctypes
 import json
+import os
 import secrets
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import time
 import urllib.request
 import winsound
 from pathlib import Path
+from tkinter import filedialog
 from typing import Any
 
 import customtkinter as ctk
@@ -24,15 +26,27 @@ CONFIG_PATH = BASE_DIR / "config.json"
 LOG_DIR = BASE_DIR / ".logs"
 APPROVAL_DIR = LOG_DIR / "approvals"
 AUDIT_LOG = BASE_DIR / "audit.log"
+ASSETS_DIR = BASE_DIR / "assets"
+ICON_ICO = ASSETS_DIR / "wincontrol.ico"
+ICON_PNG = ASSETS_DIR / "wincontrol.png"
+
 CREATE_NO_WINDOW = 0x08000000
 TASK_NAME = "WinControl_MCP_Autostart"
-DEFAULT_L2 = ["py", "python", "git", "ffmpeg", "ffprobe", "rg", "adb"]
+DEFAULT_L2 = ["py", "python", "git", "ffmpeg", "ffprobe", "rg", "adb", "dotnet", "cargo"]
+COMMON_L2_TOOLS = ["py", "python", "git", "rg", "ffmpeg", "ffprobe", "adb", "dotnet", "cargo"]
 
 PROFILES = {
     "L0": "L0 纯只读",
     "L1": "L1 沙箱编辑",
     "L2": "L2 白名单命令",
     "L3": "L3 完整运维",
+}
+
+PROFILE_HINTS = {
+    "L0": "最高安全：禁止所有写入与命令执行，遥控输入强制压制。",
+    "L1": "日常推荐：仅允许沙箱内读写编辑 + 只读诊断命令（如 git/rg/版本探针），提权命令需 30s 弹窗确认。",
+    "L2": "开发提速：工作区内白名单命令（不含 py -c / 危险参数）免弹窗，其他命令需 30s 审批。",
+    "L3": "完全放行：工作区内全命令直通执行（建议优先使用 15/30 分钟临时租约）。",
 }
 
 UI_MODES = {
@@ -42,6 +56,8 @@ UI_MODES = {
 }
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_TRAY_ICON_CACHE: dict[tuple[bool, bool, str, str], Image.Image] = {}
+_BASE_TRAY_IMG: Image.Image | None = None
 
 
 def _acquire_singleton() -> bool:
@@ -86,62 +102,84 @@ def _ui_lease_remaining_sec(cfg: dict[str, Any]) -> int:
     return max(0, rem)
 
 
-def _probe_runtime(cfg: dict[str, Any]) -> dict[str, Any]:
-    host = str(cfg.get("bind_host", "127.0.0.1"))
-    port = int(cfg.get("bind_port", 8767))
-    mcp_ok = False
-    try:
-        with _NO_PROXY_OPENER.open(f"http://{host}:{port}/health", timeout=1.2) as r:
-            mcp_ok = json.loads(r.read().decode("utf-8")).get("status") == "ok"
-    except Exception:
-        pass
-
-    mcp_pids: list[int] = []
-    cf_pids: list[int] = []
-    base_low = str(BASE_DIR).lower()
-    for p in psutil.process_iter(["pid", "name", "cmdline"]):
-        try:
-            name = (p.info["name"] or "").lower()
-            cmd = " ".join(p.info["cmdline"] or []).lower()
-            if "python" in name and "wincontrol_mcp" in cmd and "server.py" in cmd and "admin_server.py" not in cmd:
-                mcp_pids.append(p.info["pid"])
-            elif name == "cloudflared.exe" and (base_low in cmd or "wincontrol_mcp" in cmd):
-                cf_pids.append(p.info["pid"])
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-
-    auto_res = subprocess.run(
+def _query_autostart() -> bool:
+    res = subprocess.run(
         ["schtasks", "/Query", "/TN", TASK_NAME],
         capture_output=True,
         creationflags=CREATE_NO_WINDOW,
     )
+    return res.returncode == 0
+
+
+def _probe_runtime(cfg: dict[str, Any], autostart_cached: bool) -> dict[str, Any]:
+    """Low-overhead runtime probe (no schtasks spawn, no global cmdline scan)."""
+    host = str(cfg.get("bind_host", "127.0.0.1"))
+    port = int(cfg.get("bind_port", 8767))
+    mcp_ok = False
+    try:
+        with _NO_PROXY_OPENER.open(f"http://{host}:{port}/health", timeout=1.0) as r:
+            mcp_ok = json.loads(r.read().decode("utf-8")).get("status") == "ok"
+    except Exception:
+        pass
+
+    cf_pids: list[int] = []
+    base_low = str(BASE_DIR).lower()
+    for p in psutil.process_iter(["pid", "name"]):
+        try:
+            if (p.info["name"] or "").lower() == "cloudflared.exe":
+                cmd = " ".join(p.cmdline() or []).lower()
+                if base_low in cmd or "wincontrol_mcp" in cmd:
+                    cf_pids.append(p.info["pid"])
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
     return {
         "mcp_ok": mcp_ok,
-        "mcp_pids": mcp_pids,
         "cf_ok": len(cf_pids) > 0,
         "cf_pids": cf_pids,
-        "autostart": auto_res.returncode == 0,
+        "autostart": autostart_cached,
         "profile": _get_profile(cfg),
         "ui_mode": _get_ui_mode(cfg),
     }
 
 
-def _make_tray_icon(mcp_ok: bool, cf_ok: bool, profile: str, ui_mode: str = "off") -> Image.Image:
-    if not mcp_ok:
-        fill = "#ef4444"  # Red: offline
-    elif not cf_ok:
-        fill = "#f59e0b"  # Amber: local only
-    elif ui_mode == "control":
-        fill = "#a855f7"  # Purple: active UI Remote control lease
-    elif profile in ("L0", "L1"):
-        fill = "#38bdf8"  # Sky Blue: safe read-only / sandbox edit
+def _get_base_tray_image() -> Image.Image:
+    global _BASE_TRAY_IMG
+    if _BASE_TRAY_IMG is not None:
+        return _BASE_TRAY_IMG
+    if ICON_PNG.is_file():
+        _BASE_TRAY_IMG = Image.open(ICON_PNG).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
     else:
-        fill = "#22c55e"  # Green: L2/L3 active + tunnel online
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle((4, 4, 60, 60), radius=14, fill="#0f172a", outline="#38bdf8", width=4)
+        _BASE_TRAY_IMG = img
+    return _BASE_TRAY_IMG
 
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    draw.ellipse((4, 4, 60, 60), fill="#0f172a", outline=fill, width=6)
-    draw.ellipse((20, 20, 44, 44), fill=fill)
+
+def _make_tray_icon(mcp_ok: bool, cf_ok: bool, profile: str, ui_mode: str = "off") -> Image.Image:
+    key = (mcp_ok, cf_ok, profile, ui_mode)
+    cached = _TRAY_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    if not mcp_ok:
+        dot = "#ef4444"  # Red: offline
+    elif not cf_ok:
+        dot = "#f59e0b"  # Amber: local only
+    elif ui_mode == "control":
+        dot = "#a855f7"  # Purple: active UI Remote control lease
+    elif profile in ("L0", "L1"):
+        dot = "#38bdf8"  # Sky Blue: safe read-only / sandbox edit
+    else:
+        dot = "#22c55e"  # Green: L2/L3 active + tunnel online
+
+    img = _get_base_tray_image().copy()
+    d = ImageDraw.Draw(img)
+    # High-contrast bottom-right status badge
+    d.ellipse((38, 38, 62, 62), fill="#020617", outline="#e2e8f0", width=2)
+    d.ellipse((42, 42, 58, 58), fill=dot)
+    _TRAY_ICON_CACHE[key] = img
     return img
 
 
@@ -166,164 +204,305 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 原生控制台")
-        self.root.geometry("920x740")
-        self.root.minsize(780, 620)
+        self.root.title("WinControl MCP 控制台 v0.2.5")
+        self.root.geometry("900x660")
+        self.root.minsize(820, 600)
+        if ICON_ICO.is_file():
+            try:
+                self.root.iconbitmap(str(ICON_ICO))
+            except Exception:
+                pass
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
 
-        self._tray: pystray.Icon | None = None
-        self._stop_event = threading.Event()
-        self._last_state: dict[str, Any] = {}
         self._show_bearer = False
         self._show_cf = False
         self._log_src = "audit"
+        self._log_sig: tuple[str, int, int] | None = None
+        self._stop_event = threading.Event()
+        self._tray: pystray.Icon | None = None
+        self._tray_lock = threading.Lock()
+        self._last_tray_sig: tuple[bool, bool, str, str] | None = None
+        self._last_state: dict[str, Any] = {}
+        self._autostart_cached: bool = False
         self._active_approvals: set[str] = set()
         self._explorer_pids: set[int] = set()
-        self._tray_lock = threading.Lock()
+        self._dirty_restart = False
+        self._dirty_hot = False
+        self._root_items: list[str] = []
 
         self._build_ui()
         self._load_cfg_to_ui()
+        self._start_tray()
+
+        threading.Thread(target=self._init_autostart_async, daemon=True).start()
+        threading.Thread(target=self._poll_loop, daemon=True).start()
+
         if start_minimized:
             self.root.withdraw()
 
-        self._start_tray()
-        threading.Thread(target=self._poll_loop, daemon=True).start()
+    def _init_autostart_async(self) -> None:
+        self._autostart_cached = _query_autostart()
+        self._refresh_once()
 
     # ------------------------------------------------------------------
-    # UI Layout
+    # UI Layout (Header + 3 Tabs)
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         self.root.grid_columnconfigure(0, weight=1)
-        self.root.grid_rowconfigure(3, weight=1)
+        self.root.grid_rowconfigure(2, weight=1)
 
-        # Header
+        # 1. Header & Service Actions
         hdr = ctk.CTkFrame(self.root, corner_radius=10)
         hdr.grid(row=0, column=0, padx=14, pady=(12, 6), sticky="ew")
         hdr.grid_columnconfigure(0, weight=1)
 
         title_box = ctk.CTkFrame(hdr, fg_color="transparent")
-        title_box.grid(row=0, column=0, padx=12, pady=10, sticky="w")
+        title_box.grid(row=0, column=0, padx=14, pady=10, sticky="w")
         ctk.CTkLabel(title_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
-        self.lbl_sub = ctk.CTkLabel(title_box, text="无浏览器原生桌面引擎 · 仅本机操控 + 系统托盘常驻", text_color="#94a3b8", font=ctk.CTkFont(size=12))
+        self.lbl_sub = ctk.CTkLabel(
+            title_box,
+            text="双轨混合桌面引擎 v0.2.5 · 低耗常驻托盘 + 实时安全隔离",
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=12),
+        )
         self.lbl_sub.pack(anchor="w")
 
         btn_box = ctk.CTkFrame(hdr, fg_color="transparent")
-        btn_box.grid(row=0, column=1, padx=12, pady=10, sticky="e")
-        ctk.CTkButton(btn_box, text="启动全部", width=84, command=lambda: self._bg_action("start")).pack(side="left", padx=4)
-        ctk.CTkButton(btn_box, text="重启生效", width=84, fg_color="#334155", command=lambda: self._bg_action("restart")).pack(side="left", padx=4)
-        ctk.CTkButton(btn_box, text="停止全部", width=84, fg_color="#991b1b", hover_color="#b91c1c", command=lambda: self._bg_action("stop")).pack(side="left", padx=4)
+        btn_box.grid(row=0, column=1, padx=14, pady=10, sticky="e")
+        ctk.CTkButton(btn_box, text="启动全部", width=82, command=lambda: self._bg_action("start")).pack(side="left", padx=4)
+        ctk.CTkButton(btn_box, text="重启服务", width=82, fg_color="#334155", command=lambda: self._bg_action("restart")).pack(side="left", padx=4)
+        ctk.CTkButton(btn_box, text="停止全部", width=82, fg_color="#991b1b", hover_color="#b91c1c", command=lambda: self._bg_action("stop")).pack(side="left", padx=4)
 
-        # Status & Profile Bar
+        # 2. Live Status Strip
         bar = ctk.CTkFrame(self.root, corner_radius=10)
-        bar.grid(row=1, column=0, padx=14, pady=6, sticky="ew")
+        bar.grid(row=1, column=0, padx=14, pady=(0, 6), sticky="ew")
         bar.grid_columnconfigure((0, 1, 2), weight=1)
 
         self.lbl_mcp = ctk.CTkLabel(bar, text="MCP (8767): 检测中...", font=ctk.CTkFont(size=13, weight="bold"))
-        self.lbl_mcp.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="w")
+        self.lbl_mcp.grid(row=0, column=0, padx=14, pady=10, sticky="w")
 
         self.lbl_cf = ctk.CTkLabel(bar, text="隧道 (cloudflared): 检测中...", font=ctk.CTkFont(size=13, weight="bold"))
-        self.lbl_cf.grid(row=0, column=1, padx=12, pady=(10, 4), sticky="w")
+        self.lbl_cf.grid(row=0, column=1, padx=14, pady=10, sticky="w")
 
-        auto_frm = ctk.CTkFrame(bar, fg_color="transparent")
-        auto_frm.grid(row=0, column=2, padx=12, pady=(8, 4), sticky="e")
-        self.btn_auto = ctk.CTkButton(auto_frm, text="开机自启: ...", width=130, fg_color="#334155", command=self._toggle_autostart)
-        self.btn_auto.pack()
+        right_st = ctk.CTkFrame(bar, fg_color="transparent")
+        right_st.grid(row=0, column=2, padx=14, pady=8, sticky="e")
+        self.lbl_badge = ctk.CTkLabel(right_st, text="L1 | Remote: OFF", text_color="#38bdf8", font=ctk.CTkFont(size=12, weight="bold"))
+        self.lbl_badge.pack(side="left", padx=(0, 10))
+        self.btn_auto = ctk.CTkButton(right_st, text="开机自启: ...", width=124, fg_color="#334155", command=self._toggle_autostart)
+        self.btn_auto.pack(side="left")
 
-        prof_row = ctk.CTkFrame(bar, fg_color="transparent")
-        prof_row.grid(row=1, column=0, columnspan=3, padx=12, pady=(4, 10), sticky="ew")
-        ctk.CTkLabel(prof_row, text="权限档位 (热生效):", font=ctk.CTkFont(size=13, weight="bold")).pack(side="left", padx=(0, 8))
-        self.seg_prof = ctk.CTkSegmentedButton(
-            prof_row,
-            values=list(PROFILES.values()),
-            command=self._on_profile_selected,
+        # 3. Three-Tab Workspace
+        self.tabs = ctk.CTkTabview(self.root, corner_radius=10)
+        self.tabs.grid(row=2, column=0, padx=14, pady=(0, 12), sticky="nsew")
+        tab_ctrl = self.tabs.add("控制台与权限")
+        tab_cfg = self.tabs.add("连接与安全设置")
+        tab_logs = self.tabs.add("实时日志")
+
+        self._build_control_tab(tab_ctrl)
+        self._build_settings_tab(tab_cfg)
+        self._build_logs_tab(tab_logs)
+
+    def _build_control_tab(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+
+        # Card 1: Security Profile
+        c1 = ctk.CTkFrame(parent, corner_radius=10)
+        c1.grid(row=0, column=0, padx=10, pady=(10, 8), sticky="ew")
+        c1.grid_columnconfigure(0, weight=1)
+
+        r1 = ctk.CTkFrame(c1, fg_color="transparent")
+        r1.grid(row=0, column=0, padx=14, pady=(12, 6), sticky="ew")
+        ctk.CTkLabel(r1, text="安全权限档位 (热生效)", font=ctk.CTkFont(size=14, weight="bold")).pack(side="left", padx=(0, 10))
+        self.btn_lease = ctk.CTkButton(r1, text="L3 临时 15分", width=116, fg_color="#0f766e", hover_color="#115e59", command=lambda: self._grant_lease(15))
+        self.btn_lease.pack(side="right")
+
+        self.seg_prof = ctk.CTkSegmentedButton(c1, values=list(PROFILES.values()), command=self._on_profile_selected)
+        self.seg_prof.grid(row=1, column=0, padx=14, pady=4, sticky="ew")
+
+        self.lbl_prof_hint = ctk.CTkLabel(c1, text=PROFILE_HINTS["L1"], text_color="#94a3b8", font=ctk.CTkFont(size=12), anchor="w")
+        self.lbl_prof_hint.grid(row=2, column=0, padx=14, pady=(4, 12), sticky="ew")
+
+        # Card 2: Dual-Track UI Remote
+        c2 = ctk.CTkFrame(parent, corner_radius=10)
+        c2.grid(row=1, column=0, padx=10, pady=8, sticky="ew")
+        c2.grid_columnconfigure(0, weight=1)
+
+        r2 = ctk.CTkFrame(c2, fg_color="transparent")
+        r2.grid(row=0, column=0, padx=14, pady=(12, 6), sticky="ew")
+        ctk.CTkLabel(r2, text="桌面遥控 Remote (双轨混合)", font=ctk.CTkFont(size=14, weight="bold")).pack(side="left", padx=(0, 10))
+        self.btn_ui_lease = ctk.CTkButton(r2, text="遥控 15分", width=116, fg_color="#7e22ce", hover_color="#6b21a8", command=lambda: self._grant_ui_lease(15))
+        self.btn_ui_lease.pack(side="right")
+
+        self.seg_ui = ctk.CTkSegmentedButton(c2, values=list(UI_MODES.values()), command=self._on_ui_mode_selected)
+        self.seg_ui.grid(row=1, column=0, padx=14, pady=4, sticky="ew")
+
+        ctk.CTkLabel(
+            c2,
+            text="默认关闭 (Off)；Observe 仅可看窗口树与截图；Control 租约期间连贯点击免打断，随时可急停。",
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=12),
+            anchor="w",
+        ).grid(row=2, column=0, padx=14, pady=(4, 12), sticky="ew")
+
+        # Card 3: Quick Actions & Interactive Approval Switch
+        c3 = ctk.CTkFrame(parent, corner_radius=10)
+        c3.grid(row=2, column=0, padx=10, pady=8, sticky="ew")
+        c3.grid_columnconfigure(0, weight=1)
+
+        row_q = ctk.CTkFrame(c3, fg_color="transparent")
+        row_q.grid(row=0, column=0, padx=14, pady=12, sticky="ew")
+        self.var_approval = ctk.BooleanVar(value=True)
+        self.sw_approval = ctk.CTkSwitch(
+            row_q,
+            text="提权操作需桌面 30s 弹窗确认",
+            variable=self.var_approval,
+            command=self._toggle_interactive_approval,
         )
-        self.seg_prof.pack(side="left", fill="x", expand=True)
-        self.btn_lease = ctk.CTkButton(prof_row, text="L3临时15分", width=96, fg_color="#0f766e", hover_color="#115e59", command=lambda: self._grant_lease(15))
-        self.btn_lease.pack(side="left", padx=(8, 0))
+        self.sw_approval.pack(side="left")
 
-        ui_row = ctk.CTkFrame(bar, fg_color="transparent")
-        ui_row.grid(row=2, column=0, columnspan=3, padx=12, pady=(0, 10), sticky="ew")
-        ctk.CTkLabel(ui_row, text="桌面遥控 (Remote):", font=ctk.CTkFont(size=13, weight="bold")).pack(side="left", padx=(0, 8))
-        self.seg_ui = ctk.CTkSegmentedButton(
-            ui_row,
-            values=list(UI_MODES.values()),
-            command=self._on_ui_mode_selected,
-        )
-        self.seg_ui.pack(side="left", fill="x", expand=True)
-        self.btn_ui_lease = ctk.CTkButton(ui_row, text="遥控15分", width=96, fg_color="#7e22ce", hover_color="#6b21a8", command=lambda: self._grant_ui_lease(15))
-        self.btn_ui_lease.pack(side="left", padx=(8, 0))
+        ctk.CTkButton(
+            row_q,
+            text="复制 Gemini MCP URL",
+            width=164,
+            command=lambda: self._copy(self.ent_endpoint.get()),
+        ).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(
+            row_q,
+            text="打开工作区",
+            width=100,
+            fg_color="#334155",
+            command=self._open_default_workspace,
+        ).pack(side="right", padx=6)
 
-        # Config Form
-        form = ctk.CTkFrame(self.root, corner_radius=10)
-        form.grid(row=2, column=0, padx=14, pady=6, sticky="ew")
-        form.grid_columnconfigure(1, weight=1)
+    def _build_settings_tab(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(0, weight=1)
 
-        # Endpoint URL
-        ctk.CTkLabel(form, text="Gemini MCP URL").grid(row=0, column=0, padx=12, pady=6, sticky="w")
-        self.ent_endpoint = ctk.CTkEntry(form)
+        scroll = ctk.CTkScrollableFrame(parent, fg_color="transparent")
+        scroll.grid(row=0, column=0, padx=4, pady=4, sticky="nsew")
+        scroll.grid_columnconfigure(1, weight=1)
+
+        # Endpoint preview (readonly-ish convenience)
+        ctk.CTkLabel(scroll, text="Gemini MCP URL").grid(row=0, column=0, padx=10, pady=6, sticky="w")
+        self.ent_endpoint = ctk.CTkEntry(scroll)
         self.ent_endpoint.grid(row=0, column=1, padx=6, pady=6, sticky="ew")
-        ctk.CTkButton(form, text="复制 URL", width=96, command=lambda: self._copy(self.ent_endpoint.get())).grid(row=0, column=2, padx=(4, 12), pady=6)
+        ctk.CTkButton(scroll, text="复制 URL", width=96, command=lambda: self._copy(self.ent_endpoint.get())).grid(row=0, column=2, padx=(4, 10), pady=6)
 
-        # Bearer Token
-        ctk.CTkLabel(form, text="Bearer Token").grid(row=1, column=0, padx=12, pady=6, sticky="w")
-        self.ent_bearer = ctk.CTkEntry(form, show="*")
-        self.ent_bearer.grid(row=1, column=1, padx=6, pady=6, sticky="ew")
-        b_btns = ctk.CTkFrame(form, fg_color="transparent")
-        b_btns.grid(row=1, column=2, padx=(4, 12), pady=6)
-        ctk.CTkButton(b_btns, text="显隐", width=48, fg_color="#334155", command=self._toggle_bearer).pack(side="left", padx=2)
-        ctk.CTkButton(b_btns, text="复制", width=48, command=lambda: self._copy(self.ent_bearer.get())).pack(side="left", padx=2)
-        ctk.CTkButton(b_btns, text="轮换", width=48, fg_color="#475569", command=self._regen_bearer).pack(side="left", padx=2)
+        # Public URL (restart)
+        ctk.CTkLabel(scroll, text="公网域名根地址").grid(row=1, column=0, padx=10, pady=6, sticky="w")
+        self.ent_pub = ctk.CTkEntry(scroll, placeholder_text="https://your-host.example.com")
+        self.ent_pub.grid(row=1, column=1, columnspan=2, padx=(6, 10), pady=6, sticky="ew")
+        self.ent_pub.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=True))
 
-        # Public URL
-        ctk.CTkLabel(form, text="公网域名根地址").grid(row=2, column=0, padx=12, pady=6, sticky="w")
-        self.ent_pub = ctk.CTkEntry(form, placeholder_text="https://your-host.example.com")
-        self.ent_pub.grid(row=2, column=1, columnspan=2, padx=(6, 12), pady=6, sticky="ew")
+        # Bearer Token (restart)
+        ctk.CTkLabel(scroll, text="Bearer Token").grid(row=2, column=0, padx=10, pady=6, sticky="w")
+        self.ent_bearer = ctk.CTkEntry(scroll, show="*")
+        self.ent_bearer.grid(row=2, column=1, padx=6, pady=6, sticky="ew")
+        self.ent_bearer.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=True))
+        b_btns = ctk.CTkFrame(scroll, fg_color="transparent")
+        b_btns.grid(row=2, column=2, padx=(4, 10), pady=6)
+        ctk.CTkButton(b_btns, text="显隐", width=46, fg_color="#334155", command=self._toggle_bearer).pack(side="left", padx=2)
+        ctk.CTkButton(b_btns, text="复制", width=46, command=lambda: self._copy(self.ent_bearer.get())).pack(side="left", padx=2)
+        ctk.CTkButton(b_btns, text="轮换", width=46, fg_color="#475569", command=self._regen_bearer).pack(side="left", padx=2)
 
-        # CF Token
-        ctk.CTkLabel(form, text="CF Tunnel Token").grid(row=3, column=0, padx=12, pady=6, sticky="w")
-        self.ent_cf = ctk.CTkEntry(form, show="*")
+        # CF Token (restart)
+        ctk.CTkLabel(scroll, text="CF Tunnel Token").grid(row=3, column=0, padx=10, pady=6, sticky="w")
+        self.ent_cf = ctk.CTkEntry(scroll, show="*")
         self.ent_cf.grid(row=3, column=1, padx=6, pady=6, sticky="ew")
-        ctk.CTkButton(form, text="显示/隐藏", width=96, fg_color="#334155", command=self._toggle_cf).grid(row=3, column=2, padx=(4, 12), pady=6)
+        self.ent_cf.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=True))
+        ctk.CTkButton(scroll, text="显隐", width=96, fg_color="#334155", command=self._toggle_cf).grid(row=3, column=2, padx=(4, 10), pady=6)
 
-        # Allowed roots & L2 allowlist
-        ctk.CTkLabel(form, text="白名单目录 (换行)").grid(row=4, column=0, padx=12, pady=6, sticky="nw")
-        self.txt_roots = ctk.CTkTextbox(form, height=58)
+        # Allowed roots visual list + Browse button (restart)
+        ctk.CTkLabel(scroll, text="白名单工作区目录").grid(row=4, column=0, padx=10, pady=6, sticky="nw")
+        self.txt_roots = ctk.CTkTextbox(scroll, height=74)
         self.txt_roots.grid(row=4, column=1, padx=6, pady=6, sticky="ew")
+        self.txt_roots.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=True))
+        root_btns = ctk.CTkFrame(scroll, fg_color="transparent")
+        root_btns.grid(row=4, column=2, padx=(4, 10), pady=6, sticky="n")
+        ctk.CTkButton(root_btns, text="+ 浏览添加", width=96, command=self._browse_add_root).pack(pady=(0, 4))
+        ctk.CTkLabel(root_btns, text="超时(秒):", font=ctk.CTkFont(size=11)).pack()
+        self.ent_timeout = ctk.CTkEntry(root_btns, width=64)
+        self.ent_timeout.pack(pady=2)
+        self.ent_timeout.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=True))
 
-        right_meta = ctk.CTkFrame(form, fg_color="transparent")
-        right_meta.grid(row=4, column=2, padx=(4, 12), pady=6, sticky="nsew")
-        ctk.CTkLabel(right_meta, text="超时(秒):").pack(side="left")
-        self.ent_timeout = ctk.CTkEntry(right_meta, width=52)
-        self.ent_timeout.pack(side="left", padx=4)
+        # L2 Quick Toggles + Custom input (hot)
+        ctk.CTkLabel(scroll, text="L2 允许命令 (热生效)").grid(row=5, column=0, padx=10, pady=6, sticky="nw")
+        l2_box = ctk.CTkFrame(scroll, fg_color="transparent")
+        l2_box.grid(row=5, column=1, columnspan=2, padx=6, pady=6, sticky="ew")
+        self._l2_vars: dict[str, ctk.BooleanVar] = {}
+        chk_grid = ctk.CTkFrame(l2_box, fg_color="transparent")
+        chk_grid.pack(fill="x")
+        for idx, tool in enumerate(COMMON_L2_TOOLS):
+            var = ctk.BooleanVar(value=True)
+            self._l2_vars[tool] = var
+            cb = ctk.CTkCheckBox(chk_grid, text=tool, variable=var, width=82, command=self._on_l2_checkbox_changed)
+            cb.grid(row=idx // 5, column=idx % 5, padx=4, pady=3, sticky="w")
+        self.ent_l2_extra = ctk.CTkEntry(l2_box, placeholder_text="自定义追加命令（逗号分隔，如 godot, node）")
+        self.ent_l2_extra.pack(fill="x", pady=(4, 0))
+        self.ent_l2_extra.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
 
-        ctk.CTkLabel(form, text="L2 允许命令 (逗号)").grid(row=5, column=0, padx=12, pady=6, sticky="w")
-        self.ent_l2 = ctk.CTkEntry(form)
-        self.ent_l2.grid(row=5, column=1, padx=6, pady=6, sticky="ew")
+        # Bottom Save Footer with Dirty Status
+        footer = ctk.CTkFrame(parent, corner_radius=8)
+        footer.grid(row=1, column=0, padx=6, pady=(4, 6), sticky="ew")
+        footer.grid_columnconfigure(0, weight=1)
+        self.lbl_dirty = ctk.CTkLabel(footer, text="配置已同步", text_color="#94a3b8", font=ctk.CTkFont(size=12))
+        self.lbl_dirty.grid(row=0, column=0, padx=12, pady=8, sticky="w")
+        self.btn_save_hot = ctk.CTkButton(footer, text="保存配置", width=96, command=lambda: self._save_cfg(False))
+        self.btn_save_hot.grid(row=0, column=1, padx=4, pady=8)
+        self.btn_save_restart = ctk.CTkButton(footer, text="保存并重启", width=110, fg_color="#334155", command=lambda: self._save_cfg(True))
+        self.btn_save_restart.grid(row=0, column=2, padx=(4, 10), pady=8)
 
-        save_box = ctk.CTkFrame(form, fg_color="transparent")
-        save_box.grid(row=5, column=2, padx=(4, 12), pady=6, sticky="e")
-        ctk.CTkButton(save_box, text="保存", width=64, command=lambda: self._save_cfg(False)).pack(side="left", padx=2)
-        ctk.CTkButton(save_box, text="保存并重启", width=92, command=lambda: self._save_cfg(True)).pack(side="left", padx=2)
+    def _build_logs_tab(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
 
-        # Logs Panel
-        log_card = ctk.CTkFrame(self.root, corner_radius=10)
-        log_card.grid(row=3, column=0, padx=14, pady=(6, 12), sticky="nsew")
-        log_card.grid_columnconfigure(0, weight=1)
-        log_card.grid_rowconfigure(1, weight=1)
+        log_hdr = ctk.CTkFrame(parent, fg_color="transparent")
+        log_hdr.grid(row=0, column=0, padx=8, pady=(8, 4), sticky="ew")
+        ctk.CTkButton(log_hdr, text="审计日志", width=78, fg_color="#0284c7", command=lambda: self._switch_log("audit")).pack(side="left", padx=3)
+        ctk.CTkButton(log_hdr, text="服务日志", width=78, fg_color="#334155", command=lambda: self._switch_log("server")).pack(side="left", padx=3)
+        ctk.CTkButton(log_hdr, text="隧道日志", width=78, fg_color="#334155", command=lambda: self._switch_log("cloudflared")).pack(side="left", padx=3)
+        ctk.CTkButton(log_hdr, text="打开目录", width=78, fg_color="#334155", command=self._open_log_dir).pack(side="right", padx=3)
+        self.var_autoscroll = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(log_hdr, text="自动滚屏", variable=self.var_autoscroll, width=90).pack(side="right", padx=8)
 
-        log_hdr = ctk.CTkFrame(log_card, fg_color="transparent")
-        log_hdr.grid(row=0, column=0, padx=12, pady=(8, 4), sticky="ew")
-        ctk.CTkLabel(log_hdr, text="实时审计与运行日志", font=ctk.CTkFont(size=14, weight="bold")).pack(side="left")
-        ctk.CTkButton(log_hdr, text="服务日志", width=76, fg_color="#334155", command=lambda: self._switch_log("server")).pack(side="right", padx=3)
-        ctk.CTkButton(log_hdr, text="隧道日志", width=76, fg_color="#334155", command=lambda: self._switch_log("cloudflared")).pack(side="right", padx=3)
-        ctk.CTkButton(log_hdr, text="审计日志", width=76, fg_color="#0284c7", command=lambda: self._switch_log("audit")).pack(side="right", padx=3)
-
-        self.txt_logs = ctk.CTkTextbox(log_card, font=ctk.CTkFont(family="Consolas", size=12))
-        self.txt_logs.grid(row=1, column=0, padx=12, pady=(0, 10), sticky="nsew")
+        self.txt_logs = ctk.CTkTextbox(parent, font=ctk.CTkFont(family="Consolas", size=12))
+        self.txt_logs.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="nsew")
 
     # ------------------------------------------------------------------
     # Data & Config Actions
     # ------------------------------------------------------------------
+    def _mark_dirty(self, restart: bool = False) -> None:
+        if restart:
+            self._dirty_restart = True
+        else:
+            self._dirty_hot = True
+        if self._dirty_restart:
+            self.lbl_dirty.configure(text="有未保存更改（涉及端口/密钥/目录，建议“保存并重启”）", text_color="#fbbf24")
+            self.btn_save_restart.configure(fg_color="#0284c7")
+        elif self._dirty_hot:
+            self.lbl_dirty.configure(text="有未保存更改（热生效项，点击“保存配置”即可）", text_color="#38bdf8")
+
+    def _clear_dirty(self) -> None:
+        self._dirty_restart = False
+        self._dirty_hot = False
+        self.lbl_dirty.configure(text="配置已同步", text_color="#94a3b8")
+        self.btn_save_restart.configure(fg_color="#334155")
+
+    def _on_l2_checkbox_changed(self) -> None:
+        self._mark_dirty(restart=False)
+
+    def _browse_add_root(self) -> None:
+        chosen = filedialog.askdirectory(title="选择允许 Gemini 访问的工作区目录")
+        if not chosen:
+            return
+        norm = str(Path(chosen).resolve())
+        existing = [x.strip() for x in self.txt_roots.get("1.0", "end").splitlines() if x.strip()]
+        if norm not in existing:
+            existing.append(norm)
+            self.txt_roots.delete("1.0", "end")
+            self.txt_roots.insert("1.0", "\n".join(existing))
+            self._mark_dirty(restart=True)
+
     def _load_cfg_to_ui(self) -> None:
         cfg = _read_cfg()
         pub = str(cfg.get("public_url", "")).strip()
@@ -344,41 +523,68 @@ class WinControlDesktopApp:
         self.ent_cf.delete(0, "end")
         self.ent_cf.insert(0, str(cfg.get("cloudflare_tunnel_token", "")))
 
+        roots = cfg.get("allowed_roots", [str(cfg.get("default_root", r"D:\Google\Gemini_Web"))])
         self.txt_roots.delete("1.0", "end")
-        self.txt_roots.insert("1.0", "\n".join(cfg.get("allowed_roots", [])))
+        self.txt_roots.insert("1.0", "\n".join(str(r) for r in roots))
 
         self.ent_timeout.delete(0, "end")
         self.ent_timeout.insert(0, str(cfg.get("max_sync_timeout_sec", 45)))
 
-        self.ent_l2.delete(0, "end")
-        self.ent_l2.insert(0, ", ".join(cfg.get("l2_allowlist", DEFAULT_L2)))
+        l2 = [str(x).strip().lower() for x in (cfg.get("l2_allowlist") or DEFAULT_L2) if str(x).strip()]
+        l2_set = set(l2)
+        for tool, var in self._l2_vars.items():
+            var.set(tool in l2_set)
+        extras = [x for x in l2 if x not in self._l2_vars]
+        self.ent_l2_extra.delete(0, "end")
+        if extras:
+            self.ent_l2_extra.insert(0, ", ".join(extras))
 
+        self.var_approval.set(bool(cfg.get("interactive_approval", True)))
         prof = _get_profile(cfg)
         self.seg_prof.set(PROFILES[prof])
+        self.lbl_prof_hint.configure(text=PROFILE_HINTS.get(prof, ""))
+        self.seg_ui.set(UI_MODES[_get_ui_mode(cfg)])
+        self._clear_dirty()
 
     def _save_cfg(self, restart: bool = False) -> None:
         cfg = _read_cfg()
-        roots = [ln.strip() for ln in self.txt_roots.get("1.0", "end").splitlines() if ln.strip()]
+        cfg["public_url"] = self.ent_pub.get().strip().rstrip("/")
+        tok = self.ent_bearer.get().strip()
+        if tok:
+            cfg["bearer_token"] = tok
+        cfg["cloudflare_tunnel_token"] = self.ent_cf.get().strip()
+
+        roots = [x.strip() for x in self.txt_roots.get("1.0", "end").splitlines() if x.strip()]
         if roots:
             cfg["allowed_roots"] = roots
             cfg["default_root"] = roots[0]
-        cfg["public_url"] = self.ent_pub.get().strip()
-        cfg["cloudflare_tunnel_token"] = self.ent_cf.get().strip()
+
         try:
-            cfg["max_sync_timeout_sec"] = max(5, min(int(self.ent_timeout.get().strip() or "45"), 60))
+            cfg["max_sync_timeout_sec"] = max(5, min(int(self.ent_timeout.get().strip()), 60))
         except ValueError:
             pass
-        l2 = [x.strip().lower() for x in self.ent_l2.get().split(",") if x.strip()]
-        if l2:
-            cfg["l2_allowlist"] = l2
+
+        selected_l2 = [t for t, v in self._l2_vars.items() if v.get()]
+        extras = [x.strip().lower() for x in self.ent_l2_extra.get().split(",") if x.strip()]
+        merged_l2 = list(dict.fromkeys(selected_l2 + extras))
+        if merged_l2:
+            cfg["l2_allowlist"] = merged_l2
+
         _write_cfg(cfg)
         self._load_cfg_to_ui()
         self.lbl_sub.configure(text="配置已保存至 config.json" + ("，正在重启服务..." if restart else ""))
         if restart:
             self._bg_action("restart")
 
+    def _toggle_interactive_approval(self) -> None:
+        cfg = _read_cfg()
+        val = bool(self.var_approval.get())
+        cfg["interactive_approval"] = val
+        _write_cfg(cfg)
+        self.lbl_sub.configure(text=f"提权弹窗审批已{'开启' if val else '关闭'}（热生效）")
+
     def _on_profile_selected(self, label: str) -> None:
-        code = next((k for k, v in PROFILES.items() if v == label), "L0")
+        code = next((k for k, v in PROFILES.items() if v == label), "L1")
         self._set_profile(code)
 
     def _set_profile(self, code: str) -> None:
@@ -389,6 +595,7 @@ class WinControlDesktopApp:
             cfg["l3_lease_until"] = 0
         _write_cfg(cfg)
         self.root.after(0, lambda: self.seg_prof.set(PROFILES[code]))
+        self.root.after(0, lambda: self.lbl_prof_hint.configure(text=PROFILE_HINTS.get(code, "")))
         self.root.after(0, lambda: self.lbl_sub.configure(text=f"权限档位已热切换为: {PROFILES[code]}"))
         self._refresh_once()
 
@@ -440,7 +647,14 @@ class WinControlDesktopApp:
     def _check_approvals(self) -> None:
         if not APPROVAL_DIR.is_dir():
             return
-        for f in sorted(APPROVAL_DIR.glob("apr_*.json")):
+        try:
+            with os.scandir(APPROVAL_DIR) as it:
+                candidates = [Path(e.path) for e in it if e.name.startswith("apr_") and e.name.endswith(".json")]
+        except OSError:
+            return
+        if not candidates:
+            return
+        for f in sorted(candidates):
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
                 req_id = str(data.get("id", f.stem))
@@ -458,7 +672,6 @@ class WinControlDesktopApp:
             win.lift()
             win.focus_force()
             hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
-            # HWND_TOPMOST = -1, SWP_NOSIZE|SWP_NOMOVE|SWP_SHOWWINDOW = 0x0043
             ctypes.windll.user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0043)
             ctypes.windll.user32.SetForegroundWindow(hwnd)
         except Exception:
@@ -476,6 +689,11 @@ class WinControlDesktopApp:
         dlg = ctk.CTkToplevel(self.root)
         dlg.withdraw()
         dlg.title("WinControl MCP 安全审批请求")
+        if ICON_ICO.is_file():
+            try:
+                dlg.iconbitmap(str(ICON_ICO))
+            except Exception:
+                pass
 
         ctk.CTkLabel(dlg, text=f"Gemini Web 请求执行提权操作: {tool}", font=ctk.CTkFont(size=15, weight="bold"), text_color="#fbbf24").pack(anchor="w", padx=16, pady=(14, 6))
         box = ctk.CTkTextbox(dlg, height=130, font=ctk.CTkFont(family="Consolas", size=12))
@@ -540,7 +758,7 @@ class WinControlDesktopApp:
         cfg["bearer_token"] = "wk_" + secrets.token_urlsafe(32)
         _write_cfg(cfg)
         self._load_cfg_to_ui()
-        self.lbl_sub.configure(text="Bearer Token 已轮换，请点击“重启生效”并同步更新 Gemini Web。")
+        self.lbl_sub.configure(text="Bearer Token 已轮换，请点击“重启服务”并同步更新 Gemini Web。")
 
     def _toggle_bearer(self) -> None:
         self._show_bearer = not self._show_bearer
@@ -555,13 +773,24 @@ class WinControlDesktopApp:
         self.root.clipboard_append(text)
         self.lbl_sub.configure(text="已复制到剪贴板")
 
+    def _open_default_workspace(self) -> None:
+        cfg = _read_cfg()
+        target = Path(str(cfg.get("default_root", r"D:\Google\Gemini_Web")))
+        if target.exists():
+            os.startfile(str(target))
+
+    def _open_log_dir(self) -> None:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(LOG_DIR))
+
     def _toggle_autostart(self) -> None:
-        act = "disable_autostart" if self._last_state.get("autostart") else "enable_autostart"
+        act = "disable_autostart" if self._autostart_cached else "enable_autostart"
         self._bg_action(act)
 
     def _bg_action(self, action: str) -> None:
+        self.lbl_sub.configure(text=f"正在执行: {action}...")
+
         def worker() -> None:
-            self.root.after(0, lambda: self.lbl_sub.configure(text=f"正在执行: {action} ..."))
             if action == "start":
                 rc, out = _run_ps("start-all.ps1")
             elif action == "stop":
@@ -571,9 +800,11 @@ class WinControlDesktopApp:
                 rc, out = _run_ps("start-all.ps1")
             elif action == "enable_autostart":
                 rc, out = _run_ps("install-autostart.ps1")
+                self._autostart_cached = _query_autostart()
             elif action == "disable_autostart":
                 res = subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
                 rc, out = res.returncode, (res.stdout + res.stderr).strip()
+                self._autostart_cached = _query_autostart()
             else:
                 rc, out = 1, "unknown action"
             msg = out.splitlines()[-1] if out else f"{action} rc={rc}"
@@ -584,6 +815,7 @@ class WinControlDesktopApp:
 
     def _switch_log(self, src: str) -> None:
         self._log_src = src
+        self._log_sig = None  # Force refresh on tab switch
         self._refresh_logs()
 
     def _refresh_logs(self) -> None:
@@ -594,24 +826,38 @@ class WinControlDesktopApp:
         }
         target = p_map.get(self._log_src, AUDIT_LOG)
         if not target.is_file():
+            sig = (self._log_src, -1, 0)
+            if sig == self._log_sig:
+                return
+            self._log_sig = sig
             content = "(暂无日志)"
         else:
-            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()[-100:]
+            st = target.stat()
+            sig = (self._log_src, int(st.st_size), int(st.st_mtime_ns))
+            if sig == self._log_sig:
+                return
+            self._log_sig = sig
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()[-120:]
             content = "\n".join(lines)
+
         self.txt_logs.delete("1.0", "end")
         self.txt_logs.insert("1.0", content)
-        self.txt_logs.see("end")
+        if self.var_autoscroll.get():
+            self.txt_logs.see("end")
 
     # ------------------------------------------------------------------
-    # Polling & Tray Icon Management
+    # Polling & Tray Icon Management (Cached & Adaptive)
     # ------------------------------------------------------------------
     def _refresh_once(self) -> None:
         cfg = _read_cfg()
-        st = _probe_runtime(cfg)
+        st = _probe_runtime(cfg, self._autostart_cached)
         self._last_state = st
         self.root.after(0, lambda: self._apply_status_to_ui(st))
-        if self._tray is not None:
-            self._tray.icon = _make_tray_icon(st["mcp_ok"], st["cf_ok"], st["profile"], st.get("ui_mode", "off"))
+
+        tray_sig = (bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")))
+        if self._tray is not None and tray_sig != self._last_tray_sig:
+            self._last_tray_sig = tray_sig
+            self._tray.icon = _make_tray_icon(*tray_sig)
             self._tray.title = (
                 f"WinControl MCP [{PROFILES[st['profile']]} | Remote:{st.get('ui_mode', 'off').upper()}] | "
                 f"MCP:{'ON' if st['mcp_ok'] else 'OFF'} | 隧道:{'ON' if st['cf_ok'] else 'OFF'}"
@@ -619,31 +865,38 @@ class WinControlDesktopApp:
             self._tray.update_menu()
 
     def _apply_status_to_ui(self, st: dict[str, Any]) -> None:
-        mcp_txt = f"MCP (8767): ● 在线 (PID {','.join(map(str, st['mcp_pids']))})" if st["mcp_ok"] else "MCP (8767): ● 离线"
+        mcp_txt = "MCP (8767): ● 在线" if st["mcp_ok"] else "MCP (8767): ● 离线"
         self.lbl_mcp.configure(text=mcp_txt, text_color="#22c55e" if st["mcp_ok"] else "#ef4444")
 
         cf_txt = f"隧道: ● 已连接 (PID {','.join(map(str, st['cf_pids']))})" if st["cf_ok"] else "隧道: ● 未连接"
         self.lbl_cf.configure(text=cf_txt, text_color="#22c55e" if st["cf_ok"] else "#f59e0b")
 
         self.btn_auto.configure(text="开机自启: 已开启" if st["autostart"] else "开机自启: 未开启")
-        self.seg_prof.set(PROFILES[st["profile"]])
-        lease_rem = _lease_remaining_sec(_read_cfg())
+
+        cur_cfg = _read_cfg()
+        prof = st["profile"]
+        ui_mode = st.get("ui_mode", "off")
+        self.seg_prof.set(PROFILES[prof])
+        self.lbl_prof_hint.configure(text=PROFILE_HINTS.get(prof, ""))
+
+        lease_rem = _lease_remaining_sec(cur_cfg)
         if lease_rem > 0:
             m, s = divmod(lease_rem, 60)
             self.btn_lease.configure(text=f"结束租约({m}:{s:02d})", fg_color="#b45309", command=lambda: self._grant_lease(0))
         else:
-            self.btn_lease.configure(text="L3临时15分", fg_color="#0f766e", command=lambda: self._grant_lease(15))
+            self.btn_lease.configure(text="L3 临时 15分", fg_color="#0f766e", command=lambda: self._grant_lease(15))
 
-        cur_cfg = _read_cfg()
-        ui_mode = st.get("ui_mode", "off")
         self.seg_ui.set(UI_MODES.get(ui_mode, UI_MODES["off"]))
         ui_rem = _ui_lease_remaining_sec(cur_cfg)
         if ui_rem > 0:
             um, us = divmod(ui_rem, 60)
             self.btn_ui_lease.configure(text=f"急停遥控({um}:{us:02d})", fg_color="#b91c1c", hover_color="#991b1b", command=lambda: self._grant_ui_lease(0))
+            self.lbl_badge.configure(text=f"{prof} | 遥控 {um}:{us:02d}", text_color="#c084fc")
         else:
-            self.btn_ui_lease.configure(text="遥控15分", fg_color="#7e22ce", hover_color="#6b21a8", command=lambda: self._grant_ui_lease(15))
-        if self.root.state() != "withdrawn":
+            self.btn_ui_lease.configure(text="遥控 15分", fg_color="#7e22ce", hover_color="#6b21a8", command=lambda: self._grant_ui_lease(15))
+            self.lbl_badge.configure(text=f"{prof} | Remote: {ui_mode.upper()}", text_color="#38bdf8" if ui_mode == "off" else "#fbbf24")
+
+        if self.root.state() != "withdrawn" and self.tabs.get() == "实时日志":
             self._refresh_logs()
 
     def _recreate_tray(self) -> None:
@@ -656,46 +909,56 @@ class WinControlDesktopApp:
                 old.stop()
             except Exception:
                 pass
+        self._last_tray_sig = None
         self._start_tray()
         self._refresh_once()
 
     def _poll_loop(self) -> None:
         wake_flag = LOG_DIR / "show_window.flag"
-        tick = 0
         last_wall = time.time()
+        last_probe = 0.0
+        last_exp_check = 0.0
         self._explorer_pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info.get("name") or "").lower() == "explorer.exe"}
+
         while not self._stop_event.is_set():
             try:
                 now = time.time()
-                wall_gap = now - last_wall
-                last_wall = now
-                if wall_gap > 12.0:
+                if now - last_wall > 15.0:
                     self._recreate_tray()
+                last_wall = now
 
                 self._check_approvals()
                 if wake_flag.is_file():
                     wake_flag.unlink(missing_ok=True)
                     self.show_window()
-                if tick % 8 == 0:
+
+                is_hidden = self.root.state() == "withdrawn"
+                probe_interval = 12.0 if is_hidden else 4.0
+                if now - last_probe >= probe_interval:
+                    last_probe = now
+                    self._refresh_once()
+
+                if now - last_exp_check >= 15.0:
+                    last_exp_check = now
                     cur_exp = {p.pid for p in psutil.process_iter(["name"]) if (p.info.get("name") or "").lower() == "explorer.exe"}
                     if cur_exp and self._explorer_pids and cur_exp != self._explorer_pids:
                         self._explorer_pids = cur_exp
                         self._recreate_tray()
-                    else:
-                        if cur_exp:
-                            self._explorer_pids = cur_exp
-                        self._refresh_once()
-                tick += 1
+                    elif cur_exp:
+                        self._explorer_pids = cur_exp
             except Exception:
                 pass
-            self._stop_event.wait(0.4)
+            self._stop_event.wait(0.5)
 
     def show_window(self) -> None:
         self.root.after(0, self._do_show)
 
     def _do_show(self) -> None:
         self._load_cfg_to_ui()
-        self._refresh_logs()
+        self._log_sig = None
+        if self.tabs.get() == "实时日志":
+            self._refresh_logs()
+        self._refresh_once()
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
@@ -751,8 +1014,9 @@ class WinControlDesktopApp:
             pystray.MenuItem("退出托盘", lambda icon, item: self.quit_app()),
         )
         cfg = _read_cfg()
-        img = _make_tray_icon(False, False, _get_profile(cfg), _get_ui_mode(cfg))
-        self._tray = pystray.Icon("WinControl_MCP", img, "WinControl MCP", menu)
+        sig = (False, False, _get_profile(cfg), _get_ui_mode(cfg))
+        self._last_tray_sig = sig
+        self._tray = pystray.Icon("WinControl_MCP", _make_tray_icon(*sig), "WinControl MCP", menu)
         threading.Thread(target=self._tray.run, daemon=True).start()
 
     def run(self) -> None:
