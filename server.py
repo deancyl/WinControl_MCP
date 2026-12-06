@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -29,8 +30,10 @@ from starlette.responses import JSONResponse
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("WINCONTROL_CONFIG", str(BASE_DIR / "config.json")))
 LOG_DIR = BASE_DIR / ".logs"
+APPROVAL_DIR = LOG_DIR / "approvals"
 AUDIT_LOG = BASE_DIR / "audit.log"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
+APPROVAL_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _load_config() -> dict[str, Any]:
@@ -114,21 +117,92 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 WRITE_OP = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 EXEC_OP = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
 
+DEFAULT_L2_ALLOWLIST = ["py", "python", "git", "ffmpeg", "ffprobe", "rg", "adb"]
+SHELL_META_RE = re.compile(r"[;&|`$><\r\n]")
+
 _AUDIT_LOCK = threading.Lock()
-_RO_CACHE: dict[str, Any] = {"mtime": 0.0, "val": bool(CFG.get("read_only_mode", False))}
+_PROFILE_CACHE: dict[str, Any] = {
+    "mtime": 0.0,
+    "profile": str(CFG.get("security_profile", "L0" if CFG.get("read_only_mode", False) else "L3")).upper(),
+    "l2_allowlist": [str(x).lower() for x in CFG.get("l2_allowlist", DEFAULT_L2_ALLOWLIST)],
+}
 
 
-def _is_read_only() -> bool:
-    """Hot-check read_only_mode from config.json (no server restart required)."""
+def _get_security_state() -> tuple[str, list[str]]:
+    """Hot-reload security_profile (with timed L3 lease auto-fallback) & l2_allowlist."""
     try:
         mt = CONFIG_PATH.stat().st_mtime
-        if mt != _RO_CACHE["mtime"]:
+        if mt != _PROFILE_CACHE["mtime"]:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            _RO_CACHE["val"] = bool(data.get("read_only_mode", False))
-            _RO_CACHE["mtime"] = mt
+            prof = str(data.get("security_profile", "")).strip().upper()
+            if prof not in {"L0", "L1", "L2", "L3"}:
+                prof = "L0" if data.get("read_only_mode", False) else "L3"
+            allow = [str(x).strip().lower() for x in data.get("l2_allowlist", DEFAULT_L2_ALLOWLIST) if str(x).strip()]
+            _PROFILE_CACHE["profile"] = prof
+            _PROFILE_CACHE["l2_allowlist"] = allow or DEFAULT_L2_ALLOWLIST
+            _PROFILE_CACHE["lease_until"] = float(data.get("l3_lease_until", 0) or 0)
+            _PROFILE_CACHE["interactive_approval"] = bool(data.get("interactive_approval", True))
+            _PROFILE_CACHE["mtime"] = mt
     except OSError:
         pass
-    return bool(_RO_CACHE["val"])
+
+    prof = str(_PROFILE_CACHE["profile"])
+    lease_until = float(_PROFILE_CACHE.get("lease_until", 0.0))
+    if lease_until > time.time():
+        prof = "L3"
+    elif lease_until > 0:
+        # Lease expired: clear it once in config.json so UI/status stays accurate
+        _PROFILE_CACHE["lease_until"] = 0.0
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if float(data.get("l3_lease_until", 0) or 0) > 0:
+                data["l3_lease_until"] = 0
+                CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+    return prof, list(_PROFILE_CACHE["l2_allowlist"])
+
+
+def _request_desktop_approval(tool: str, detail: str, timeout_sec: float = 30.0) -> tuple[bool, str]:
+    """Wait up to timeout_sec for the local desktop tray UI to approve/deny an elevated action."""
+    if not _PROFILE_CACHE.get("interactive_approval", True):
+        return False, "interactive approval disabled"
+    req_id = f"apr_{uuid.uuid4().hex[:8]}"
+    req_file = APPROVAL_DIR / f"{req_id}.json"
+    payload = {
+        "id": req_id,
+        "tool": tool,
+        "detail": detail[:500],
+        "status": "pending",
+        "created_at": time.time(),
+    }
+    req_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    _audit("approval_requested", f"id={req_id} tool={tool} detail={detail[:120]}")
+
+    deadline = time.time() + timeout_sec
+    try:
+        while time.time() < deadline:
+            try:
+                cur = json.loads(req_file.read_text(encoding="utf-8"))
+                st = cur.get("status", "pending")
+                if st in ("allow_once", "allow_lease_15m"):
+                    if st == "allow_lease_15m":
+                        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                        data["l3_lease_until"] = time.time() + 900
+                        CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                        _PROFILE_CACHE["mtime"] = 0.0
+                    _audit("approval_granted", f"id={req_id} decision={st}")
+                    return True, st
+                if st == "deny":
+                    _audit("approval_denied", f"id={req_id}")
+                    return False, "Denied by desktop user"
+            except Exception:
+                pass
+            time.sleep(0.25)
+        _audit("approval_timeout", f"id={req_id}")
+        return False, "Approval timed out (30s) with no desktop confirmation"
+    finally:
+        req_file.unlink(missing_ok=True)
 
 
 def _audit(tool: str, detail: str) -> None:
@@ -661,8 +735,12 @@ def win_edit(
 ) -> str:
     """Exact text replacement: pass single (target, replacement) or atomic multi-hunk `edits` list."""
     try:
-        if _is_read_only():
-            return "Blocked: server is currently in Read-Only mode."
+        prof, _ = _get_security_state()
+        if prof == "L0":
+            ok, msg = _request_desktop_approval("win_edit", f"Edit file: {path}")
+            if not ok:
+                _audit("win_edit_BLOCKED", f"profile=L0 path={path} ({msg})")
+                return f"Blocked (profile L0): {msg}"
         fp = _safe_path(path)
         if not fp.is_file():
             return f"File not found: {path}"
@@ -712,8 +790,12 @@ def win_edit(
 def win_write(path: str, content: str, overwrite: bool = False, append: bool = False) -> str:
     """Create, overwrite (overwrite=True), or append (append=True) a UTF-8 file."""
     try:
-        if _is_read_only():
-            return "Blocked: server is currently in Read-Only mode."
+        prof, _ = _get_security_state()
+        if prof == "L0":
+            ok, msg = _request_desktop_approval("win_write", f"Write file: {path}")
+            if not ok:
+                _audit("win_write_BLOCKED", f"profile=L0 path={path} ({msg})")
+                return f"Blocked (profile L0): {msg}"
         fp = _safe_path(path)
         existed = fp.exists()
         if existed and not overwrite and not append:
@@ -734,10 +816,9 @@ def win_write(path: str, content: str, overwrite: bool = False, append: bool = F
 
 @mcp.tool(annotations=EXEC_OP)
 def win_exec(command: str, cwd: str = ".", timeout_sec: int = 20) -> str:
-    """Run a PowerShell command (UTF-8, ANSI-cleaned, secret-scrubbed). Auto-backgrounds if > timeout_sec."""
+    """Run a command (UTF-8, ANSI-cleaned, secret-scrubbed). Respects L0-L3 security profile."""
     try:
-        if _is_read_only():
-            return "Blocked: server is currently in Read-Only mode."
+        prof, allowlist = _get_security_state()
         cmd_str = (command or "").strip()
         if not cmd_str:
             return "Error: command cannot be empty"
@@ -751,6 +832,38 @@ def win_exec(command: str, cwd: str = ".", timeout_sec: int = 20) -> str:
             return f"Working directory not found: {cwd}"
 
         wait_sec = max(1, min(int(timeout_sec), MAX_SYNC_TIMEOUT))
+
+        if prof in {"L0", "L1"}:
+            ok, msg = _request_desktop_approval("win_exec", f"[{_rel_display(work_dir)}] {cmd_str}")
+            if not ok:
+                _audit("win_exec_BLOCKED", f"profile={prof} ({msg}) cmd={cmd_str[:120]}")
+                return f"Blocked (profile {prof}): {msg}"
+            # Approved once by user -> run as requested
+        elif prof == "L2":
+            need_approval = False
+            reason = ""
+            if SHELL_META_RE.search(cmd_str):
+                need_approval = True
+                reason = "shell chaining/redirection"
+            else:
+                tokens = shlex.split(cmd_str, posix=False)
+                if not tokens:
+                    return "Error: invalid command"
+                exe_name = Path(tokens[0].strip("\"'")).stem.lower()
+                if exe_name not in allowlist:
+                    need_approval = True
+                    reason = f"'{exe_name}' not in L2 allowlist"
+                else:
+                    clean_argv = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t for t in tokens]
+                    if exe_name == "rg" and RG_PATH:
+                        clean_argv[0] = RG_PATH
+                    return _launch_managed_process(clean_argv, work_dir, cmd_str, wait_sec)
+            if need_approval:
+                ok, msg = _request_desktop_approval("win_exec", f"[{reason}] {cmd_str}")
+                if not ok:
+                    _audit("win_exec_BLOCKED", f"profile=L2 ({reason}: {msg}) cmd={cmd_str[:160]}")
+                    return f"Blocked (profile L2, {reason}): {msg}"
+
         wrapped = (
             "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             f"{cmd_str}"
@@ -765,11 +878,15 @@ def win_exec(command: str, cwd: str = ".", timeout_sec: int = 20) -> str:
 def win_run_python(code: str, cwd: str = ".", timeout_sec: int = 20) -> str:
     """Execute a multi-line Python 3 script cleanly (avoids PowerShell quoting issues; auto-backgrounds on timeout)."""
     try:
-        if _is_read_only():
-            return "Blocked: server is currently in Read-Only mode."
+        prof, _ = _get_security_state()
         src = (code or "").strip()
         if not src:
             return "Error: code cannot be empty"
+        if prof != "L3":
+            ok, msg = _request_desktop_approval("win_run_python", src[:300])
+            if not ok:
+                _audit("win_run_python_BLOCKED", f"profile={prof} ({msg})")
+                return f"Blocked (profile {prof}): {msg}"
         work_dir = _safe_path(cwd)
         if not work_dir.is_dir():
             return f"Working directory not found: {cwd}"
@@ -807,8 +924,9 @@ def win_task_status(task_id: str = "", action: str = "list", tail_lines: int = 5
                 return f"Task not found: {task_id}"
 
         if act == "kill":
-            if _is_read_only():
-                return "Blocked: server is currently in Read-Only mode."
+            prof, _ = _get_security_state()
+            if prof in {"L0", "L1"}:
+                return f"Blocked: security profile {prof} prohibits killing processes."
             if rec.exit_code is None:
                 subprocess.run(
                     ["taskkill", "/PID", str(rec.pid), "/T", "/F"],
@@ -834,9 +952,10 @@ def win_sysinfo(include_ports: bool = False, process_filter: str = "") -> str:
         _audit("win_sysinfo", f"ports={include_ports} filter={process_filter!r}")
         cpu = psutil.cpu_percent(interval=0.2)
         mem = psutil.virtual_memory()
+        prof, _ = _get_security_state()
         lines = [
             f"CPU: {cpu:.1f}% | RAM: {_human_size(mem.used)}/{_human_size(mem.total)} ({mem.percent:.1f}%)",
-            f"Mode: {'READ-ONLY' if _is_read_only() else 'FULL'} | Search: {'ripgrep' if RG_PATH else 'python'}",
+            f"Profile: {prof} | Search: {'ripgrep' if RG_PATH else 'python'}",
         ]
         for part in psutil.disk_partitions(all=False):
             if "cdrom" in part.opts.lower() or not part.fstype:

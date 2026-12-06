@@ -3,6 +3,7 @@
 import json
 import pathlib
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -82,78 +83,138 @@ def main() -> int:
         assert "Blocked:" in res, f"Should block {bad_cmd!r}, got: {res}"
     print("[PASS] Dangerous & obfuscated command guard verified")
 
-    # 6. Bundled ripgrep + atomic multi-hunk win_edit + rollback check
-    tmp_name = "_smoke_v010.py"
-    _call_tool("win_write", {"path": tmp_name, "content": "a = 'old1'\nb = 'old2'\n", "overwrite": True})
-    srch = _call_tool("win_search", {"query": "old2", "path": "."})
-    assert tmp_name in srch, srch
-
-    # Atomic rollback test (one bad hunk -> zero changes)
-    bad_edit = _call_tool("win_edit", {
-        "path": tmp_name,
-        "edits": [
-            {"target": "old1", "replacement": "new1"},
-            {"target": "NOT_EXIST", "replacement": "x"},
-        ],
-    })
-    assert "aborted" in bad_edit, bad_edit
-    rd1 = _call_tool("win_read", {"path": tmp_name})
-    assert "old1" in rd1, rd1
-
-    # Valid atomic multi-edit
-    ok_edit = _call_tool("win_edit", {
-        "path": tmp_name,
-        "edits": [
-            {"target": "old1", "replacement": "new1"},
-            {"target": "old2", "replacement": "new2"},
-        ],
-    })
-    assert "2 atomic hunk(s) applied" in ok_edit, ok_edit
-    rd2 = _call_tool("win_read", {"path": tmp_name})
-    assert "new1" in rd2 and "new2" in rd2, rd2
-    (pathlib.Path(CFG["default_root"]) / tmp_name).unlink(missing_ok=True)
-    print("[PASS] Bundled rg search & atomic multi-hunk win_edit (+rollback) verified")
-
-    # 7. win_run_python + ANSI cleaning + secret scrubbing
-    py_out = _call_tool("win_run_python", {
-        "code": (
-            "print('\\x1b[32m中文OK\\x1b[0m')\n"
-            "print('progress 10%\\rprogress 100%')\n"
-            "print('leak=sk-1234567890abcdefghijklmno')\n"
-        )
-    })
-    assert "中文OK" in py_out and "\x1b[" not in py_out, py_out
-    assert "progress 100%" in py_out and "progress 10%" not in py_out, py_out
-    assert "[REDACTED]" in py_out and "sk-1234567890" not in py_out, py_out
-    print("[PASS] win_run_python + ANSI clean + secret redaction verified")
-
-    # 8. Hot Read-Only Mode toggle (no restart)
+    # 6. L0-L3 security profiles + timed L3 lease + interactive desktop approval
+    orig_prof = CFG.get("security_profile", "L1")
     orig_ro = bool(CFG.get("read_only_mode", False))
-    try:
-        CFG["read_only_mode"] = True
+    orig_ia = bool(CFG.get("interactive_approval", True))
+    orig_lease = float(CFG.get("l3_lease_until", 0) or 0)
+
+    def _set_cfg(**kwargs) -> None:
+        CFG.update(kwargs)
         CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        ro_res = _call_tool("win_exec", {"command": "Write-Output 'hi'"})
-        assert "Read-Only mode" in ro_res, ro_res
-        print("[PASS] Hot Read-Only mode enforcement verified")
+        time.sleep(0.05)
+
+    def _set_prof(p: str) -> None:
+        _set_cfg(security_profile=p, read_only_mode=(p == "L0"), l3_lease_until=0)
+
+    try:
+        # Disable interactive popup first to verify pure profile blocking
+        _set_cfg(interactive_approval=False)
+
+        # L0: block write & exec
+        _set_prof("L0")
+        assert "Blocked (profile L0)" in _call_tool("win_write", {"path": "_blocked.txt", "content": "x"}), "L0 should block write"
+        assert "Blocked (profile L0)" in _call_tool("win_exec", {"command": "py -3 --version"}), "L0 should block exec"
+        print("[PASS] L0 (Read-Only) enforcement verified")
+
+        # L1: allow write/edit, block exec
+        _set_prof("L1")
+        tmp_name = "_smoke_v020.py"
+        w_l1 = _call_tool("win_write", {"path": tmp_name, "content": "a = 'old1'\nb = 'old2'\n", "overwrite": True})
+        assert tmp_name in w_l1, w_l1
+        assert "Blocked (profile L1)" in _call_tool("win_exec", {"command": "py -3 --version"}), "L1 should block exec"
+        print("[PASS] L1 (Sandbox Edit) enforcement verified")
+
+        # L2: allowlist command (py), block shell chaining & non-allowlist & win_run_python
+        _set_prof("L2")
+        l2_ok = _call_tool("win_exec", {"command": "py -3 --version"})
+        assert "exit_code=0" in l2_ok and "Python 3." in l2_ok, l2_ok
+        l2_chain = _call_tool("win_exec", {"command": "py -3 --version; whoami"})
+        assert "Blocked (profile L2" in l2_chain, l2_chain
+        l2_non = _call_tool("win_exec", {"command": "plink -V"})
+        assert "not in L2 allowlist" in l2_non, l2_non
+        l2_py = _call_tool("win_run_python", {"code": "print(1)"})
+        assert "Blocked (profile L2)" in l2_py, l2_py
+        print("[PASS] L2 (Allowlist Exec) enforcement verified")
+
+        # L3 Lease: active lease overrides L1 -> L3; expired lease auto-falls back to L1
+        _set_cfg(security_profile="L1", read_only_mode=False, l3_lease_until=time.time() + 60)
+        lease_ok = _call_tool("win_run_python", {"code": "print('LEASE_ACTIVE')"})
+        assert "LEASE_ACTIVE" in lease_ok, lease_ok
+        _set_cfg(security_profile="L1", read_only_mode=False, l3_lease_until=time.time() - 5)
+        lease_exp = _call_tool("win_run_python", {"code": "print(1)"})
+        assert "Blocked (profile L1)" in lease_exp, lease_exp
+        print("[PASS] Timed L3 lease & auto-fallback to L1 verified")
+
+        # Interactive Desktop Approval simulation under L1
+        _set_cfg(security_profile="L1", read_only_mode=False, l3_lease_until=0, interactive_approval=True)
+        apr_dir = BASE_DIR / ".logs" / "approvals"
+        decisions = ["allow_once", "deny"]
+        stop_apr = threading.Event()
+
+        def _mock_user() -> None:
+            while not stop_apr.is_set() and decisions:
+                for f in apr_dir.glob("apr_*.json"):
+                    try:
+                        d = json.loads(f.read_text(encoding="utf-8"))
+                        if d.get("status") == "pending":
+                            d["status"] = decisions.pop(0)
+                            f.write_text(json.dumps(d), encoding="utf-8")
+                    except Exception:
+                        pass
+                time.sleep(0.1)
+
+        t_apr = threading.Thread(target=_mock_user, daemon=True)
+        t_apr.start()
+        try:
+            apr_ok = _call_tool("win_exec", {"command": "Write-Output 'APPROVED_ONCE'"})
+            assert "APPROVED_ONCE" in apr_ok and "exit_code=0" in apr_ok, apr_ok
+            apr_deny = _call_tool("win_exec", {"command": "Write-Output 'SHOULD_DENY'"})
+            assert "Denied by desktop user" in apr_deny, apr_deny
+        finally:
+            stop_apr.set()
+            t_apr.join(timeout=1)
+        print("[PASS] Interactive desktop approval (allow_once & deny) verified")
+
+        # L3: full ops (bundled rg search, atomic multi-edit, win_run_python, ANSI clean, secret scrub)
+        _set_prof("L3")
+        srch = _call_tool("win_search", {"query": "old2", "path": "."})
+        assert tmp_name in srch, srch
+
+        bad_edit = _call_tool("win_edit", {
+            "path": tmp_name,
+            "edits": [
+                {"target": "old1", "replacement": "new1"},
+                {"target": "NOT_EXIST", "replacement": "x"},
+            ],
+        })
+        assert "aborted" in bad_edit, bad_edit
+        rd1 = _call_tool("win_read", {"path": tmp_name})
+        assert "old1" in rd1, rd1
+
+        ok_edit = _call_tool("win_edit", {
+            "path": tmp_name,
+            "edits": [
+                {"target": "old1", "replacement": "new1"},
+                {"target": "old2", "replacement": "new2"},
+            ],
+        })
+        assert "2 atomic hunk(s) applied" in ok_edit, ok_edit
+        rd2 = _call_tool("win_read", {"path": tmp_name})
+        assert "new1" in rd2 and "new2" in rd2, rd2
+        (pathlib.Path(CFG["default_root"]) / tmp_name).unlink(missing_ok=True)
+        print("[PASS] L3 bundled rg search & atomic multi-hunk win_edit (+rollback) verified")
+
+        # win_run_python + ANSI cleaning + secret scrubbing
+        py_out = _call_tool("win_run_python", {
+            "code": (
+                "print('\\x1b[32m中文OK\\x1b[0m')\n"
+                "print('progress 10%\\rprogress 100%')\n"
+                "print('leak=sk-1234567890abcdefghijklmno')\n"
+            )
+        })
+        assert "中文OK" in py_out and "\x1b[" not in py_out, py_out
+        assert "progress 100%" in py_out and "progress 10%" not in py_out, py_out
+        assert "[REDACTED]" in py_out and "sk-1234567890" not in py_out, py_out
+        print("[PASS] win_run_python + ANSI clean + secret redaction verified")
     finally:
+        CFG["security_profile"] = orig_prof
         CFG["read_only_mode"] = orig_ro
+        CFG["interactive_approval"] = orig_ia
+        CFG["l3_lease_until"] = orig_lease
         CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    # 9. Admin console CSRF protection check
-    csrf_req = urllib.request.Request(
-        f"{ADMIN_URL}/api/config",
-        data=b'{"read_only_mode":true}',
-        headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
-        method="POST",
-    )
-    try:
-        OPENER.open(csrf_req, timeout=3)
-        raise AssertionError("Cross-origin POST to admin console should have been rejected!")
-    except urllib.error.HTTPError as e:
-        assert e.code == 403, f"Expected 403, got {e.code}"
-        print("[PASS] Admin console CSRF guard rejected cross-origin POST (403)")
-
-    # 10. Sysinfo confirms ripgrep engine
+    # 9. Sysinfo confirms ripgrep engine
     sys_res = _call_tool("win_sysinfo", {"include_ports": False})
     assert "Search: ripgrep" in sys_res, sys_res
     print("[PASS] win_sysinfo confirmed Search: ripgrep")

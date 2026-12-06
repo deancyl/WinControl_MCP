@@ -9,6 +9,18 @@
     "D:\\Google\\Gemini_Web"
   ],
   "read_only_mode": false,
+  "security_profile": "L1",
+  "interactive_approval": true,
+  "l3_lease_until": 0,
+  "l2_allowlist": [
+    "py",
+    "python",
+    "git",
+    "ffmpeg",
+    "ffprobe",
+    "rg",
+    "adb"
+  ],
   "rg_path": "",
   "cloudflare_tunnel_token": "",
   "max_sync_timeout_sec": 45,
