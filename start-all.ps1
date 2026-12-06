@@ -5,6 +5,23 @@ $CfgPath = Join-Path $Root "config.json"
 $LogDir = Join-Path $Root ".logs"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
+function Start-DetachedHidden {
+    param(
+        [string]$CommandLine,
+        [string]$WorkDir
+    )
+    $si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+    $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine = $CommandLine
+        CurrentDirectory = $WorkDir
+        ProcessStartupInformation = $si
+    }
+    if ($res.ReturnValue -ne 0) {
+        throw "Failed to launch detached process (rc=$($res.ReturnValue)): $CommandLine"
+    }
+    return $res.ProcessId
+}
+
 $cfg = Get-Content $CfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Port = [int]$cfg.bind_port
 $HostIp = [string]$cfg.bind_host
@@ -17,7 +34,7 @@ if (-not $listening) {
         $PyW = Join-Path $Root ".venv\Scripts\python.exe"
     }
     $ServerPy = Join-Path $Root "server.py"
-    Start-Process -FilePath $PyW -ArgumentList "`"$ServerPy`"" -WorkingDirectory $Root -WindowStyle Hidden
+    $null = Start-DetachedHidden -CommandLine "`"$PyW`" `"$ServerPy`"" -WorkDir $Root
     Start-Sleep -Seconds 2
 }
 
@@ -47,13 +64,12 @@ $CfToken = [string]$cfg.cloudflare_tunnel_token
 $CfExe = Join-Path $Root "bin\cloudflared.exe"
 if ($CfToken -and $CfToken.Trim().Length -gt 10 -and (Test-Path $CfExe)) {
     $existingCf = Get-CimInstance Win32_Process -Filter "Name = 'cloudflared.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like "*$Root*" -or $_.CommandLine -like "*$CfToken*" }
+        Where-Object { $_.CommandLine -like "*WinControl_MCP*" -or $_.CommandLine -like "*$CfToken*" }
     if (-not $existingCf) {
         $CfLog = Join-Path $LogDir "cloudflared.log"
-        Start-Process -FilePath $CfExe `
-            -ArgumentList "tunnel", "--no-autoupdate", "run", "--protocol", "http2", "--logfile", "`"$CfLog`"", "--token", $CfToken.Trim() `
-            -WorkingDirectory $Root -WindowStyle Hidden
-        Write-Output "[OK] cloudflared tunnel started (hidden)"
+        $cfCmd = "`"$CfExe`" tunnel --no-autoupdate --logfile `"$CfLog`" run --protocol http2 --token $($CfToken.Trim())"
+        $cfPid = Start-DetachedHidden -CommandLine $cfCmd -WorkDir $Root
+        Write-Output "[OK] cloudflared tunnel started detached (PID=$cfPid)"
     } else {
         Write-Output "[OK] cloudflared tunnel already running"
     }

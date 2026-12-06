@@ -6,6 +6,7 @@ through Cloudflare Tunnel.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
@@ -48,7 +49,7 @@ def _find_service_pids() -> dict[str, list[int]]:
         try:
             name = (p.info["name"] or "").lower()
             cmd = " ".join(p.info["cmdline"] or []).lower()
-            if "python" in name and "wincontrol_mcp" in cmd and "server.py" in cmd:
+            if "python" in name and "wincontrol_mcp" in cmd and "server.py" in cmd and "admin_server.py" not in cmd:
                 mcp_pids.append(p.info["pid"])
             elif name == "cloudflared.exe" and (base_low in cmd or "wincontrol_mcp" in cmd or "--token" in cmd):
                 if base_low in cmd or "wincontrol_mcp" in cmd:
@@ -93,7 +94,7 @@ def _run_ps_file(filename: str) -> tuple[int, str]:
     return res.returncode, out
 
 
-async def api_status(_: Request) -> JSONResponse:
+def api_status(_: Request) -> JSONResponse:
     cfg = _read_cfg()
     host = str(cfg.get("bind_host", "127.0.0.1"))
     port = int(cfg.get("bind_port", 8767))
@@ -101,7 +102,11 @@ async def api_status(_: Request) -> JSONResponse:
     mcp_ok = _check_mcp_health(host, port)
     cf_token = str(cfg.get("cloudflare_tunnel_token", ""))
     public_url = str(cfg.get("public_url", "")).strip()
-    endpoint = f"{public_url.rstrip('/')}/mcp" if public_url else f"http://{host}:{port}/mcp"
+    bearer_token = str(cfg.get("bearer_token", ""))
+    if public_url:
+        endpoint = f"{public_url.rstrip('/')}/s/{bearer_token}/mcp" if bearer_token else f"{public_url.rstrip('/')}/mcp"
+    else:
+        endpoint = f"http://{host}:{port}/mcp"
 
     return JSONResponse({
         "mcp_online": mcp_ok,
@@ -150,16 +155,17 @@ async def api_action(request: Request) -> JSONResponse:
     body = await request.json()
     act = str(body.get("action", "")).strip().lower()
     if act == "start":
-        rc, out = _run_ps_file("start-all.ps1")
+        rc, out = await asyncio.to_thread(_run_ps_file, "start-all.ps1")
     elif act == "stop":
-        rc, out = _run_ps_file("stop-all.ps1")
+        rc, out = await asyncio.to_thread(_run_ps_file, "stop-all.ps1")
     elif act == "restart":
-        _run_ps_file("stop-all.ps1")
-        rc, out = _run_ps_file("start-all.ps1")
+        await asyncio.to_thread(_run_ps_file, "stop-all.ps1")
+        rc, out = await asyncio.to_thread(_run_ps_file, "start-all.ps1")
     elif act == "enable_autostart":
-        rc, out = _run_ps_file("install-autostart.ps1")
+        rc, out = await asyncio.to_thread(_run_ps_file, "install-autostart.ps1")
     elif act == "disable_autostart":
-        res = subprocess.run(
+        res = await asyncio.to_thread(
+            subprocess.run,
             ["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
             capture_output=True,
             text=True,
@@ -174,7 +180,7 @@ async def api_action(request: Request) -> JSONResponse:
     return JSONResponse({"ok": rc == 0, "message": out or f"Action '{act}' finished (rc={rc})."})
 
 
-async def api_logs(request: Request) -> JSONResponse:
+def api_logs(request: Request) -> JSONResponse:
     src = request.query_params.get("source", "audit")
     path_map = {
         "audit": AUDIT_LOG,

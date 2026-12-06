@@ -738,10 +738,27 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             return
 
         if BEARER_TOKEN:
-            headers = dict(scope.get("headers", []))
-            auth_val = headers.get(b"authorization", b"").decode("latin-1")
-            expected = f"Bearer {BEARER_TOKEN}"
-            if not hmac.compare_digest(auth_val, expected):
+            authed = False
+            # 1) Support URL path secret: /s/<token>/mcp (for clients without static Bearer header UI)
+            if path.startswith("/s/"):
+                rest = path[3:]
+                parts = rest.split("/", 1)
+                if len(parts) == 2 and hmac.compare_digest(parts[0], BEARER_TOKEN):
+                    authed = True
+                    new_path = "/" + parts[1]
+                    scope = dict(scope)
+                    scope["path"] = new_path
+                    scope["raw_path"] = new_path.encode("utf-8")
+
+            # 2) Support standard Authorization: Bearer <token> header
+            if not authed:
+                headers = dict(scope.get("headers", []))
+                auth_val = headers.get(b"authorization", b"").decode("latin-1")
+                expected = f"Bearer {BEARER_TOKEN}"
+                if hmac.compare_digest(auth_val, expected):
+                    authed = True
+
+            if not authed:
                 resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
                 await resp(scope, receive, send)
                 return
