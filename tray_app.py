@@ -276,7 +276,7 @@ class WinControlDesktopApp:
 
         # Public URL
         ctk.CTkLabel(form, text="公网域名根地址").grid(row=2, column=0, padx=12, pady=6, sticky="w")
-        self.ent_pub = ctk.CTkEntry(form, placeholder_text="https://thinkbook.299868.xyz")
+        self.ent_pub = ctk.CTkEntry(form, placeholder_text="https://your-host.example.com")
         self.ent_pub.grid(row=2, column=1, columnspan=2, padx=(6, 12), pady=6, sticky="ew")
 
         # CF Token
