@@ -35,6 +35,12 @@ PROFILES = {
     "L3": "L3 完整运维",
 }
 
+UI_MODES = {
+    "off": "关闭 (Off)",
+    "observe": "只读观察 (Observe)",
+    "control": "遥控中 (Control)",
+}
+
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -65,6 +71,18 @@ def _get_profile(cfg: dict[str, Any]) -> str:
 
 def _lease_remaining_sec(cfg: dict[str, Any]) -> int:
     rem = int(float(cfg.get("l3_lease_until", 0) or 0) - time.time())
+    return max(0, rem)
+
+
+def _get_ui_mode(cfg: dict[str, Any]) -> str:
+    if float(cfg.get("ui_remote_lease_until", 0) or 0) > time.time():
+        return "control"
+    m = str(cfg.get("ui_remote_mode", "off")).strip().lower()
+    return m if m in UI_MODES else "off"
+
+
+def _ui_lease_remaining_sec(cfg: dict[str, Any]) -> int:
+    rem = int(float(cfg.get("ui_remote_lease_until", 0) or 0) - time.time())
     return max(0, rem)
 
 
@@ -104,14 +122,17 @@ def _probe_runtime(cfg: dict[str, Any]) -> dict[str, Any]:
         "cf_pids": cf_pids,
         "autostart": auto_res.returncode == 0,
         "profile": _get_profile(cfg),
+        "ui_mode": _get_ui_mode(cfg),
     }
 
 
-def _make_tray_icon(mcp_ok: bool, cf_ok: bool, profile: str) -> Image.Image:
+def _make_tray_icon(mcp_ok: bool, cf_ok: bool, profile: str, ui_mode: str = "off") -> Image.Image:
     if not mcp_ok:
         fill = "#ef4444"  # Red: offline
     elif not cf_ok:
         fill = "#f59e0b"  # Amber: local only
+    elif ui_mode == "control":
+        fill = "#a855f7"  # Purple: active UI Remote control lease
     elif profile in ("L0", "L1"):
         fill = "#38bdf8"  # Sky Blue: safe read-only / sandbox edit
     else:
@@ -219,6 +240,18 @@ class WinControlDesktopApp:
         self.seg_prof.pack(side="left", fill="x", expand=True)
         self.btn_lease = ctk.CTkButton(prof_row, text="L3临时15分", width=96, fg_color="#0f766e", hover_color="#115e59", command=lambda: self._grant_lease(15))
         self.btn_lease.pack(side="left", padx=(8, 0))
+
+        ui_row = ctk.CTkFrame(bar, fg_color="transparent")
+        ui_row.grid(row=2, column=0, columnspan=3, padx=12, pady=(0, 10), sticky="ew")
+        ctk.CTkLabel(ui_row, text="桌面遥控 (Remote):", font=ctk.CTkFont(size=13, weight="bold")).pack(side="left", padx=(0, 8))
+        self.seg_ui = ctk.CTkSegmentedButton(
+            ui_row,
+            values=list(UI_MODES.values()),
+            command=self._on_ui_mode_selected,
+        )
+        self.seg_ui.pack(side="left", fill="x", expand=True)
+        self.btn_ui_lease = ctk.CTkButton(ui_row, text="遥控15分", width=96, fg_color="#7e22ce", hover_color="#6b21a8", command=lambda: self._grant_ui_lease(15))
+        self.btn_ui_lease.pack(side="left", padx=(8, 0))
 
         # Config Form
         form = ctk.CTkFrame(self.root, corner_radius=10)
@@ -373,6 +406,37 @@ class WinControlDesktopApp:
         self.root.after(0, lambda: self.lbl_sub.configure(text=msg))
         self._refresh_once()
 
+    def _on_ui_mode_selected(self, label: str) -> None:
+        code = next((k for k, v in UI_MODES.items() if v == label), "off")
+        if code == "control":
+            self._grant_ui_lease(15)
+        else:
+            self._set_ui_mode(code)
+
+    def _set_ui_mode(self, mode: str) -> None:
+        cfg = _read_cfg()
+        cfg["ui_remote_mode"] = mode
+        if mode != "control":
+            cfg["ui_remote_lease_until"] = 0
+        _write_cfg(cfg)
+        self.root.after(0, lambda: self.seg_ui.set(UI_MODES[mode]))
+        self.root.after(0, lambda: self.lbl_sub.configure(text=f"桌面遥控 (Remote) 已切换为: {UI_MODES[mode]}"))
+        self._refresh_once()
+
+    def _grant_ui_lease(self, minutes: int) -> None:
+        cfg = _read_cfg()
+        if minutes <= 0:
+            cfg["ui_remote_mode"] = "off"
+            cfg["ui_remote_lease_until"] = 0
+            msg = "已急停关闭桌面遥控 (Remote)，恢复安全隔离。"
+        else:
+            cfg["ui_remote_mode"] = "control"
+            cfg["ui_remote_lease_until"] = time.time() + minutes * 60
+            msg = f"已开启桌面遥控租约 ({minutes} 分钟)，到期自动关闭。"
+        _write_cfg(cfg)
+        self.root.after(0, lambda: self.lbl_sub.configure(text=msg))
+        self._refresh_once()
+
     def _check_approvals(self) -> None:
         if not APPROVAL_DIR.is_dir():
             return
@@ -439,7 +503,10 @@ class WinControlDesktopApp:
         btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
         btn_row.pack(fill="x", padx=16, pady=(0, 14))
         ctk.CTkButton(btn_row, text="允许本次", width=110, fg_color="#16a34a", hover_color="#15803d", command=lambda: decide("allow_once")).pack(side="left", padx=4)
-        ctk.CTkButton(btn_row, text="允许并开 L3 15分钟", width=150, fg_color="#0284c7", command=lambda: decide("allow_lease_15m")).pack(side="left", padx=4)
+        if tool == "win_ui_act":
+            ctk.CTkButton(btn_row, text="允许并开遥控 15分钟", width=165, fg_color="#7e22ce", hover_color="#6b21a8", command=lambda: decide("allow_ui_lease_15m")).pack(side="left", padx=4)
+        else:
+            ctk.CTkButton(btn_row, text="允许并开 L3 15分钟", width=150, fg_color="#0284c7", command=lambda: decide("allow_lease_15m")).pack(side="left", padx=4)
         ctk.CTkButton(btn_row, text="拒绝", width=90, fg_color="#991b1b", hover_color="#b91c1c", command=lambda: decide("deny")).pack(side="right", padx=4)
 
         dlg.update_idletasks()
@@ -544,8 +611,11 @@ class WinControlDesktopApp:
         self._last_state = st
         self.root.after(0, lambda: self._apply_status_to_ui(st))
         if self._tray is not None:
-            self._tray.icon = _make_tray_icon(st["mcp_ok"], st["cf_ok"], st["profile"])
-            self._tray.title = f"WinControl MCP [{PROFILES[st['profile']]}] | MCP:{'ON' if st['mcp_ok'] else 'OFF'} | 隧道:{'ON' if st['cf_ok'] else 'OFF'}"
+            self._tray.icon = _make_tray_icon(st["mcp_ok"], st["cf_ok"], st["profile"], st.get("ui_mode", "off"))
+            self._tray.title = (
+                f"WinControl MCP [{PROFILES[st['profile']]} | Remote:{st.get('ui_mode', 'off').upper()}] | "
+                f"MCP:{'ON' if st['mcp_ok'] else 'OFF'} | 隧道:{'ON' if st['cf_ok'] else 'OFF'}"
+            )
             self._tray.update_menu()
 
     def _apply_status_to_ui(self, st: dict[str, Any]) -> None:
@@ -563,6 +633,16 @@ class WinControlDesktopApp:
             self.btn_lease.configure(text=f"结束租约({m}:{s:02d})", fg_color="#b45309", command=lambda: self._grant_lease(0))
         else:
             self.btn_lease.configure(text="L3临时15分", fg_color="#0f766e", command=lambda: self._grant_lease(15))
+
+        cur_cfg = _read_cfg()
+        ui_mode = st.get("ui_mode", "off")
+        self.seg_ui.set(UI_MODES.get(ui_mode, UI_MODES["off"]))
+        ui_rem = _ui_lease_remaining_sec(cur_cfg)
+        if ui_rem > 0:
+            um, us = divmod(ui_rem, 60)
+            self.btn_ui_lease.configure(text=f"急停遥控({um}:{us:02d})", fg_color="#b91c1c", hover_color="#991b1b", command=lambda: self._grant_ui_lease(0))
+        else:
+            self.btn_ui_lease.configure(text="遥控15分", fg_color="#7e22ce", hover_color="#6b21a8", command=lambda: self._grant_ui_lease(15))
         if self.root.state() != "withdrawn":
             self._refresh_logs()
 
@@ -633,9 +713,21 @@ class WinControlDesktopApp:
         def is_prof(code: str):
             return lambda _: _get_profile(_read_cfg()) == code
 
+        def is_ui(mode: str):
+            return lambda _: _get_ui_mode(_read_cfg()) == mode
+
         menu = pystray.Menu(
             pystray.MenuItem("打开控制面板", lambda icon, item: self.show_window(), default=True),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "桌面遥控 (Remote)",
+                pystray.Menu(
+                    pystray.MenuItem("关闭 (Off) - 急停", lambda i, it: self._grant_ui_lease(0), checked=is_ui("off"), radio=True),
+                    pystray.MenuItem("只读观察 (Observe)", lambda i, it: self._set_ui_mode("observe"), checked=is_ui("observe"), radio=True),
+                    pystray.MenuItem("开启遥控 15 分钟", lambda i, it: self._grant_ui_lease(15), checked=is_ui("control"), radio=True),
+                    pystray.MenuItem("开启遥控 30 分钟", lambda i, it: self._grant_ui_lease(30)),
+                ),
+            ),
             pystray.MenuItem(
                 "权限档位 (热生效)",
                 pystray.Menu(
@@ -659,7 +751,7 @@ class WinControlDesktopApp:
             pystray.MenuItem("退出托盘", lambda icon, item: self.quit_app()),
         )
         cfg = _read_cfg()
-        img = _make_tray_icon(False, False, _get_profile(cfg))
+        img = _make_tray_icon(False, False, _get_profile(cfg), _get_ui_mode(cfg))
         self._tray = pystray.Icon("WinControl_MCP", img, "WinControl MCP", menu)
         threading.Thread(target=self._tray.run, daemon=True).start()
 

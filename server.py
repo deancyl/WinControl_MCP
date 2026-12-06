@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.2: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.3: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -27,8 +27,10 @@ import psutil
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import ImageContent, TextContent, ToolAnnotations
 from starlette.responses import FileResponse, JSONResponse
+
+import desktop_remote
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("WINCONTROL_CONFIG", str(BASE_DIR / "config.json")))
@@ -128,6 +130,8 @@ _PROFILE_CACHE: dict[str, Any] = {
     "mtime": 0.0,
     "profile": str(CFG.get("security_profile", "L0" if CFG.get("read_only_mode", False) else "L3")).upper(),
     "l2_allowlist": [str(x).lower() for x in CFG.get("l2_allowlist", DEFAULT_L2_ALLOWLIST)],
+    "ui_remote_mode": str(CFG.get("ui_remote_mode", "off")).strip().lower(),
+    "ui_remote_lease_until": float(CFG.get("ui_remote_lease_until", 0) or 0),
 }
 
 
@@ -145,6 +149,9 @@ def _get_security_state() -> tuple[str, list[str]]:
             _PROFILE_CACHE["l2_allowlist"] = allow or DEFAULT_L2_ALLOWLIST
             _PROFILE_CACHE["lease_until"] = float(data.get("l3_lease_until", 0) or 0)
             _PROFILE_CACHE["interactive_approval"] = bool(data.get("interactive_approval", True))
+            rmode = str(data.get("ui_remote_mode", "off")).strip().lower()
+            _PROFILE_CACHE["ui_remote_mode"] = rmode if rmode in {"off", "observe", "control"} else "off"
+            _PROFILE_CACHE["ui_remote_lease_until"] = float(data.get("ui_remote_lease_until", 0) or 0)
             _PROFILE_CACHE["mtime"] = mt
     except OSError:
         pass
@@ -164,6 +171,30 @@ def _get_security_state() -> tuple[str, list[str]]:
         except Exception:
             pass
     return prof, list(_PROFILE_CACHE["l2_allowlist"])
+
+
+def _get_ui_remote_state() -> str:
+    """Return effective UI Remote state ('off' | 'observe' | 'control') with lease expiry & L0 cap."""
+    prof, _ = _get_security_state()
+    lease_until = float(_PROFILE_CACHE.get("ui_remote_lease_until", 0.0))
+    mode = str(_PROFILE_CACHE.get("ui_remote_mode", "off"))
+    if lease_until > time.time():
+        mode = "control"
+    elif lease_until > 0:
+        _PROFILE_CACHE["ui_remote_lease_until"] = 0.0
+        _PROFILE_CACHE["ui_remote_mode"] = "off"
+        mode = "off"
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if float(data.get("ui_remote_lease_until", 0) or 0) > 0 or data.get("ui_remote_mode") == "control":
+                data["ui_remote_lease_until"] = 0
+                data["ui_remote_mode"] = "off"
+                CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+    if prof == "L0" and mode == "control":
+        return "observe"
+    return mode if mode in {"off", "observe", "control"} else "off"
 
 
 def _request_desktop_approval(tool: str, detail: str, timeout_sec: float = 30.0) -> tuple[bool, str]:
@@ -188,10 +219,16 @@ def _request_desktop_approval(tool: str, detail: str, timeout_sec: float = 30.0)
             try:
                 cur = json.loads(req_file.read_text(encoding="utf-8"))
                 st = cur.get("status", "pending")
-                if st in ("allow_once", "allow_lease_15m"):
+                if st in ("allow_once", "allow_lease_15m", "allow_ui_lease_15m"):
                     if st == "allow_lease_15m":
                         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
                         data["l3_lease_until"] = time.time() + 900
+                        CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                        _PROFILE_CACHE["mtime"] = 0.0
+                    elif st == "allow_ui_lease_15m":
+                        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                        data["ui_remote_mode"] = "control"
+                        data["ui_remote_lease_until"] = time.time() + 900
                         CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                         _PROFILE_CACHE["mtime"] = 0.0
                     _audit("approval_granted", f"id={req_id} decision={st}")
@@ -516,7 +553,9 @@ INSTRUCTIONS = (
     "3) Batch multi-file reads with win_read_batch; "
     "4) Use win_edit (supports single target or atomic multi-hunk `edits`) instead of rewriting whole files; "
     "5) Prefer win_run_python for multi-line Python scripts instead of quoting inside PowerShell; "
-    "6) If win_exec/win_run_python returns status=running with a task_id, poll via win_task_status."
+    "6) If win_exec/win_run_python returns status=running with a task_id, poll via win_task_status; "
+    "7) For desktop UI remote (win_ui_*), start with win_ui_inspect(mode='windows'|'tree') to save tokens; "
+    "only call win_ui_screen when UIA lacks controls or visual confirmation is needed, and pass coord_space='image'+capture_id (or 'norm1000') to win_ui_act."
 )
 
 mcp = MCPServer(
@@ -1202,6 +1241,129 @@ def win_sysinfo(include_ports: bool = False, process_filter: str = "") -> str:
                             break
 
         return _truncate_output("\n".join(lines), 6000)
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=READ_ONLY)
+def win_ui_inspect(
+    mode: str = "windows",
+    hwnd: int = 0,
+    title_contains: str = "",
+    max_depth: int = 3,
+    limit: int = 60,
+) -> str:
+    """Inspect visible Windows desktop windows (mode='windows') or UIAutomation control tree (mode='tree'). Low-token primary remote track."""
+    try:
+        ui_state = _get_ui_remote_state()
+        if ui_state == "off":
+            return "Blocked: UI Remote is OFF (enable 'Observe' or 'Control' in WinControl tray)."
+        m = (mode or "windows").strip().lower()
+        _audit("win_ui_inspect", f"mode={m} hwnd={hwnd} title={title_contains!r}")
+        if m == "windows":
+            return _truncate_output(desktop_remote.inspect_windows(limit=limit), MAX_OUTPUT_CHARS)
+        if m == "tree":
+            return _truncate_output(
+                desktop_remote.inspect_ui_tree(hwnd=hwnd, title_contains=title_contains, max_depth=max_depth, limit=limit),
+                MAX_OUTPUT_CHARS,
+            )
+        return "Error: mode must be 'windows' or 'tree'."
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=READ_ONLY)
+def win_ui_screen(
+    hwnd: int = 0,
+    title_contains: str = "",
+    max_width: int = 1280,
+    quality: int = 75,
+    fmt: str = "jpeg",
+    save_path: str = "",
+) -> list[TextContent | ImageContent]:
+    """On-demand compressed desktop/window screenshot (window-first). Returns metadata + ImageContent."""
+    try:
+        ui_state = _get_ui_remote_state()
+        if ui_state == "off":
+            return [TextContent(type="text", text="Blocked: UI Remote is OFF (enable 'Observe' or 'Control' in WinControl tray).")]
+        save_fp = _safe_path(save_path) if (save_path or "").strip() else None
+        _audit("win_ui_screen", f"hwnd={hwnd} title={title_contains!r} max_width={max_width} fmt={fmt}")
+        meta, b64, mime = desktop_remote.capture_screen(
+            hwnd=hwnd,
+            title_contains=title_contains,
+            max_width=max_width,
+            quality=quality,
+            fmt=fmt,
+            save_file=save_fp,
+        )
+        if save_fp is not None:
+            meta += f"\nsaved_to={_rel_display(save_fp)}"
+        return [
+            TextContent(type="text", text=meta),
+            ImageContent(type="image", data=b64, mimeType=mime),
+        ]
+    except Exception as exc:
+        return [TextContent(type="text", text=f"Error: {exc}")]
+
+
+@mcp.tool(annotations=EXEC_OP)
+def win_ui_act(
+    action: str,
+    hwnd: int = 0,
+    title_contains: str = "",
+    x: int | None = None,
+    y: int | None = None,
+    coord_space: str = "screen",
+    capture_id: str = "",
+    uia_name: str = "",
+    text: str = "",
+    keys: str = "",
+    delta: int = 0,
+) -> str:
+    """Execute desktop UI action: focus|click|double_click|right_click|move|scroll|type|hotkey."""
+    try:
+        prof, _ = _get_security_state()
+        if prof == "L0":
+            return "Blocked (profile L0): read-only mode forbids UI input."
+        ui_state = _get_ui_remote_state()
+        if ui_state == "off":
+            return "Blocked: UI Remote is OFF (enable 'Observe' or 'Control' in WinControl tray)."
+
+        pre_hwnd = hwnd
+        if ui_state == "observe":
+            # Record target window before showing approval dialog so focus is restored cleanly after approval
+            if not pre_hwnd:
+                try:
+                    pre_hwnd = desktop_remote.resolve_window(hwnd=0, title_contains=title_contains)
+                except Exception:
+                    pre_hwnd = 0
+            detail = (
+                f"action={action} target={title_contains or pre_hwnd or 'foreground'} "
+                f"pos=({x},{y})[{coord_space}] uia={uia_name!r} keys={keys!r} text_len={len(text)}"
+            )
+            ok, msg = _request_desktop_approval("win_ui_act", detail)
+            if not ok:
+                _audit("win_ui_act_BLOCKED", f"state=observe ({msg}) {detail[:120]}")
+                return f"Blocked (UI Remote observe): {msg}"
+
+        _audit(
+            "win_ui_act",
+            f"state={ui_state} action={action} hwnd={pre_hwnd} title={title_contains!r} "
+            f"pos=({x},{y})[{coord_space}] uia={uia_name!r} keys={keys!r} text_len={len(text)}",
+        )
+        return desktop_remote.perform_ui_action(
+            action=action,
+            hwnd=pre_hwnd,
+            title_contains=title_contains,
+            x=x,
+            y=y,
+            coord_space=coord_space,
+            capture_id=capture_id,
+            uia_name=uia_name,
+            text=text,
+            keys=keys,
+            delta=delta,
+        )
     except Exception as exc:
         return f"Error: {exc}"
 

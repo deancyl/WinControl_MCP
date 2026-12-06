@@ -34,7 +34,7 @@ def _post_mcp(payload: dict, token: str | None = TOKEN, use_path_secret: bool = 
         return e.code, json.loads(e.read().decode("utf-8"))
 
 
-def _call_tool(name: str, args: dict) -> str:
+def _call_tool_raw(name: str, args: dict) -> list[dict]:
     code, body = _post_mcp({
         "jsonrpc": "2.0",
         "id": 10,
@@ -42,7 +42,11 @@ def _call_tool(name: str, args: dict) -> str:
         "params": {"name": name, "arguments": args},
     })
     assert code == 200, f"{name} HTTP {code}: {body}"
-    return body["result"]["content"][0]["text"]
+    return body["result"]["content"]
+
+
+def _call_tool(name: str, args: dict) -> str:
+    return _call_tool_raw(name, args)[0]["text"]
 
 
 def main() -> int:
@@ -63,6 +67,8 @@ def main() -> int:
     code, tools_resp = _post_mcp({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     assert code == 200
     tools = tools_resp["result"]["tools"]
+    tool_names = {t["name"] for t in tools}
+    assert {"win_ui_inspect", "win_ui_screen", "win_ui_act"}.issubset(tool_names), tool_names
     schema_len = len(json.dumps(tools, ensure_ascii=False))
     print(f"[PASS] tools/list count={len(tools)}, schema_chars={schema_len}")
 
@@ -293,6 +299,67 @@ def main() -> int:
         print("[PASS] BASE_DIR internal directory hard isolation verified")
     finally:
         _srv.ALLOWED_ROOTS[:] = orig_roots
+
+    # 12. v0.2.3 Dual-Track Desktop UI Remote (tri-state + UIA + JPEG screen + coord mapping)
+    import base64
+    import desktop_remote as _dr
+    orig_ui_mode = CFG.get("ui_remote_mode", "off")
+    orig_ui_lease = float(CFG.get("ui_remote_lease_until", 0) or 0)
+    orig_prof2 = CFG.get("security_profile", "L1")
+    orig_ro2 = bool(CFG.get("read_only_mode", False))
+    orig_ia2 = bool(CFG.get("interactive_approval", True))
+    cap_file = pathlib.Path(CFG["default_root"]) / "_smoke_cap.jpg"
+    try:
+        def _set_ui(**kw) -> None:
+            CFG.update(kw)
+            CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            time.sleep(0.06)
+
+        # Off state blocks all UI Remote tools
+        _set_ui(ui_remote_mode="off", ui_remote_lease_until=0)
+        assert "UI Remote is OFF" in _call_tool("win_ui_inspect", {"mode": "windows"})
+        assert "UI Remote is OFF" in _call_tool("win_ui_screen", {})
+        assert "UI Remote is OFF" in _call_tool("win_ui_act", {"action": "focus"})
+
+        # Observe state allows windows/tree & compressed JPEG ImageContent, blocks unapproved act
+        _set_ui(ui_remote_mode="observe", ui_remote_lease_until=0, security_profile="L1", read_only_mode=False, interactive_approval=False)
+        wins_out = _call_tool("win_ui_inspect", {"mode": "windows", "limit": 15})
+        assert "Visible windows" in wins_out, wins_out
+
+        scr_content = _call_tool_raw("win_ui_screen", {"max_width": 960, "quality": 70, "save_path": "_smoke_cap.jpg"})
+        assert len(scr_content) == 2, scr_content
+        assert scr_content[0]["type"] == "text" and "capture_id=" in scr_content[0]["text"], scr_content[0]
+        assert scr_content[1]["type"] == "image" and scr_content[1]["mimeType"] == "image/jpeg", scr_content[1]
+        raw_jpg = base64.b64decode(scr_content[1]["data"])
+        assert raw_jpg[:2] == b"\xff\xd8" and cap_file.is_file() and cap_file.read_bytes() == raw_jpg
+
+        act_blocked = _call_tool("win_ui_act", {"action": "move", "x": 100, "y": 100})
+        assert "Blocked (UI Remote observe)" in act_blocked, act_blocked
+
+        # L0 caps control mode and forbids win_ui_act
+        _set_ui(ui_remote_mode="control", ui_remote_lease_until=time.time() + 60, security_profile="L0", read_only_mode=True)
+        assert "Blocked (profile L0)" in _call_tool("win_ui_act", {"action": "move", "x": 100, "y": 100})
+
+        # Unit check: server-side norm1000 & image coord mapping + out-of-bounds guard
+        cid = _dr._record_capture((100, 200, 1100, 1200), (500, 500))
+        mx, my = _dr._resolve_coordinates(250, 250, "image", cid, None, "")
+        assert (mx, my) == (600, 700), (mx, my)
+        nx, ny = _dr._resolve_coordinates(500, 500, "norm1000", cid, None, "")
+        assert (nx, ny) == (600, 700), (nx, ny)
+        try:
+            _dr._resolve_coordinates(999999, 999999, "screen", "", None, "")
+            raise AssertionError("Out-of-bounds coords should fail")
+        except ValueError:
+            pass
+        print("[PASS] Dual-track Desktop UI Remote (tri-state, JPEG ImageContent, L0 cap, coord mapping) verified")
+    finally:
+        cap_file.unlink(missing_ok=True)
+        CFG["ui_remote_mode"] = orig_ui_mode
+        CFG["ui_remote_lease_until"] = orig_ui_lease
+        CFG["security_profile"] = orig_prof2
+        CFG["read_only_mode"] = orig_ro2
+        CFG["interactive_approval"] = orig_ia2
+        CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return 0
 
 

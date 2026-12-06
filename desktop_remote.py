@@ -1,0 +1,674 @@
+"""Dual-track Windows Desktop Remote engine for WinControl_MCP v0.2.3.
+
+Track A (Primary, low-token): Structured window & UIAutomation control tree inspection.
+Track B (Fallback, on-demand): Window-first compressed JPEG/PNG screen capture + server-side
+coordinate mapping (`screen` / `image` / `norm1000`) and DPI-aware SendInput execution.
+"""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import ctypes.wintypes as wintypes
+import io
+import os
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import psutil
+import uiautomation as uia
+import win32con
+import win32gui
+import win32process
+from PIL import Image, ImageGrab
+
+# ---------------------------------------------------------------------------
+# DPI Awareness (must be set once so GetWindowRect / ImageGrab / SendInput align)
+# ---------------------------------------------------------------------------
+def _init_dpi_awareness() -> None:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+_init_dpi_awareness()
+
+# ---------------------------------------------------------------------------
+# Hard Security & Privacy Blocklist
+# ---------------------------------------------------------------------------
+SENSITIVE_PROCESSES = {
+    "1password.exe",
+    "bitwarden.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "enpass.exe",
+    "dashlane.exe",
+    "credentialuibroker.exe",
+    "consent.exe",
+    "logonui.exe",
+    "mstsc.exe",
+}
+
+SELF_PROTECTED_TITLES = (
+    "wincontrol mcp 控制台",
+    "wincontrol mcp 安全审批请求",
+)
+
+# Recent capture metadata cache for lossless server-side `image` / `norm1000` mapping
+@dataclass
+class CaptureMeta:
+    capture_id: str
+    screen_bbox: tuple[int, int, int, int]
+    image_size: tuple[int, int]
+    created_at: float
+
+
+_CAPTURES: dict[str, CaptureMeta] = {}
+_CAPTURES_LOCK = threading.Lock()
+
+
+def _record_capture(bbox: tuple[int, int, int, int], img_size: tuple[int, int]) -> str:
+    cid = f"cap_{uuid.uuid4().hex[:8]}"
+    now = time.time()
+    with _CAPTURES_LOCK:
+        _CAPTURES[cid] = CaptureMeta(cid, bbox, img_size, now)
+        if len(_CAPTURES) > 32:
+            oldest = sorted(_CAPTURES.values(), key=lambda c: c.created_at)[: len(_CAPTURES) - 24]
+            for c in oldest:
+                _CAPTURES.pop(c.capture_id, None)
+    return cid
+
+
+def _get_capture(cid: str) -> CaptureMeta | None:
+    with _CAPTURES_LOCK:
+        return _CAPTURES.get(cid)
+
+
+# ---------------------------------------------------------------------------
+# Window Enumeration & Sensitive Guard
+# ---------------------------------------------------------------------------
+def _proc_name_for_pid(pid: int) -> str:
+    try:
+        return psutil.Process(pid).name().lower()
+    except Exception:
+        return ""
+
+
+def _check_window_allowed(hwnd: int) -> None:
+    if not hwnd or not win32gui.IsWindow(hwnd):
+        raise ValueError(f"Invalid window handle: {hwnd}")
+    title = (win32gui.GetWindowText(hwnd) or "").strip()
+    tl = title.lower()
+    if any(p in tl for p in SELF_PROTECTED_TITLES):
+        raise PermissionError("Access denied: WinControl_MCP security/console windows are protected.")
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    pname = _proc_name_for_pid(pid)
+    if pname in SENSITIVE_PROCESSES:
+        raise PermissionError(f"Access denied: sensitive process '{pname}' is blocked.")
+
+
+def _check_foreground_allowed() -> None:
+    fg = win32gui.GetForegroundWindow()
+    if fg:
+        _check_window_allowed(fg)
+
+
+def _window_info(hwnd: int, fg_hwnd: int) -> dict[str, Any] | None:
+    if not win32gui.IsWindowVisible(hwnd):
+        return None
+    title = (win32gui.GetWindowText(hwnd) or "").strip()
+    if not title:
+        return None
+    try:
+        rect = win32gui.GetWindowRect(hwnd)
+    except Exception:
+        return None
+    w = rect[2] - rect[0]
+    h = rect[3] - rect[1]
+    if w <= 1 or h <= 1:
+        return None
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    pname = _proc_name_for_pid(pid)
+    state = "minimized" if win32gui.IsIconic(hwnd) else ("maximized" if ctypes.windll.user32.IsZoomed(hwnd) else "normal")
+    return {
+        "hwnd": hwnd,
+        "pid": pid,
+        "process": pname or "unknown",
+        "title": title[:140],
+        "rect": list(rect),
+        "state": state,
+        "foreground": hwnd == fg_hwnd,
+        "protected": (pname in SENSITIVE_PROCESSES) or any(p in title.lower() for p in SELF_PROTECTED_TITLES),
+    }
+
+
+def resolve_window(hwnd: int = 0, title_contains: str = "") -> int:
+    if hwnd:
+        if not win32gui.IsWindow(hwnd):
+            raise ValueError(f"Window hwnd={hwnd} does not exist.")
+        _check_window_allowed(hwnd)
+        return hwnd
+
+    q = (title_contains or "").strip().lower()
+    if q:
+        fg = win32gui.GetForegroundWindow()
+        matches: list[dict[str, Any]] = []
+
+        def _cb(h: int, _: Any) -> bool:
+            info = _window_info(h, fg)
+            if info and q in info["title"].lower():
+                matches.append(info)
+            return True
+
+        win32gui.EnumWindows(_cb, None)
+        if not matches:
+            raise ValueError(f"No visible window matching title_contains='{title_contains}'.")
+        # Prefer foreground or non-minimized match
+        matches.sort(key=lambda m: (not m["foreground"], m["state"] == "minimized"))
+        chosen = int(matches[0]["hwnd"])
+        _check_window_allowed(chosen)
+        return chosen
+
+    fg = win32gui.GetForegroundWindow()
+    if not fg:
+        raise ValueError("No foreground window found.")
+    _check_window_allowed(fg)
+    return fg
+
+
+def inspect_windows(limit: int = 40) -> str:
+    fg = win32gui.GetForegroundWindow()
+    items: list[dict[str, Any]] = []
+
+    def _cb(h: int, _: Any) -> bool:
+        info = _window_info(h, fg)
+        if info:
+            items.append(info)
+        return True
+
+    win32gui.EnumWindows(_cb, None)
+    items.sort(key=lambda m: (not m["foreground"], m["state"] == "minimized", m["process"]))
+    items = items[: max(1, min(limit, 80))]
+    lines = [f"Visible windows ({len(items)}):"]
+    for it in items:
+        fg_tag = " [FG]" if it["foreground"] else ""
+        prot_tag = " [PROTECTED]" if it["protected"] else ""
+        l, t, r, b = it["rect"]
+        lines.append(
+            f"hwnd={it['hwnd']} | {it['process']} | {it['state']}{fg_tag}{prot_tag} | "
+            f"rect=({l},{t},{r},{b}) | \"{it['title']}\""
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Track A: UIAutomation Structured Control Tree
+# ---------------------------------------------------------------------------
+def inspect_ui_tree(hwnd: int = 0, title_contains: str = "", max_depth: int = 3, limit: int = 60) -> str:
+    target_hwnd = resolve_window(hwnd=hwnd, title_contains=title_contains)
+    depth_cap = max(1, min(int(max_depth), 6))
+    node_cap = max(10, min(int(limit), 150))
+
+    lines: list[str] = []
+    with uia.UIAutomationInitializerInThread():
+        root = uia.ControlFromHandle(target_hwnd)
+        if not root:
+            return f"Error: UIAutomation could not attach to hwnd={target_hwnd}."
+
+        title = (win32gui.GetWindowText(target_hwnd) or "")[:100]
+        lines.append(f"UI Tree for hwnd={target_hwnd} (\"{title}\", max_depth={depth_cap}, limit={node_cap}):")
+
+        count = 0
+
+        def _walk(ctrl: uia.Control, depth: int) -> None:
+            nonlocal count
+            if count >= node_cap or depth > depth_cap:
+                return
+            try:
+                ctype = (ctrl.ControlTypeName or "").replace("Control", "")
+                name = (ctrl.Name or "").strip().replace("\n", " ")[:70]
+                aid = (ctrl.AutomationId or "").strip()[:40]
+                rect = ctrl.BoundingRectangle
+                has_box = rect and rect.width() > 0 and rect.height() > 0
+                is_useful = bool(name or aid) or depth <= 1
+                if is_useful and has_box:
+                    cx = (rect.left + rect.right) // 2
+                    cy = (rect.top + rect.bottom) // 2
+                    indent = "  " * depth
+                    flags: list[str] = []
+                    try:
+                        if not ctrl.IsEnabled:
+                            flags.append("disabled")
+                    except Exception:
+                        pass
+                    if flags:
+                        fstr = f" [{','.join(flags)}]"
+                    else:
+                        fstr = ""
+                    aid_s = f" id={aid}" if aid else ""
+                    name_s = f' "{name}"' if name else ""
+                    lines.append(
+                        f"{indent}[{count}] {ctype}{name_s}{aid_s} "
+                        f"center=({cx},{cy}) rect=({rect.left},{rect.top},{rect.right},{rect.bottom}){fstr}"
+                    )
+                    count += 1
+                if depth < depth_cap and count < node_cap:
+                    for ch in ctrl.GetChildren():
+                        _walk(ch, depth + 1)
+                        if count >= node_cap:
+                            break
+            except Exception:
+                return
+
+        _walk(root, 0)
+
+    if len(lines) == 1:
+        lines.append("(No named UIA controls discovered; this window may be custom-rendered — use win_ui_screen.)")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Track B: On-demand Window-First Compressed Screen Capture
+# ---------------------------------------------------------------------------
+def _virtual_screen_bbox() -> tuple[int, int, int, int]:
+    u32 = ctypes.windll.user32
+    l = u32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+    t = u32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+    w = u32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+    h = u32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+    return (l, t, l + w, t + h)
+
+
+def _primary_screen_bbox() -> tuple[int, int, int, int]:
+    u32 = ctypes.windll.user32
+    return (0, 0, u32.GetSystemMetrics(0), u32.GetSystemMetrics(1))
+
+
+def capture_screen(
+    hwnd: int = 0,
+    title_contains: str = "",
+    max_width: int = 1280,
+    quality: int = 75,
+    fmt: str = "jpeg",
+    save_file: Path | None = None,
+) -> tuple[str, str, str]:
+    """Capture target window (preferred) or primary screen. Returns (meta_text, b64_data, mime_type)."""
+    _check_foreground_allowed()
+
+    target_desc = "primary_screen"
+    if hwnd or (title_contains or "").strip():
+        target_hwnd = resolve_window(hwnd=hwnd, title_contains=title_contains)
+        if win32gui.IsIconic(target_hwnd):
+            win32gui.ShowWindow(target_hwnd, win32con.SW_RESTORE)
+            time.sleep(0.15)
+        l, t, r, b = win32gui.GetWindowRect(target_hwnd)
+        vl, vt, vr, vb = _virtual_screen_bbox()
+        bbox = (max(vl, l), max(vt, t), min(vr, r), min(vb, b))
+        if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+            raise ValueError("Target window has empty visible bounding box.")
+        target_desc = f"window hwnd={target_hwnd} title=\"{(win32gui.GetWindowText(target_hwnd) or '')[:80]}\""
+    else:
+        bbox = _primary_screen_bbox()
+
+    img = ImageGrab.grab(bbox=bbox, all_screens=True)
+    orig_w, orig_h = img.size
+
+    mw = max(320, min(int(max_width), 1920))
+    if orig_w > mw or orig_h > mw:
+        ratio = min(mw / float(orig_w), mw / float(orig_h))
+        new_size = (max(1, int(round(orig_w * ratio))), max(1, int(round(orig_h * ratio))))
+        img = img.resize(new_size, Image.Resampling.LANCZOS)
+
+    out_w, out_h = img.size
+    fmt_l = (fmt or "jpeg").strip().lower()
+    buf = io.BytesIO()
+    if fmt_l == "png":
+        img.save(buf, format="PNG", optimize=True)
+        mime = "image/png"
+    else:
+        q = max(40, min(int(quality), 92))
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        img.save(buf, format="JPEG", quality=q, optimize=True)
+        mime = "image/jpeg"
+
+    raw_bytes = buf.getvalue()
+    if save_file is not None:
+        save_file.parent.mkdir(parents=True, exist_ok=True)
+        save_file.write_bytes(raw_bytes)
+
+    cid = _record_capture(bbox, (out_w, out_h))
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    meta = (
+        f"capture_id={cid} target={target_desc}\n"
+        f"screen_bbox={list(bbox)} image_size=[{out_w}, {out_h}] format={mime} bytes={len(raw_bytes)}\n"
+        f"Tip: Pass coord_space='image', capture_id='{cid}' (or coord_space='norm1000') to win_ui_act for exact click mapping."
+    )
+    return meta, b64, mime
+
+
+# ---------------------------------------------------------------------------
+# Win32 SendInput Keyboard & Mouse Primitives (x64-safe union layout)
+# ---------------------------------------------------------------------------
+PUL = ctypes.POINTER(ctypes.c_ulong)
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", PUL),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", PUL),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_WHEEL = 0x0800
+
+VK_MAP: dict[str, int] = {
+    "ctrl": 0x11,
+    "control": 0x11,
+    "alt": 0x12,
+    "shift": 0x10,
+    "win": 0x5B,
+    "lwin": 0x5B,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "tab": 0x09,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "space": 0x20,
+    "backspace": 0x08,
+    "bs": 0x08,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "home": 0x24,
+    "end": 0x23,
+    "pageup": 0x21,
+    "pgup": 0x21,
+    "pagedown": 0x22,
+    "pgdn": 0x22,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+}
+for _i in range(1, 13):
+    VK_MAP[f"f{_i}"] = 0x6F + _i
+
+
+def _send_inputs(items: list[_INPUT]) -> None:
+    if not items:
+        return
+    arr = (_INPUT * len(items))(*items)
+    ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT))
+
+
+def _release_modifiers() -> None:
+    items = []
+    for vk in (0x11, 0x12, 0x10, 0x5B, 0x5C):
+        inp = _INPUT()
+        inp.type = INPUT_KEYBOARD
+        inp.union.ki = _KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, None)
+        items.append(inp)
+    _send_inputs(items)
+
+
+def _send_unicode_text(text: str) -> None:
+    for ch in text:
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            kd = _INPUT(type=INPUT_KEYBOARD)
+            kd.union.ki = _KEYBDINPUT(0x0D, 0, 0, 0, None)
+            ku = _INPUT(type=INPUT_KEYBOARD)
+            ku.union.ki = _KEYBDINPUT(0x0D, 0, KEYEVENTF_KEYUP, 0, None)
+            _send_inputs([kd, ku])
+            continue
+        # Encode as UTF-16LE pairs to support BMP + supplementary chars
+        encoded = ch.encode("utf-16-le")
+        for i in range(0, len(encoded), 2):
+            code_unit = int.from_bytes(encoded[i : i + 2], "little")
+            kd = _INPUT(type=INPUT_KEYBOARD)
+            kd.union.ki = _KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE, 0, None)
+            ku = _INPUT(type=INPUT_KEYBOARD)
+            ku.union.ki = _KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, None)
+            _send_inputs([kd, ku])
+
+
+def _send_hotkey(keys_str: str) -> None:
+    parts = [p.strip().lower() for p in (keys_str or "").split("+") if p.strip()]
+    if not parts:
+        raise ValueError("keys cannot be empty for hotkey")
+    vks: list[int] = []
+    for p in parts:
+        if p in VK_MAP:
+            vks.append(VK_MAP[p])
+        elif len(p) == 1 and ("a" <= p <= "z" or "0" <= p <= "9"):
+            vks.append(ord(p.upper()))
+        else:
+            raise ValueError(f"Unsupported key in hotkey: '{p}'")
+
+    try:
+        downs = []
+        for vk in vks:
+            inp = _INPUT(type=INPUT_KEYBOARD)
+            inp.union.ki = _KEYBDINPUT(vk, 0, 0, 0, None)
+            downs.append(inp)
+        _send_inputs(downs)
+        time.sleep(0.03)
+        ups = []
+        for vk in reversed(vks):
+            inp = _INPUT(type=INPUT_KEYBOARD)
+            inp.union.ki = _KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, None)
+            ups.append(inp)
+        _send_inputs(ups)
+    finally:
+        _release_modifiers()
+
+
+def _focus_hwnd(hwnd: int) -> None:
+    _check_window_allowed(hwnd)
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        # Windows foreground lock fallback: brief Alt key toggle allows SetForegroundWindow
+        try:
+            ctypes.windll.user32.keybd_event(0x12, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(0x12, 0, 2, 0)
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+    time.sleep(0.08)
+
+
+def _find_uia_center(hwnd: int, uia_name: str) -> tuple[int, int]:
+    q = uia_name.strip().lower()
+    with uia.UIAutomationInitializerInThread():
+        root = uia.ControlFromHandle(hwnd)
+        if not root:
+            raise ValueError(f"UIAutomation could not attach to hwnd={hwnd}")
+        stack: list[tuple[uia.Control, int]] = [(root, 0)]
+        visited = 0
+        while stack and visited < 300:
+            ctrl, depth = stack.pop(0)
+            visited += 1
+            try:
+                name = (ctrl.Name or "").strip().lower()
+                aid = (ctrl.AutomationId or "").strip().lower()
+                if q == name or q == aid or (q in name and name):
+                    r = ctrl.BoundingRectangle
+                    if r and r.width() > 0 and r.height() > 0:
+                        return ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+                if depth < 5:
+                    for ch in ctrl.GetChildren():
+                        stack.append((ch, depth + 1))
+            except Exception:
+                continue
+    raise ValueError(f"UI element '{uia_name}' not found in hwnd={hwnd}")
+
+
+def _resolve_coordinates(
+    x: int | None,
+    y: int | None,
+    coord_space: str,
+    capture_id: str,
+    target_hwnd: int | None,
+    uia_name: str,
+) -> tuple[int, int]:
+    if (uia_name or "").strip():
+        if not target_hwnd:
+            target_hwnd = resolve_window()
+        cx, cy = _find_uia_center(target_hwnd, uia_name)
+    else:
+        if x is None or y is None:
+            raise ValueError("Provide either (x, y) coordinates or uia_name.")
+        cs = (coord_space or "screen").strip().lower()
+        if cs == "screen":
+            cx, cy = int(x), int(y)
+        elif cs == "image":
+            meta = _get_capture(capture_id) if capture_id else None
+            if not meta:
+                raise ValueError("coord_space='image' requires a valid capture_id from win_ui_screen.")
+            sl, st, sr, sb = meta.screen_bbox
+            iw, ih = meta.image_size
+            cx = int(round(sl + (float(x) / max(1, iw)) * (sr - sl)))
+            cy = int(round(st + (float(y) / max(1, ih)) * (sb - st)))
+        elif cs == "norm1000":
+            meta = _get_capture(capture_id) if capture_id else None
+            if meta:
+                sl, st, sr, sb = meta.screen_bbox
+            elif target_hwnd:
+                sl, st, sr, sb = win32gui.GetWindowRect(target_hwnd)
+            else:
+                sl, st, sr, sb = _primary_screen_bbox()
+            cx = int(round(sl + (max(0.0, min(1000.0, float(x))) / 1000.0) * (sr - sl)))
+            cy = int(round(st + (max(0.0, min(1000.0, float(y))) / 1000.0) * (sb - st)))
+        else:
+            raise ValueError(f"Unsupported coord_space: {coord_space}")
+
+    vl, vt, vr, vb = _virtual_screen_bbox()
+    if not (vl <= cx < vr and vt <= cy < vb):
+        raise ValueError(f"Coordinates ({cx}, {cy}) outside virtual screen bounds ({vl},{vt},{vr},{vb}).")
+    return cx, cy
+
+
+def perform_ui_action(
+    action: str,
+    hwnd: int = 0,
+    title_contains: str = "",
+    x: int | None = None,
+    y: int | None = None,
+    coord_space: str = "screen",
+    capture_id: str = "",
+    uia_name: str = "",
+    text: str = "",
+    keys: str = "",
+    delta: int = 0,
+) -> str:
+    act = (action or "").strip().lower()
+    valid = {"focus", "click", "double_click", "right_click", "move", "scroll", "type", "hotkey"}
+    if act not in valid:
+        raise ValueError(f"Unknown action '{action}'. Expected one of {sorted(valid)}")
+
+    target_hwnd: int | None = None
+    if hwnd or (title_contains or "").strip():
+        target_hwnd = resolve_window(hwnd=hwnd, title_contains=title_contains)
+        _focus_hwnd(target_hwnd)
+    else:
+        _check_foreground_allowed()
+
+    if act == "focus":
+        h = target_hwnd or resolve_window()
+        _focus_hwnd(h)
+        return f"Focused hwnd={h} title=\"{(win32gui.GetWindowText(h) or '')[:80]}\""
+
+    if act == "type":
+        if not text:
+            raise ValueError("text cannot be empty for action='type'")
+        _send_unicode_text(text)
+        return f"Typed {len(text)} character(s) via Unicode SendInput."
+
+    if act == "hotkey":
+        _send_hotkey(keys)
+        return f"Sent hotkey '{keys}'."
+
+    cx, cy = _resolve_coordinates(x, y, coord_space, capture_id, target_hwnd, uia_name)
+    ctypes.windll.user32.SetCursorPos(cx, cy)
+    time.sleep(0.02)
+
+    if act == "move":
+        return f"Moved cursor to ({cx}, {cy})."
+
+    if act == "scroll":
+        wheel = int(delta) if delta else -360
+        inp = _INPUT(type=INPUT_MOUSE)
+        inp.union.mi = _MOUSEINPUT(0, 0, wintypes.DWORD(wheel & 0xFFFFFFFF), MOUSEEVENTF_WHEEL, 0, None)
+        _send_inputs([inp])
+        return f"Scrolled delta={wheel} at ({cx}, {cy})."
+
+    def _mouse_click(down_flag: int, up_flag: int) -> None:
+        d = _INPUT(type=INPUT_MOUSE)
+        d.union.mi = _MOUSEINPUT(0, 0, 0, down_flag, 0, None)
+        u = _INPUT(type=INPUT_MOUSE)
+        u.union.mi = _MOUSEINPUT(0, 0, 0, up_flag, 0, None)
+        _send_inputs([d, u])
+
+    if act == "click":
+        _mouse_click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+        return f"Clicked left at ({cx}, {cy})."
+    if act == "double_click":
+        _mouse_click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+        time.sleep(0.05)
+        _mouse_click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+        return f"Double-clicked left at ({cx}, {cy})."
+    if act == "right_click":
+        _mouse_click(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+        return f"Clicked right at ({cx}, {cy})."
+
+    return f"Action '{act}' completed."

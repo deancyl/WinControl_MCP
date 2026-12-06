@@ -12,6 +12,8 @@
   "security_profile": "L1",
   "interactive_approval": true,
   "l3_lease_until": 0,
+  "ui_remote_mode": "off",
+  "ui_remote_lease_until": 0,
   "l2_allowlist": [
     "py",
     "python",
