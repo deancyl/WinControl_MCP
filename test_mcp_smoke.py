@@ -68,7 +68,7 @@ def main() -> int:
     assert code == 200
     tools = tools_resp["result"]["tools"]
     tool_names = {t["name"] for t in tools}
-    assert {"win_ui_inspect", "win_ui_screen", "win_ui_act"}.issubset(tool_names), tool_names
+    assert {"win_ui_inspect", "win_ui_screen", "win_ui_act", "win_read_image", "win_adb"}.issubset(tool_names), tool_names
     schema_len = len(json.dumps(tools, ensure_ascii=False))
     print(f"[PASS] tools/list count={len(tools)}, schema_chars={schema_len}")
 
@@ -383,6 +383,55 @@ def main() -> int:
         CFG["read_only_mode"] = orig_ro2
         CFG["interactive_approval"] = orig_ia2
         CFG["l3_lease_until"] = orig_l3_lease2
+        CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    # 17. v0.2.8: win_read_image (with crop), win_read (.zip archive), win_adb security gates
+    import zipfile as _zf
+    from PIL import Image as _PILImg
+    zip_fp = pathlib.Path(CFG["default_root"]) / "_smoke_diag.zip"
+    img_fp = pathlib.Path(CFG["default_root"]) / "_smoke_img.png"
+    orig_prof3 = CFG.get("security_profile", "L1")
+    orig_ro3 = bool(CFG.get("read_only_mode", False))
+    orig_ia3 = bool(CFG.get("interactive_approval", True))
+    orig_l3_3 = float(CFG.get("l3_lease_until", 0) or 0)
+    try:
+        with _zf.ZipFile(zip_fp, "w") as zout:
+            zout.writestr("logs/memtonic.log", "line1 alpha\nline2 beta\nline3 gamma\n")
+        z_list = _call_tool("win_read", {"path": "_smoke_diag.zip"})
+        assert "logs/memtonic.log" in z_list, z_list
+        z_entry = _call_tool("win_read", {"path": "_smoke_diag.zip", "archive_entry": "logs/memtonic.log", "start_line": 2, "end_line": 3})
+        assert "2: line2 beta" in z_entry and "3: line3 gamma" in z_entry, z_entry
+
+        _PILImg.new("RGB", (200, 120), (30, 144, 255)).save(img_fp, format="PNG")
+        im_out = _call_tool_raw("win_read_image", {"path": "_smoke_img.png", "crop": "10,10,110,70", "max_width": 200})
+        assert len(im_out) == 2 and im_out[1]["type"] == "image" and "image_size=[100,60]" in im_out[0]["text"], im_out
+
+        # win_adb read-only & security gates
+        CFG.update({"security_profile": "L0", "read_only_mode": True, "interactive_approval": False, "l3_lease_until": 0})
+        CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        time.sleep(0.05)
+        adb_dev = _call_tool("win_adb", {"action": "devices"})
+        assert "List of devices attached" in adb_dev, adb_dev
+        assert "Blocked (profile L0)" in _call_tool("win_adb", {"action": "tap", "args": "100 100"})
+
+        CFG.update({"security_profile": "L1", "read_only_mode": False, "interactive_approval": False})
+        CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        time.sleep(0.05)
+        assert "Blocked (profile L1)" in _call_tool("win_adb", {"action": "tap", "args": "100 100"})
+        assert "not allowed in read-only logcat" in _call_tool("win_adb", {"action": "logcat", "args": "-c"})
+
+        import adb_bridge as _ab
+        assert _ab.SU_SHELL_RE.search("su -c id") is not None
+        assert any(p.search("rm -rf /") for p in _ab.DANGEROUS_ADB_SHELL_PATTERNS)
+        assert "ADB:" in _call_tool("win_sysinfo", {})
+        print("[PASS] v0.2.8 ZIP diagnostics, win_read_image (+crop), and win_adb security gates verified")
+    finally:
+        zip_fp.unlink(missing_ok=True)
+        img_fp.unlink(missing_ok=True)
+        CFG["security_profile"] = orig_prof3
+        CFG["read_only_mode"] = orig_ro3
+        CFG["interactive_approval"] = orig_ia3
+        CFG["l3_lease_until"] = orig_l3_3
         CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return 0
 

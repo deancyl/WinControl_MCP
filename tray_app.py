@@ -204,7 +204,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.7")
+        self.root.title("WinControl MCP 控制台 v0.2.8")
         self.root.geometry("900x660")
         self.root.minsize(820, 600)
         if ICON_ICO.is_file():
@@ -444,6 +444,13 @@ class WinControlDesktopApp:
         self.ent_l2_extra.pack(fill="x", pady=(4, 0))
         self.ent_l2_extra.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
 
+        # ADB executable path (hot)
+        ctk.CTkLabel(scroll, text="ADB 路径 (热生效)").grid(row=6, column=0, padx=10, pady=6, sticky="w")
+        self.ent_adb = ctk.CTkEntry(scroll, placeholder_text="留空自动探测 (bin/adb.exe / PATH / SDK)")
+        self.ent_adb.grid(row=6, column=1, padx=6, pady=6, sticky="ew")
+        self.ent_adb.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+        ctk.CTkButton(scroll, text="浏览...", width=96, command=self._browse_adb_path).grid(row=6, column=2, padx=(4, 10), pady=6)
+
         # Bottom Save Footer with Dirty Status
         footer = ctk.CTkFrame(parent, corner_radius=8)
         footer.grid(row=1, column=0, padx=6, pady=(4, 6), sticky="ew")
@@ -494,6 +501,17 @@ class WinControlDesktopApp:
     def _on_l2_checkbox_changed(self) -> None:
         self._mark_dirty(restart=False)
 
+    def _browse_adb_path(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="选择 adb.exe",
+            filetypes=[("ADB Executable", "adb.exe"), ("All Executables", "*.exe")],
+        )
+        if not chosen:
+            return
+        self.ent_adb.delete(0, "end")
+        self.ent_adb.insert(0, str(Path(chosen).resolve()))
+        self._mark_dirty(restart=False)
+
     def _browse_add_root(self) -> None:
         chosen = filedialog.askdirectory(title="选择允许 Gemini 访问的工作区目录")
         if not chosen:
@@ -542,6 +560,11 @@ class WinControlDesktopApp:
         if extras:
             self.ent_l2_extra.insert(0, ", ".join(extras))
 
+        self.ent_adb.delete(0, "end")
+        adb_p = str(cfg.get("adb_path", "") or "").strip()
+        if adb_p:
+            self.ent_adb.insert(0, adb_p)
+
         self.var_approval.set(bool(cfg.get("interactive_approval", True)))
         prof = _get_profile(cfg)
         self.seg_prof.set(PROFILES[prof])
@@ -572,6 +595,7 @@ class WinControlDesktopApp:
         merged_l2 = list(dict.fromkeys(selected_l2 + extras))
         if merged_l2:
             cfg["l2_allowlist"] = merged_l2
+        cfg["adb_path"] = self.ent_adb.get().strip()
 
         _write_cfg(cfg)
         self._load_cfg_to_ui()

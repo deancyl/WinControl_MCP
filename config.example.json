@@ -26,6 +26,7 @@
     "cargo"
   ],
   "rg_path": "",
+  "adb_path": "",
   "cloudflare_tunnel_token": "",
   "max_sync_timeout_sec": 45,
   "max_output_chars": 8000

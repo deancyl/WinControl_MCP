@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.5: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.8: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 from starlette.responses import FileResponse, JSONResponse
 
+import adb_bridge
 import desktop_remote
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -426,8 +428,24 @@ def _try_readonly_single(seg: str) -> list[str] | None:
         return clean
     if exe == "java" and args == ["-version"]:
         return clean
-    if exe == "adb" and args in (["devices"], ["devices", "-l"], ["version"]):
-        return clean
+    if exe == "adb":
+        adb_exe = adb_bridge.resolve_adb_exe(_load_config())
+        if not adb_exe:
+            return None
+        rest = args[2:] if (len(args) >= 2 and args[0] == "-s") else args
+        if rest in (["devices"], ["devices", "-l"], ["version"], ["get-state"], ["get-serialno"]):
+            clean[0] = adb_exe
+            return clean
+        if rest and rest[0] == "logcat" and "-d" in rest and not any(t in {"-c", "--clear", "-f", "-r", "-n"} or t.startswith("-f") for t in rest):
+            clean[0] = adb_exe
+            return clean
+        if rest and rest[0] == "getprop":
+            clean[0] = adb_exe
+            return clean
+        if len(rest) >= 2 and rest[0] == "shell" and rest[1] in {"dumpsys", "getprop"}:
+            clean[0] = adb_exe
+            return clean
+        return None
     if exe == "rg" and RG_PATH:
         clean[0] = RG_PATH
         return clean
@@ -955,8 +973,15 @@ def win_outline(path: str) -> str:
 
 
 @mcp.tool(annotations=READ_ONLY)
-def win_read(path: str, start_line: int = 1, end_line: int = 100, page_start: int = 1, page_end: int = 3) -> str:
-    """Read text lines [start_line..end_line], or .pdf/.docx/.xlsx content (cap 8000 chars)."""
+def win_read(
+    path: str,
+    start_line: int = 1,
+    end_line: int = 100,
+    page_start: int = 1,
+    page_end: int = 3,
+    archive_entry: str = "",
+) -> str:
+    """Read text lines [start_line..end_line], .pdf/.docx/.xlsx, or .zip archive listing/entry (cap 8000 chars)."""
     try:
         fp = _safe_path(path)
         if not fp.is_file():
@@ -1005,6 +1030,32 @@ def win_read(path: str, start_line: int = 1, end_line: int = 100, page_start: in
                         parts.append(f"R{r_idx}: " + " | ".join(vals))
             wb.close()
             return _truncate_output("\n".join(parts), MAX_OUTPUT_CHARS)
+
+        if ext == ".zip":
+            entry_q = (archive_entry or "").strip().lstrip("/\\").replace("\\", "/")
+            with zipfile.ZipFile(fp, "r") as zf:
+                infos = zf.infolist()
+                if not entry_q:
+                    lines_zip = [f"--- {_rel_display(fp)} (zip entries: {len(infos)}) ---"]
+                    for zi in infos[:200]:
+                        if not zi.is_dir():
+                            lines_zip.append(f"  {zi.filename} ({_human_size(zi.file_size)})")
+                    if len(infos) > 200:
+                        lines_zip.append(f"... ({len(infos) - 200} more entries)")
+                    lines_zip.append("Tip: Pass archive_entry='<path_inside_zip>' to read a text/log file inside.")
+                    return _truncate_output("\n".join(lines_zip), MAX_OUTPUT_CHARS)
+                target_info = next((zi for zi in infos if zi.filename == entry_q and not zi.is_dir()), None)
+                if target_info is None:
+                    return f"Archive entry not found in {_rel_display(fp)}: {archive_entry}"
+                if target_info.file_size > 10 * 1024 * 1024:
+                    return f"Error: archive entry '{entry_q}' exceeds 10 MB safety limit ({_human_size(target_info.file_size)})."
+                raw_bytes = zf.read(target_info)
+            text_lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+            sl = max(1, int(start_line))
+            el = max(sl, min(int(end_line), sl + 249, len(text_lines)))
+            selected_z = [f"{i}: {text_lines[i - 1][:500]}" for i in range(sl, el + 1)]
+            header_z = f"--- {_rel_display(fp)}::{entry_q} (lines {sl}-{el} of {len(text_lines)}) ---"
+            return _truncate_output(header_z + "\n" + ("\n".join(selected_z) if selected_z else "(empty)"), MAX_OUTPUT_CHARS)
 
         start_line = max(1, int(start_line))
         end_line = max(start_line, min(int(end_line), start_line + 249))
@@ -1316,7 +1367,7 @@ def win_sysinfo(include_ports: bool = False, process_filter: str = "") -> str:
         prof, _ = _get_security_state()
         lines = [
             f"CPU: {cpu:.1f}% | RAM: {_human_size(mem.used)}/{_human_size(mem.total)} ({mem.percent:.1f}%)",
-            f"Profile: {prof} | Search: {'ripgrep' if RG_PATH else 'python'}",
+            f"Profile: {prof} | Search: {'ripgrep' if RG_PATH else 'python'} | ADB: {adb_bridge.resolve_adb_exe(_load_config()) or 'not found'}",
         ]
         for part in psutil.disk_partitions(all=False):
             if "cdrom" in part.opts.lower() or not part.fstype:
@@ -1491,6 +1542,148 @@ def win_ui_act(
         )
     except Exception as exc:
         return f"Error: {exc}"
+
+
+@mcp.tool(annotations=READ_ONLY)
+def win_read_image(
+    path: str,
+    max_width: int = 1280,
+    quality: int = 75,
+    fmt: str = "jpeg",
+    crop: str = "",
+) -> list[TextContent | ImageContent]:
+    """Read a workspace image (.png/.jpg/.webp/.bmp) with optional pixel crop='x1,y1,x2,y2' and compression."""
+    try:
+        fp = _safe_path(path)
+        if not fp.is_file():
+            return [TextContent(type="text", text=f"Image not found: {path}")]
+        if fp.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}:
+            return [TextContent(type="text", text=f"Unsupported image extension: {fp.suffix}")]
+
+        from PIL import Image
+        import io as _io
+
+        img = Image.open(fp)
+        orig_w, orig_h = img.size
+        crop_s = (crop or "").strip()
+        if crop_s:
+            parts = [int(p.strip()) for p in crop_s.split(",")]
+            if len(parts) != 4:
+                return [TextContent(type="text", text="Error: crop must be 'x1,y1,x2,y2'")]
+            x1 = max(0, min(parts[0], orig_w - 1))
+            y1 = max(0, min(parts[1], orig_h - 1))
+            x2 = max(x1 + 1, min(parts[2], orig_w))
+            y2 = max(y1 + 1, min(parts[3], orig_h))
+            img = img.crop((x1, y1, x2, y2))
+
+        cw, ch = img.size
+        mw = max(200, min(int(max_width), 1920))
+        if cw > mw or ch > mw:
+            ratio = min(mw / float(cw), mw / float(ch))
+            img = img.resize((max(1, int(round(cw * ratio))), max(1, int(round(ch * ratio)))), Image.Resampling.LANCZOS)
+
+        out_w, out_h = img.size
+        buf = _io.BytesIO()
+        if (fmt or "jpeg").strip().lower() == "png":
+            img.save(buf, format="PNG", optimize=True)
+            mime = "image/png"
+        else:
+            q = max(40, min(int(quality), 92))
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.save(buf, format="JPEG", quality=q, optimize=True)
+            mime = "image/jpeg"
+
+        raw_bytes = buf.getvalue()
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        _audit("win_read_image", f"path={_rel_display(fp)} crop={crop_s!r} out=[{out_w},{out_h}]")
+        meta = f"path={_rel_display(fp)} orig=[{orig_w},{orig_h}] image_size=[{out_w},{out_h}] format={mime} bytes={len(raw_bytes)}"
+        return [
+            TextContent(type="text", text=meta),
+            ImageContent(type="image", data=b64, mimeType=mime),
+        ]
+    except Exception as exc:
+        return [TextContent(type="text", text=f"Error: {exc}")]
+
+
+@mcp.tool(annotations=EXEC_OP)
+def win_adb(
+    action: str,
+    serial: str = "",
+    args: str = "",
+    local_path: str = "",
+    remote_path: str = "",
+    max_width: int = 1080,
+    quality: int = 75,
+    timeout_sec: int = 20,
+) -> list[TextContent | ImageContent]:
+    """Android ADB bridge. Read-only: devices|logcat|dumpsys|getprop|ui_tree|screen. Controlled: tap|swipe|keyevent|text|pull|push|install|shell."""
+    try:
+        cfg = _load_config()
+        adb_exe = adb_bridge.resolve_adb_exe(cfg)
+        if not adb_exe:
+            return [TextContent(type="text", text="Error: adb.exe not found. Set 'adb_path' in WinControl_MCP config or tray settings.")]
+
+        act = (action or "").strip().lower()
+        if act not in (adb_bridge.READ_ONLY_ACTIONS | adb_bridge.WRITE_ACTIONS):
+            return [TextContent(type="text", text=f"Error: unknown adb action '{action}'.")]
+
+        prof, allowlist = _get_security_state()
+        if act in adb_bridge.WRITE_ACTIONS:
+            if prof == "L0":
+                return [TextContent(type="text", text="Blocked (profile L0): read-only mode forbids ADB device control/transfer.")]
+            need_approval = False
+            reason = ""
+            if prof == "L1":
+                need_approval = True
+                reason = "profile L1 requires approval"
+            elif prof == "L2":
+                if "adb" not in allowlist:
+                    need_approval = True
+                    reason = "'adb' not in L2 allowlist"
+                elif act == "shell" and adb_bridge.SU_SHELL_RE.search(args or ""):
+                    need_approval = True
+                    reason = "root shell ('su') requires approval in L2"
+
+            if need_approval:
+                detail = f"action={act} serial={serial or 'default'} args={args[:120]!r} local={local_path!r} remote={remote_path!r} ({reason})"
+                ok, msg = _request_desktop_approval("win_adb", detail)
+                if not ok:
+                    _audit("win_adb_BLOCKED", f"profile={prof} ({msg}) {detail[:140]}")
+                    return [TextContent(type="text", text=f"Blocked (profile {prof}): {msg}")]
+
+        _audit("win_adb", f"profile={prof} action={act} serial={serial or '-'} args={args[:120]!r}")
+
+        if act == "screen":
+            save_fp = _safe_path(local_path) if (local_path or "").strip() else None
+            meta, b64, mime = adb_bridge.capture_adb_screen(
+                adb_exe,
+                serial=serial,
+                max_width=max_width,
+                quality=quality,
+                save_file=save_fp,
+                timeout_sec=timeout_sec,
+            )
+            if save_fp is not None:
+                meta += f"\nsaved_to={_rel_display(save_fp)}"
+            return [
+                TextContent(type="text", text=meta),
+                ImageContent(type="image", data=b64, mimeType=mime),
+            ]
+
+        res_txt = adb_bridge.execute_adb_text(
+            adb_exe,
+            action=act,
+            serial=serial,
+            args=args,
+            local_path=local_path,
+            remote_path=remote_path,
+            timeout_sec=timeout_sec,
+            safe_path_fn=_safe_path,
+        )
+        return [TextContent(type="text", text=_truncate_output(res_txt, MAX_OUTPUT_CHARS))]
+    except Exception as exc:
+        return [TextContent(type="text", text=f"Error: {exc}")]
 
 
 # ---------------------------------------------------------------------------
