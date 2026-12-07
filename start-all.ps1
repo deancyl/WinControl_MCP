@@ -59,6 +59,24 @@ if ($healthy) {
     exit 1
 }
 
+function Wait-TunnelDnsReady {
+    param([int]$MaxWaitSec = 90)
+    $deadline = (Get-Date).AddSeconds($MaxWaitSec)
+    $delay = 2
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $srv = Resolve-DnsName -Name "_v2-origintunneld._tcp.argotunnel.com" -Type SRV -DnsOnly -ErrorAction Stop
+            if ($srv) {
+                return $true
+            }
+        } catch {
+        }
+        Start-Sleep -Seconds $delay
+        if ($delay -lt 5) { $delay += 1 }
+    }
+    return $false
+}
+
 # 2. Start cloudflared if token is configured
 $CfToken = [string]$cfg.cloudflare_tunnel_token
 $CfExe = Join-Path $Root "bin\cloudflared.exe"
@@ -68,8 +86,30 @@ if ($CfToken -and $CfToken.Trim().Length -gt 10 -and (Test-Path $CfExe)) {
     if (-not $existingCf) {
         $CfLog = Join-Path $LogDir "cloudflared.log"
         $cfCmd = "`"$CfExe`" tunnel --no-autoupdate --logfile `"$CfLog`" run --protocol http2 --token $($CfToken.Trim())"
-        $cfPid = Start-DetachedHidden -CommandLine $cfCmd -WorkDir $Root
-        Write-Output "[OK] cloudflared tunnel started detached (PID=$cfPid)"
+        $startedPid = $null
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            $dnsTimeout = if ($attempt -eq 1) { 90 } else { 15 }
+            $dnsOk = Wait-TunnelDnsReady -MaxWaitSec $dnsTimeout
+            if (-not $dnsOk) {
+                Write-Output "[WARN] DNS lookup for _v2-origintunneld._tcp.argotunnel.com timed out (attempt $attempt/5); retrying..."
+                Start-Sleep -Seconds (5 * $attempt)
+                continue
+            }
+            $cfPid = Start-DetachedHidden -CommandLine $cfCmd -WorkDir $Root
+            Start-Sleep -Seconds 4
+            $alive = Get-Process -Id $cfPid -ErrorAction SilentlyContinue
+            if ($alive) {
+                $startedPid = $cfPid
+                break
+            }
+            Write-Output "[WARN] cloudflared exited prematurely after launch (attempt $attempt/5); retrying..."
+            Start-Sleep -Seconds (5 * $attempt)
+        }
+        if ($startedPid) {
+            Write-Output "[OK] cloudflared tunnel started detached (PID=$startedPid)"
+        } else {
+            Write-Output "[WARN] cloudflared failed to stay connected after 5 attempts; check .logs\cloudflared.log"
+        }
     } else {
         Write-Output "[OK] cloudflared tunnel already running"
     }

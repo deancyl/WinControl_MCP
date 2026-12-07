@@ -204,7 +204,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.5")
+        self.root.title("WinControl MCP 控制台 v0.2.6")
         self.root.geometry("900x660")
         self.root.minsize(820, 600)
         if ICON_ICO.is_file():
@@ -229,6 +229,9 @@ class WinControlDesktopApp:
         self._dirty_restart = False
         self._dirty_hot = False
         self._root_items: list[str] = []
+        self._user_stopped = False
+        self._cf_healing = False
+        self._last_cf_heal_ts = 0.0
 
         self._build_ui()
         self._load_cfg_to_ui()
@@ -792,10 +795,13 @@ class WinControlDesktopApp:
 
         def worker() -> None:
             if action == "start":
+                self._user_stopped = False
                 rc, out = _run_ps("start-all.ps1")
             elif action == "stop":
+                self._user_stopped = True
                 rc, out = _run_ps("stop-all.ps1")
             elif action == "restart":
+                self._user_stopped = False
                 _run_ps("stop-all.ps1")
                 rc, out = _run_ps("start-all.ps1")
             elif action == "enable_autostart":
@@ -853,6 +859,28 @@ class WinControlDesktopApp:
         st = _probe_runtime(cfg, self._autostart_cached)
         self._last_state = st
         self.root.after(0, lambda: self._apply_status_to_ui(st))
+
+        # Rate-limited self-heal: if MCP is running and tunnel dropped unexpectedly, relaunch via start-all.ps1
+        cf_token = str(cfg.get("cloudflare_tunnel_token", "")).strip()
+        if (
+            st["mcp_ok"]
+            and not st["cf_ok"]
+            and len(cf_token) > 10
+            and not self._user_stopped
+            and not self._cf_healing
+            and (time.monotonic() - self._last_cf_heal_ts) >= 60.0
+        ):
+            self._cf_healing = True
+            self._last_cf_heal_ts = time.monotonic()
+
+            def _heal_tunnel() -> None:
+                try:
+                    _run_ps("start-all.ps1")
+                finally:
+                    self._cf_healing = False
+                    self.root.after(200, lambda: threading.Thread(target=self._refresh_once, daemon=True).start())
+
+            threading.Thread(target=_heal_tunnel, daemon=True).start()
 
         tray_sig = (bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")))
         if self._tray is not None and tray_sig != self._last_tray_sig:
