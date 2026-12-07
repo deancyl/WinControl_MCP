@@ -24,6 +24,7 @@ import uiautomation as uia
 import win32con
 import win32gui
 import win32process
+import win32ui
 from PIL import Image, ImageGrab
 
 # ---------------------------------------------------------------------------
@@ -73,6 +74,64 @@ class CaptureMeta:
 
 _CAPTURES: dict[str, CaptureMeta] = {}
 _CAPTURES_LOCK = threading.Lock()
+
+
+@dataclass
+class ElementMeta:
+    element_id: str
+    hwnd: int
+    runtime_id: tuple[int, ...]
+    name: str
+    automation_id: str
+    control_type: str
+    rect: tuple[int, int, int, int]
+    patterns: tuple[str, ...]
+    created_at: float
+
+
+_ELEMENTS: dict[str, ElementMeta] = {}
+_ELEMENTS_LOCK = threading.Lock()
+_ELEMENT_SEQ = 0
+_ELEMENT_TTL_SEC = 180.0
+
+
+def _record_element(
+    hwnd: int,
+    runtime_id: tuple[int, ...],
+    name: str,
+    automation_id: str,
+    control_type: str,
+    rect: tuple[int, int, int, int],
+    patterns: tuple[str, ...],
+) -> str:
+    global _ELEMENT_SEQ
+    now = time.time()
+    with _ELEMENTS_LOCK:
+        _ELEMENT_SEQ = (_ELEMENT_SEQ % 99999) + 1
+        eid = f"e{_ELEMENT_SEQ}"
+        _ELEMENTS[eid] = ElementMeta(eid, hwnd, runtime_id, name, automation_id, control_type, rect, patterns, now)
+        if len(_ELEMENTS) > 256:
+            expired = [k for k, v in _ELEMENTS.items() if (now - v.created_at) > _ELEMENT_TTL_SEC]
+            for k in expired:
+                _ELEMENTS.pop(k, None)
+            if len(_ELEMENTS) > 256:
+                oldest = sorted(_ELEMENTS.values(), key=lambda e: e.created_at)[: len(_ELEMENTS) - 192]
+                for e in oldest:
+                    _ELEMENTS.pop(e.element_id, None)
+    return eid
+
+
+def _get_element(eid: str) -> ElementMeta | None:
+    clean = (eid or "").strip().lstrip("[").rstrip("]").lower()
+    if not clean:
+        return None
+    now = time.time()
+    with _ELEMENTS_LOCK:
+        meta = _ELEMENTS.get(clean)
+        if meta and (now - meta.created_at) > _ELEMENT_TTL_SEC:
+            _ELEMENTS.pop(clean, None)
+            return None
+        return meta
 
 
 def _record_capture(bbox: tuple[int, int, int, int], img_size: tuple[int, int]) -> str:
@@ -238,6 +297,24 @@ def inspect_ui_tree(hwnd: int = 0, title_contains: str = "", max_depth: int = 3,
         lines.append(f"UI Tree for hwnd={target_hwnd} (\"{title}\", max_depth={depth_cap}, limit={node_cap}):")
 
         count = 0
+        _PATTERN_PROPS = (
+            ("invoke", uia.PropertyId.IsInvokePatternAvailableProperty),
+            ("toggle", uia.PropertyId.IsTogglePatternAvailableProperty),
+            ("value", uia.PropertyId.IsValuePatternAvailableProperty),
+            ("select", uia.PropertyId.IsSelectionItemPatternAvailableProperty),
+            ("expand", uia.PropertyId.IsExpandCollapsePatternAvailableProperty),
+            ("scroll", uia.PropertyId.IsScrollPatternAvailableProperty),
+        )
+
+        def _detect_patterns(ctrl: uia.Control) -> tuple[str, ...]:
+            found: list[str] = []
+            for pname, pid in _PATTERN_PROPS:
+                try:
+                    if ctrl.GetPropertyValue(pid):
+                        found.append(pname)
+                except Exception:
+                    pass
+            return tuple(found)
 
         def _walk(ctrl: uia.Control, depth: int) -> None:
             nonlocal count
@@ -260,14 +337,26 @@ def inspect_ui_tree(hwnd: int = 0, title_contains: str = "", max_depth: int = 3,
                             flags.append("disabled")
                     except Exception:
                         pass
-                    if flags:
-                        fstr = f" [{','.join(flags)}]"
-                    else:
-                        fstr = ""
+                    patterns = _detect_patterns(ctrl)
+                    try:
+                        rid = tuple(int(v) for v in (ctrl.GetRuntimeId() or ()))
+                    except Exception:
+                        rid = ()
+                    eid = _record_element(
+                        target_hwnd,
+                        rid,
+                        name,
+                        aid,
+                        ctype,
+                        (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
+                        patterns,
+                    )
+                    fstr = f" [{','.join(flags)}]" if flags else ""
+                    pstr = f" patterns={','.join(patterns)}" if patterns else ""
                     aid_s = f" id={aid}" if aid else ""
                     name_s = f' "{name}"' if name else ""
                     lines.append(
-                        f"{indent}[{count}] {ctype}{name_s}{aid_s} "
+                        f"{indent}[{eid}] {ctype}{name_s}{aid_s}{pstr} "
                         f"center=({cx},{cy}) rect=({rect.left},{rect.top},{rect.right},{rect.bottom}){fstr}"
                     )
                     count += 1
@@ -303,6 +392,63 @@ def _primary_screen_bbox() -> tuple[int, int, int, int]:
     return (0, 0, u32.GetSystemMetrics(0), u32.GetSystemMetrics(1))
 
 
+def _is_blank_or_black_frame(img: Image.Image) -> bool:
+    try:
+        small = img.convert("L").resize((48, 48), Image.Resampling.BILINEAR)
+        lo, hi = small.getextrema()
+        return (hi - lo) < 4
+    except Exception:
+        return False
+
+
+def _capture_window_printwindow(hwnd: int) -> Image.Image | None:
+    l, t, r, b = win32gui.GetWindowRect(hwnd)
+    w, h = r - l, b - t
+    if w <= 1 or h <= 1:
+        return None
+    hwnd_dc = win32gui.GetWindowDC(hwnd)
+    if not hwnd_dc:
+        return None
+    mfc_dc = None
+    save_dc = None
+    bmp = None
+    try:
+        mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+        save_dc = mfc_dc.CreateCompatibleDC()
+        bmp = win32ui.CreateBitmap()
+        bmp.CreateCompatibleBitmap(mfc_dc, w, h)
+        save_dc.SelectObject(bmp)
+        ok = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)  # PW_RENDERFULLCONTENT
+        if not ok:
+            ok = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 0)
+        if not ok:
+            return None
+        bmp_bits = bmp.GetBitmapBits(True)
+        return Image.frombuffer("RGB", (w, h), bmp_bits, "raw", "BGRX", 0, 1).copy()
+    except Exception:
+        return None
+    finally:
+        if bmp is not None:
+            try:
+                win32gui.DeleteObject(bmp.GetHandle())
+            except Exception:
+                pass
+        if save_dc is not None:
+            try:
+                save_dc.DeleteDC()
+            except Exception:
+                pass
+        if mfc_dc is not None:
+            try:
+                mfc_dc.DeleteDC()
+            except Exception:
+                pass
+        try:
+            win32gui.ReleaseDC(hwnd, hwnd_dc)
+        except Exception:
+            pass
+
+
 def capture_screen(
     hwnd: int = 0,
     title_contains: str = "",
@@ -310,26 +456,55 @@ def capture_screen(
     quality: int = 75,
     fmt: str = "jpeg",
     save_file: Path | None = None,
+    capture_mode: str = "auto",
 ) -> tuple[str, str, str]:
     """Capture target window (preferred) or primary screen. Returns (meta_text, b64_data, mime_type)."""
     _check_foreground_allowed()
 
+    cm = (capture_mode or "auto").strip().lower()
+    if cm not in {"auto", "background", "screen"}:
+        raise ValueError(f"Unsupported capture_mode '{capture_mode}'. Expected auto|background|screen.")
+
     target_desc = "primary_screen"
+    img: Image.Image | None = None
+    capture_backend = "screen"
+
     if hwnd or (title_contains or "").strip():
         target_hwnd = resolve_window(hwnd=hwnd, title_contains=title_contains)
-        if win32gui.IsIconic(target_hwnd):
+        is_iconic = bool(win32gui.IsIconic(target_hwnd))
+        if is_iconic and cm != "background":
             win32gui.ShowWindow(target_hwnd, win32con.SW_RESTORE)
             time.sleep(0.15)
+            is_iconic = False
         l, t, r, b = win32gui.GetWindowRect(target_hwnd)
         vl, vt, vr, vb = _virtual_screen_bbox()
         bbox = (max(vl, l), max(vt, t), min(vr, r), min(vb, b))
-        if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
-            raise ValueError("Target window has empty visible bounding box.")
         target_desc = f"window hwnd={target_hwnd} title=\"{(win32gui.GetWindowText(target_hwnd) or '')[:80]}\""
-    else:
-        bbox = _primary_screen_bbox()
 
-    img = ImageGrab.grab(bbox=bbox, all_screens=True)
+        if cm in {"auto", "background"} and not is_iconic and (r - l) > 1 and (b - t) > 1:
+            pw_img = _capture_window_printwindow(target_hwnd)
+            if pw_img is not None and not _is_blank_or_black_frame(pw_img):
+                img = pw_img
+                bbox = (l, t, r, b)
+                capture_backend = "printwindow"
+            elif cm == "background":
+                raise RuntimeError(
+                    "PrintWindow returned a blank/black frame (window may be minimized or hardware-accelerated); "
+                    "retry with capture_mode='auto' or 'screen'."
+                )
+            else:
+                capture_backend = "screen_fallback"
+
+        if img is None:
+            if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+                raise ValueError("Target window has empty visible bounding box.")
+            img = ImageGrab.grab(bbox=bbox, all_screens=True)
+    else:
+        if cm == "background":
+            raise ValueError("capture_mode='background' requires hwnd or title_contains.")
+        bbox = _primary_screen_bbox()
+        img = ImageGrab.grab(bbox=bbox, all_screens=True)
+
     orig_w, orig_h = img.size
 
     mw = max(320, min(int(max_width), 1920))
@@ -359,7 +534,7 @@ def capture_screen(
     cid = _record_capture(bbox, (out_w, out_h))
     b64 = base64.b64encode(raw_bytes).decode("ascii")
     meta = (
-        f"capture_id={cid} target={target_desc}\n"
+        f"capture_id={cid} target={target_desc} capture_backend={capture_backend}\n"
         f"screen_bbox={list(bbox)} image_size=[{out_w}, {out_h}] format={mime} bytes={len(raw_bytes)}\n"
         f"Tip: Pass coord_space='image', capture_id='{cid}' (or coord_space='norm1000') to win_ui_act for exact click mapping."
     )
@@ -538,30 +713,144 @@ def _focus_hwnd(hwnd: int) -> None:
     time.sleep(0.08)
 
 
-def _find_uia_center(hwnd: int, uia_name: str) -> tuple[int, int]:
-    q = uia_name.strip().lower()
+def _find_uia_control(
+    hwnd: int,
+    uia_name: str = "",
+    runtime_id: tuple[int, ...] = (),
+    automation_id: str = "",
+) -> uia.Control | None:
+    q_name = (uia_name or "").strip().lower()
+    q_aid = (automation_id or "").strip().lower()
     with uia.UIAutomationInitializerInThread():
         root = uia.ControlFromHandle(hwnd)
         if not root:
-            raise ValueError(f"UIAutomation could not attach to hwnd={hwnd}")
+            return None
         stack: list[tuple[uia.Control, int]] = [(root, 0)]
         visited = 0
-        while stack and visited < 300:
+        fallback_match: uia.Control | None = None
+        while stack and visited < 350:
             ctrl, depth = stack.pop(0)
             visited += 1
             try:
+                if runtime_id:
+                    try:
+                        rid = tuple(int(v) for v in (ctrl.GetRuntimeId() or ()))
+                        if rid == runtime_id:
+                            return ctrl
+                    except Exception:
+                        pass
                 name = (ctrl.Name or "").strip().lower()
                 aid = (ctrl.AutomationId or "").strip().lower()
-                if q == name or q == aid or (q in name and name):
-                    r = ctrl.BoundingRectangle
-                    if r and r.width() > 0 and r.height() > 0:
-                        return ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
-                if depth < 5:
+                if q_aid and aid == q_aid:
+                    return ctrl
+                if q_name:
+                    if q_name == name or q_name == aid:
+                        return ctrl
+                    if fallback_match is None and name and q_name in name:
+                        fallback_match = ctrl
+                if depth < 6:
                     for ch in ctrl.GetChildren():
                         stack.append((ch, depth + 1))
             except Exception:
                 continue
+        return fallback_match
+
+
+def _find_uia_center(hwnd: int, uia_name: str) -> tuple[int, int]:
+    ctrl = _find_uia_control(hwnd, uia_name=uia_name)
+    if ctrl is not None:
+        r = ctrl.BoundingRectangle
+        if r and r.width() > 0 and r.height() > 0:
+            return ((r.left + r.right) // 2, (r.top + r.bottom) // 2)
     raise ValueError(f"UI element '{uia_name}' not found in hwnd={hwnd}")
+
+
+def _try_uia_pattern_action(
+    hwnd: int,
+    act: str,
+    element_meta: ElementMeta | None,
+    uia_name: str,
+    text: str,
+    delta: int,
+) -> tuple[bool, str]:
+    """Attempt non-focus-stealing UIA pattern execution inside UIAutomationInitializerInThread."""
+    with uia.UIAutomationInitializerInThread():
+        ctrl = _find_uia_control(
+            hwnd,
+            uia_name=uia_name or (element_meta.name if element_meta else ""),
+            runtime_id=element_meta.runtime_id if element_meta else (),
+            automation_id=element_meta.automation_id if element_meta else "",
+        )
+        if ctrl is None:
+            return False, ""
+
+        if act in {"click", "uia_invoke"}:
+            if ctrl.GetPropertyValue(uia.PropertyId.IsInvokePatternAvailableProperty):
+                ctrl.GetInvokePattern().Invoke()
+                return True, "uia_invoke"
+            if ctrl.GetPropertyValue(uia.PropertyId.IsTogglePatternAvailableProperty):
+                ctrl.GetTogglePattern().Toggle()
+                return True, "uia_toggle"
+            if ctrl.GetPropertyValue(uia.PropertyId.IsSelectionItemPatternAvailableProperty):
+                ctrl.GetSelectionItemPattern().Select()
+                return True, "uia_select"
+            if ctrl.GetPropertyValue(uia.PropertyId.IsExpandCollapsePatternAvailableProperty):
+                ec = ctrl.GetExpandCollapsePattern()
+                st = ec.CurrentExpandCollapseState
+                if st == uia.ExpandCollapseState.Collapsed:
+                    ec.Expand()
+                else:
+                    ec.Collapse()
+                return True, "uia_expand_collapse"
+            return False, ""
+
+        if act in {"type", "set_value"}:
+            if ctrl.GetPropertyValue(uia.PropertyId.IsValuePatternAvailableProperty):
+                ctrl.GetValuePattern().SetValue(text)
+                return True, "uia_value"
+            return False, ""
+
+        if act == "scroll":
+            if ctrl.GetPropertyValue(uia.PropertyId.IsScrollPatternAvailableProperty):
+                sp = ctrl.GetScrollPattern()
+                v_amt = uia.ScrollAmount.LargeDecrement if (delta or -360) > 0 else uia.ScrollAmount.LargeIncrement
+                sp.Scroll(uia.ScrollAmount.NoAmount, v_amt)
+                return True, "uia_scroll"
+            return False, ""
+
+    return False, ""
+
+
+def _post_message_action(hwnd: int, act: str, cx: int, cy: int, delta: int) -> str:
+    """Send background window mouse/wheel message via PostMessageW without stealing focus."""
+    _check_window_allowed(hwnd)
+    pt = wintypes.POINT(cx, cy)
+    if not ctypes.windll.user32.ScreenToClient(hwnd, ctypes.byref(pt)):
+        raise RuntimeError(f"ScreenToClient failed for hwnd={hwnd}")
+    lparam = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+    post = ctypes.windll.user32.PostMessageW
+    if act == "click":
+        post(hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam)
+        post(hwnd, win32con.WM_LBUTTONUP, 0, lparam)
+        return f"Posted background left click at client=({pt.x},{pt.y}) screen=({cx},{cy}) on hwnd={hwnd} (backend=post_message)."
+    if act == "double_click":
+        post(hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam)
+        post(hwnd, win32con.WM_LBUTTONUP, 0, lparam)
+        time.sleep(0.04)
+        post(hwnd, win32con.WM_LBUTTONDBLCLK, win32con.MK_LBUTTON, lparam)
+        post(hwnd, win32con.WM_LBUTTONUP, 0, lparam)
+        return f"Posted background double-click at client=({pt.x},{pt.y}) on hwnd={hwnd} (backend=post_message)."
+    if act == "right_click":
+        post(hwnd, win32con.WM_RBUTTONDOWN, win32con.MK_RBUTTON, lparam)
+        post(hwnd, win32con.WM_RBUTTONUP, 0, lparam)
+        return f"Posted background right click at client=({pt.x},{pt.y}) on hwnd={hwnd} (backend=post_message)."
+    if act == "scroll":
+        wheel = int(delta) if delta else -360
+        wparam = ((wheel & 0xFFFF) << 16)
+        screen_lparam = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+        post(hwnd, win32con.WM_MOUSEWHEEL, wparam, screen_lparam)
+        return f"Posted background scroll delta={wheel} at ({cx},{cy}) on hwnd={hwnd} (backend=post_message)."
+    raise ValueError(f"Action '{act}' is not supported in strict background PostMessage mode.")
 
 
 def _resolve_coordinates(
@@ -618,50 +907,99 @@ def perform_ui_action(
     coord_space: str = "screen",
     capture_id: str = "",
     uia_name: str = "",
+    element_id: str = "",
+    mode: str = "auto",
     text: str = "",
     keys: str = "",
     delta: int = 0,
 ) -> str:
     act = (action or "").strip().lower()
-    valid = {"focus", "click", "double_click", "right_click", "move", "scroll", "type", "hotkey"}
+    valid = {"focus", "click", "double_click", "right_click", "move", "scroll", "type", "set_value", "uia_invoke", "hotkey"}
     if act not in valid:
         raise ValueError(f"Unknown action '{action}'. Expected one of {sorted(valid)}")
+
+    exec_mode = (mode or "auto").strip().lower()
+    if exec_mode not in {"auto", "background", "foreground"}:
+        raise ValueError(f"Unsupported mode '{mode}'. Expected auto|background|foreground.")
+
+    el_meta = _get_element(element_id) if (element_id or "").strip() else None
+    if (element_id or "").strip() and el_meta is None:
+        raise ValueError(f"Element '{element_id}' not found or expired; re-run win_ui_inspect(mode='tree').")
+    if el_meta is not None:
+        _check_window_allowed(el_meta.hwnd)
 
     target_hwnd: int | None = None
     if hwnd or (title_contains or "").strip():
         target_hwnd = resolve_window(hwnd=hwnd, title_contains=title_contains)
-        _focus_hwnd(target_hwnd)
+    elif el_meta is not None:
+        target_hwnd = el_meta.hwnd
     else:
         _check_foreground_allowed()
+
+    if act in {"type", "set_value"} and not text:
+        raise ValueError(f"text cannot be empty for action='{act}'")
+
+    # 1. Background / Auto UIA Pattern direct-drive (non-focus-stealing)
+    if exec_mode != "foreground" and (el_meta is not None or (uia_name or "").strip()):
+        if act in {"click", "uia_invoke", "type", "set_value", "scroll"}:
+            eff_hwnd = target_hwnd or resolve_window()
+            _check_window_allowed(eff_hwnd)
+            handled, backend = _try_uia_pattern_action(eff_hwnd, act, el_meta, uia_name, text, delta)
+            if handled:
+                label = el_meta.element_id if el_meta else uia_name
+                return f"Executed '{act}' on '{label}' in hwnd={eff_hwnd} (backend={backend}, background=true)."
+
+    # 2. Strict background fallback via PostMessage (when mode='background')
+    if exec_mode == "background":
+        if act in {"click", "double_click", "right_click", "scroll"}:
+            if el_meta is not None:
+                l, t, r, b = el_meta.rect
+                cx, cy = (l + r) // 2, (t + b) // 2
+            else:
+                cx, cy = _resolve_coordinates(x, y, coord_space, capture_id, target_hwnd, uia_name)
+            eff_hwnd = target_hwnd or win32gui.WindowFromPoint((cx, cy))
+            if not eff_hwnd:
+                raise ValueError("Could not resolve target window handle for background PostMessage.")
+            return _post_message_action(eff_hwnd, act, cx, cy, delta)
+        raise ValueError(
+            f"Action '{act}' could not run in strict background mode (no matching UIA Pattern); "
+            "use mode='auto' or mode='foreground'."
+        )
+
+    # 3. Foreground fallback (auto/foreground): focus + SendInput
+    if target_hwnd:
+        _focus_hwnd(target_hwnd)
 
     if act == "focus":
         h = target_hwnd or resolve_window()
         _focus_hwnd(h)
-        return f"Focused hwnd={h} title=\"{(win32gui.GetWindowText(h) or '')[:80]}\""
+        return f"Focused hwnd={h} title=\"{(win32gui.GetWindowText(h) or '')[:80]}\" (backend=foreground)"
 
-    if act == "type":
-        if not text:
-            raise ValueError("text cannot be empty for action='type'")
+    if act in {"type", "set_value"}:
         _send_unicode_text(text)
-        return f"Typed {len(text)} character(s) via Unicode SendInput."
+        return f"Typed {len(text)} character(s) via Unicode SendInput (backend=sendinput_fg)."
 
     if act == "hotkey":
         _send_hotkey(keys)
-        return f"Sent hotkey '{keys}'."
+        return f"Sent hotkey '{keys}' (backend=sendinput_fg)."
 
-    cx, cy = _resolve_coordinates(x, y, coord_space, capture_id, target_hwnd, uia_name)
+    if el_meta is not None and x is None and y is None and not (uia_name or "").strip():
+        l, t, r, b = el_meta.rect
+        cx, cy = (l + r) // 2, (t + b) // 2
+    else:
+        cx, cy = _resolve_coordinates(x, y, coord_space, capture_id, target_hwnd, uia_name)
     ctypes.windll.user32.SetCursorPos(cx, cy)
     time.sleep(0.02)
 
     if act == "move":
-        return f"Moved cursor to ({cx}, {cy})."
+        return f"Moved cursor to ({cx}, {cy}) (backend=sendinput_fg)."
 
     if act == "scroll":
         wheel = int(delta) if delta else -360
         inp = _INPUT(type=INPUT_MOUSE)
         inp.union.mi = _MOUSEINPUT(0, 0, wintypes.DWORD(wheel & 0xFFFFFFFF), MOUSEEVENTF_WHEEL, 0, None)
         _send_inputs([inp])
-        return f"Scrolled delta={wheel} at ({cx}, {cy})."
+        return f"Scrolled delta={wheel} at ({cx}, {cy}) (backend=sendinput_fg)."
 
     def _mouse_click(down_flag: int, up_flag: int) -> None:
         d = _INPUT(type=INPUT_MOUSE)
@@ -670,16 +1008,16 @@ def perform_ui_action(
         u.union.mi = _MOUSEINPUT(0, 0, 0, up_flag, 0, None)
         _send_inputs([d, u])
 
-    if act == "click":
+    if act in {"click", "uia_invoke"}:
         _mouse_click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
-        return f"Clicked left at ({cx}, {cy})."
+        return f"Clicked left at ({cx}, {cy}) (backend=sendinput_fg)."
     if act == "double_click":
         _mouse_click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
         time.sleep(0.05)
         _mouse_click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
-        return f"Double-clicked left at ({cx}, {cy})."
+        return f"Double-clicked left at ({cx}, {cy}) (backend=sendinput_fg)."
     if act == "right_click":
         _mouse_click(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
-        return f"Clicked right at ({cx}, {cy})."
+        return f"Clicked right at ({cx}, {cy}) (backend=sendinput_fg)."
 
     return f"Action '{act}' completed."

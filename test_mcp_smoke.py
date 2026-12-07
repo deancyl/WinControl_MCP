@@ -339,12 +339,15 @@ def main() -> int:
         scr_content = _call_tool_raw("win_ui_screen", {"max_width": 960, "quality": 70, "save_path": "_smoke_cap.jpg"})
         assert len(scr_content) == 2, scr_content
         assert scr_content[0]["type"] == "text" and "capture_id=" in scr_content[0]["text"], scr_content[0]
+        assert "capture_backend=" in scr_content[0]["text"], scr_content[0]
         assert scr_content[1]["type"] == "image" and scr_content[1]["mimeType"] == "image/jpeg", scr_content[1]
         raw_jpg = base64.b64decode(scr_content[1]["data"])
         assert raw_jpg[:2] == b"\xff\xd8" and cap_file.is_file() and cap_file.read_bytes() == raw_jpg
 
         act_blocked = _call_tool("win_ui_act", {"action": "move", "x": 100, "y": 100})
         assert "Blocked (UI Remote observe)" in act_blocked, act_blocked
+        act_bg_blocked = _call_tool("win_ui_act", {"action": "click", "element_id": "e1", "mode": "background", "intent": "test gate"})
+        assert "Blocked (UI Remote observe)" in act_bg_blocked, act_bg_blocked
 
         # L0 caps control mode and forbids win_ui_act
         _set_ui(ui_remote_mode="control", ui_remote_lease_until=time.time() + 60, security_profile="L0", read_only_mode=True, l3_lease_until=0)
@@ -361,7 +364,17 @@ def main() -> int:
             raise AssertionError("Out-of-bounds coords should fail")
         except ValueError:
             pass
-        print("[PASS] Dual-track Desktop UI Remote (tri-state, JPEG ImageContent, L0 cap, coord mapping) verified")
+
+        # v0.2.7 unit checks: element cache + blank frame detector
+        eid = _dr._record_element(12345, (1, 2), "Save", "btnSave", "Button", (10, 20, 110, 60), ("invoke",))
+        assert _dr._get_element(f"[{eid}]") is not None and _dr._get_element(eid).automation_id == "btnSave"
+        from PIL import Image as _PILImage
+        assert _dr._is_blank_or_black_frame(_PILImage.new("RGB", (64, 64), (0, 0, 0))) is True
+        grad = _PILImage.new("RGB", (64, 64), (0, 0, 0))
+        for gx in range(64):
+            grad.putpixel((gx, 10), (gx * 4, gx * 4, gx * 4))
+        assert _dr._is_blank_or_black_frame(grad) is False
+        print("[PASS] Dual-track Desktop UI Remote (tri-state, JPEG ImageContent, L0 cap, coord mapping, v0.2.7 background primitives) verified")
     finally:
         cap_file.unlink(missing_ok=True)
         CFG["ui_remote_mode"] = orig_ui_mode

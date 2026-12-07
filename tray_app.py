@@ -204,7 +204,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.6")
+        self.root.title("WinControl MCP 控制台 v0.2.7")
         self.root.geometry("900x660")
         self.root.minsize(820, 600)
         if ICON_ICO.is_file():

@@ -1394,14 +1394,15 @@ def win_ui_screen(
     quality: int = 75,
     fmt: str = "jpeg",
     save_path: str = "",
+    capture_mode: str = "auto",
 ) -> list[TextContent | ImageContent]:
-    """On-demand compressed desktop/window screenshot (window-first). Returns metadata + ImageContent."""
+    """On-demand compressed desktop/window screenshot (auto PrintWindow/screen). Returns metadata + ImageContent."""
     try:
         ui_state = _get_ui_remote_state()
         if ui_state == "off":
             return [TextContent(type="text", text="Blocked: UI Remote is OFF (enable 'Observe' or 'Control' in WinControl tray).")]
         save_fp = _safe_path(save_path) if (save_path or "").strip() else None
-        _audit("win_ui_screen", f"hwnd={hwnd} title={title_contains!r} max_width={max_width} fmt={fmt}")
+        _audit("win_ui_screen", f"hwnd={hwnd} title={title_contains!r} max_width={max_width} fmt={fmt} cm={capture_mode}")
         meta, b64, mime = desktop_remote.capture_screen(
             hwnd=hwnd,
             title_contains=title_contains,
@@ -1409,6 +1410,7 @@ def win_ui_screen(
             quality=quality,
             fmt=fmt,
             save_file=save_fp,
+            capture_mode=capture_mode,
         )
         if save_fp is not None:
             meta += f"\nsaved_to={_rel_display(save_fp)}"
@@ -1430,11 +1432,14 @@ def win_ui_act(
     coord_space: str = "screen",
     capture_id: str = "",
     uia_name: str = "",
+    element_id: str = "",
+    mode: str = "auto",
+    intent: str = "",
     text: str = "",
     keys: str = "",
     delta: int = 0,
 ) -> str:
-    """Execute desktop UI action: focus|click|double_click|right_click|move|scroll|type|hotkey."""
+    """Execute desktop UI action (UIA background-first in auto/background mode): focus|click|double_click|right_click|move|scroll|type|set_value|uia_invoke|hotkey."""
     try:
         prof, _ = _get_security_state()
         if prof == "L0":
@@ -1443,6 +1448,7 @@ def win_ui_act(
         if ui_state == "off":
             return "Blocked: UI Remote is OFF (enable 'Observe' or 'Control' in WinControl tray)."
 
+        intent_clean = (intent or "").strip().replace("\n", " ")[:160]
         pre_hwnd = hwnd
         if ui_state == "observe":
             # Record target window before showing approval dialog so focus is restored cleanly after approval
@@ -1452,18 +1458,21 @@ def win_ui_act(
                 except Exception:
                     pre_hwnd = 0
             detail = (
-                f"action={action} target={title_contains or pre_hwnd or 'foreground'} "
-                f"pos=({x},{y})[{coord_space}] uia={uia_name!r} keys={keys!r} text_len={len(text)}"
+                f"intent={intent_clean or '(none)'} | action={action} mode={mode} "
+                f"target={title_contains or pre_hwnd or 'foreground'} "
+                f"el={element_id or uia_name or '-'} pos=({x},{y})[{coord_space}] "
+                f"keys={keys!r} text_len={len(text)}"
             )
             ok, msg = _request_desktop_approval("win_ui_act", detail)
             if not ok:
-                _audit("win_ui_act_BLOCKED", f"state=observe ({msg}) {detail[:120]}")
+                _audit("win_ui_act_BLOCKED", f"state=observe ({msg}) {detail[:160]}")
                 return f"Blocked (UI Remote observe): {msg}"
 
         _audit(
             "win_ui_act",
-            f"state={ui_state} action={action} hwnd={pre_hwnd} title={title_contains!r} "
-            f"pos=({x},{y})[{coord_space}] uia={uia_name!r} keys={keys!r} text_len={len(text)}",
+            f"state={ui_state} action={action} mode={mode} hwnd={pre_hwnd} title={title_contains!r} "
+            f"el={element_id!r} uia={uia_name!r} pos=({x},{y})[{coord_space}] keys={keys!r} "
+            f"text_len={len(text)} intent={intent_clean!r}",
         )
         return desktop_remote.perform_ui_action(
             action=action,
@@ -1474,6 +1483,8 @@ def win_ui_act(
             coord_space=coord_space,
             capture_id=capture_id,
             uia_name=uia_name,
+            element_id=element_id,
+            mode=mode,
             text=text,
             keys=keys,
             delta=delta,
