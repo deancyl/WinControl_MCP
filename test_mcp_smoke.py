@@ -422,9 +422,15 @@ def main() -> int:
 
         import adb_bridge as _ab
         assert _ab.SU_SHELL_RE.search("su -c id") is not None
+        assert _ab.SU_SHELL_RE.search("/system/bin/su -c id") is not None
         assert any(p.search("rm -rf /") for p in _ab.DANGEROUS_ADB_SHELL_PATTERNS)
+        CFG.update({"security_profile": "L2", "read_only_mode": False, "interactive_approval": False})
+        CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        time.sleep(0.05)
+        assert "Blocked (profile L2" in _call_tool("win_exec", {"command": "adb shell /system/bin/su -c id"})
+        assert "Blocked (profile L2" in _call_tool("win_exec", {"command": "adb logcat"})
         assert "ADB:" in _call_tool("win_sysinfo", {})
-        print("[PASS] v0.2.8 ZIP diagnostics, win_read_image (+crop), and win_adb security gates verified")
+        print("[PASS] v0.2.8/v0.2.9 ZIP diagnostics, win_read_image (+crop), and hardened adb/L2 security gates verified")
     finally:
         zip_fp.unlink(missing_ok=True)
         img_fp.unlink(missing_ok=True)

@@ -204,7 +204,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.8")
+        self.root.title("WinControl MCP 控制台 v0.2.9")
         self.root.geometry("900x660")
         self.root.minsize(820, 600)
         if ICON_ICO.is_file():
@@ -264,7 +264,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_box,
-            text="双轨混合桌面引擎 v0.2.5 · 低耗常驻托盘 + 实时安全隔离",
+            text="双轨混合桌面引擎 v0.2.9 · 低耗常驻托盘 + 实时安全隔离",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -367,7 +367,7 @@ class WinControlDesktopApp:
             row_q,
             text="复制 Gemini MCP URL",
             width=164,
-            command=lambda: self._copy(self.ent_endpoint.get()),
+            command=self._copy_endpoint,
         ).pack(side="right", padx=(6, 0))
         ctk.CTkButton(
             row_q,
@@ -389,7 +389,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(scroll, text="Gemini MCP URL").grid(row=0, column=0, padx=10, pady=6, sticky="w")
         self.ent_endpoint = ctk.CTkEntry(scroll)
         self.ent_endpoint.grid(row=0, column=1, padx=6, pady=6, sticky="ew")
-        ctk.CTkButton(scroll, text="复制 URL", width=96, command=lambda: self._copy(self.ent_endpoint.get())).grid(row=0, column=2, padx=(4, 10), pady=6)
+        ctk.CTkButton(scroll, text="复制 URL", width=96, command=self._copy_endpoint).grid(row=0, column=2, padx=(4, 10), pady=6)
 
         # Public URL (restart)
         ctk.CTkLabel(scroll, text="公网域名根地址").grid(row=1, column=0, padx=10, pady=6, sticky="w")
@@ -423,7 +423,7 @@ class WinControlDesktopApp:
         root_btns = ctk.CTkFrame(scroll, fg_color="transparent")
         root_btns.grid(row=4, column=2, padx=(4, 10), pady=6, sticky="n")
         ctk.CTkButton(root_btns, text="+ 浏览添加", width=96, command=self._browse_add_root).pack(pady=(0, 4))
-        ctk.CTkLabel(root_btns, text="超时(秒):", font=ctk.CTkFont(size=11)).pack()
+        ctk.CTkLabel(root_btns, text="超时(5-60s):", font=ctk.CTkFont(size=11)).pack()
         self.ent_timeout = ctk.CTkEntry(root_btns, width=64)
         self.ent_timeout.pack(pady=2)
         self.ent_timeout.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=True))
@@ -489,13 +489,16 @@ class WinControlDesktopApp:
         if self._dirty_restart:
             self.lbl_dirty.configure(text="有未保存更改（涉及端口/密钥/目录，建议“保存并重启”）", text_color="#fbbf24")
             self.btn_save_restart.configure(fg_color="#0284c7")
+            self.btn_save_hot.configure(fg_color="#1f6aa5")
         elif self._dirty_hot:
             self.lbl_dirty.configure(text="有未保存更改（热生效项，点击“保存配置”即可）", text_color="#38bdf8")
+            self.btn_save_hot.configure(fg_color="#0284c7")
 
     def _clear_dirty(self) -> None:
         self._dirty_restart = False
         self._dirty_hot = False
         self.lbl_dirty.configure(text="配置已同步", text_color="#94a3b8")
+        self.btn_save_hot.configure(fg_color="#1f6aa5")
         self.btn_save_restart.configure(fg_color="#334155")
 
     def _on_l2_checkbox_changed(self) -> None:
@@ -799,6 +802,14 @@ class WinControlDesktopApp:
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.lbl_sub.configure(text="已复制到剪贴板")
+
+    def _copy_endpoint(self) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.ent_endpoint.get())
+        if self._dirty_restart:
+            self.lbl_sub.configure(text="已复制旧配置 URL；检测到未保存更改，请先“保存并重启”！")
+        else:
+            self.lbl_sub.configure(text="已复制 Gemini MCP URL 到剪贴板")
 
     def _open_default_workspace(self) -> None:
         cfg = _read_cfg()

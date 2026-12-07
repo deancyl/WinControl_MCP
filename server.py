@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.8: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.9: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -347,6 +347,16 @@ def _l2_unsafe_arg_reason(exe: str, args: list[str]) -> str | None:
         for a in rest:
             if a == "-c" or a.startswith("-c"):
                 return "inline python (-c)"
+    elif exe == "adb":
+        joined = " ".join(args)
+        if adb_bridge.SU_SHELL_RE.search(joined):
+            return "adb root shell ('su'/'magisk')"
+        for pat in adb_bridge.DANGEROUS_ADB_SHELL_PATTERNS:
+            if pat.search(joined):
+                return "adb destructive shell command"
+        rest = args[2:] if (len(args) >= 2 and args[0] == "-s") else args
+        if rest and rest[0].lower() == "logcat" and "-d" not in rest:
+            return "blocking adb logcat without -d"
     return None
 
 
@@ -1044,12 +1054,19 @@ def win_read(
                         lines_zip.append(f"... ({len(infos) - 200} more entries)")
                     lines_zip.append("Tip: Pass archive_entry='<path_inside_zip>' to read a text/log file inside.")
                     return _truncate_output("\n".join(lines_zip), MAX_OUTPUT_CHARS)
-                target_info = next((zi for zi in infos if zi.filename == entry_q and not zi.is_dir()), None)
+                target_info = next(
+                    (zi for zi in infos if zi.filename.replace("\\", "/").lstrip("/") == entry_q and not zi.is_dir()),
+                    None,
+                )
                 if target_info is None:
                     return f"Archive entry not found in {_rel_display(fp)}: {archive_entry}"
-                if target_info.file_size > 10 * 1024 * 1024:
+                max_zip_bytes = 10 * 1024 * 1024
+                if target_info.file_size > max_zip_bytes:
                     return f"Error: archive entry '{entry_q}' exceeds 10 MB safety limit ({_human_size(target_info.file_size)})."
-                raw_bytes = zf.read(target_info)
+                with zf.open(target_info, "r") as zstream:
+                    raw_bytes = zstream.read(max_zip_bytes + 1)
+                if len(raw_bytes) > max_zip_bytes:
+                    return f"Error: archive entry '{entry_q}' stream exceeds 10 MB safety limit."
             text_lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
             sl = max(1, int(start_line))
             el = max(sl, min(int(end_line), sl + 249, len(text_lines)))
@@ -1269,6 +1286,10 @@ def win_exec(command: str, cwd: str = ".", timeout_sec: int = 20) -> str:
                     else:
                         if exe_name == "rg" and RG_PATH:
                             clean_argv[0] = RG_PATH
+                        elif exe_name == "adb":
+                            adb_exe = adb_bridge.resolve_adb_exe(_load_config())
+                            if adb_exe:
+                                clean_argv[0] = adb_exe
                         return _launch_managed_process(clean_argv, work_dir, cmd_str, wait_sec)
             if need_approval:
                 ok, msg = _request_desktop_approval("win_exec", f"[{reason}] {cmd_str}")
@@ -1502,7 +1523,12 @@ def win_ui_act(
         intent_clean = (intent or "").strip().replace("\n", " ")[:160]
         pre_hwnd = hwnd
         if ui_state == "observe":
-            # Record target window before showing approval dialog so focus is restored cleanly after approval
+            # Record real target window (element_id first, then title/foreground) before approval popup
+            if not pre_hwnd and (element_id or "").strip():
+                el_meta = desktop_remote._get_element(element_id)
+                if el_meta is not None:
+                    desktop_remote._check_window_allowed(el_meta.hwnd)
+                    pre_hwnd = el_meta.hwnd
             if not pre_hwnd:
                 try:
                     pre_hwnd = desktop_remote.resolve_window(hwnd=0, title_contains=title_contains)

@@ -38,7 +38,7 @@ DANGEROUS_ADB_SHELL_PATTERNS = [
     re.compile(r"\b(?:wipe|format)\s+(?:data|system|vendor|boot)\b", re.I),
 ]
 
-SU_SHELL_RE = re.compile(r"(?:^|\s|;|&|\|)su(?:\s|$)")
+SU_SHELL_RE = re.compile(r"(?:^|\s|;|&|\||/)(?:su|magisk)(?:\s|$)")
 
 
 def resolve_adb_exe(cfg: dict[str, Any] | None = None) -> str:
