@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.9: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.10: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import fnmatch
 import hashlib
 import hmac
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import shlex
@@ -24,6 +26,36 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = Path(os.environ.get("WINCONTROL_CONFIG", str(BASE_DIR / "config.json")))
+LOG_DIR = BASE_DIR / ".logs"
+APPROVAL_DIR = LOG_DIR / "approvals"
+AUDIT_LOG = BASE_DIR / "audit.log"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+APPROVAL_DIR.mkdir(parents=True, exist_ok=True)
+
+# Redirect None stdout/stderr under pythonw.exe BEFORE importing mcp/uvicorn so StreamHandler never binds None
+if sys.stdout is None or sys.stderr is None:
+    _srv_log = (LOG_DIR / "server.log").open("a", encoding="utf-8", buffering=1)
+    if sys.stdout is None:
+        sys.stdout = _srv_log
+    if sys.stderr is None:
+        sys.stderr = _srv_log
+
+logging.basicConfig(
+    level=logging.WARNING,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=[
+        RotatingFileHandler(
+            LOG_DIR / "server.log",
+            maxBytes=5 * 1024 * 1024,
+            backupCount=1,
+            encoding="utf-8",
+        )
+    ],
+    force=True,
+)
+
 import psutil
 import uvicorn
 from mcp.server.mcpserver import MCPServer
@@ -33,14 +65,6 @@ from starlette.responses import FileResponse, JSONResponse
 
 import adb_bridge
 import desktop_remote
-
-BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = Path(os.environ.get("WINCONTROL_CONFIG", str(BASE_DIR / "config.json")))
-LOG_DIR = BASE_DIR / ".logs"
-APPROVAL_DIR = LOG_DIR / "approvals"
-AUDIT_LOG = BASE_DIR / "audit.log"
-LOG_DIR.mkdir(parents=True, exist_ok=True)
-APPROVAL_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _load_config() -> dict[str, Any]:
@@ -574,18 +598,41 @@ MAX_RETAINED_TASKS = 50
 
 def _prune_old_logs() -> None:
     cutoff = time.time() - 7 * 86400
+    max_bytes = 5 * 1024 * 1024
     try:
+        t_logs: list[tuple[float, Path]] = []
         for f in LOG_DIR.iterdir():
-            if (f.name.startswith("t_") and f.suffix == ".log") or (f.name.startswith("_py_") and f.suffix == ".py"):
+            if f.name.startswith("t_") and f.suffix == ".log":
+                mtime = f.stat().st_mtime
+                if mtime < cutoff:
+                    f.unlink(missing_ok=True)
+                else:
+                    t_logs.append((mtime, f))
+            elif f.name.startswith("_py_") and f.suffix == ".py":
                 if f.stat().st_mtime < cutoff:
                     f.unlink(missing_ok=True)
-        # Rotate audit.log if >5MB to prevent unbounded disk growth
-        if AUDIT_LOG.is_file() and AUDIT_LOG.stat().st_size > 5 * 1024 * 1024:
-            bak = AUDIT_LOG.with_suffix(".log.1")
-            with _AUDIT_LOCK:
-                if AUDIT_LOG.is_file() and AUDIT_LOG.stat().st_size > 5 * 1024 * 1024:
-                    bak.unlink(missing_ok=True)
-                    AUDIT_LOG.replace(bak)
+
+        # Keep at most 100 most recent task logs
+        if len(t_logs) > 100:
+            t_logs.sort(key=lambda x: x[0], reverse=True)
+            for _, old_f in t_logs[100:]:
+                old_f.unlink(missing_ok=True)
+
+        # Rotate audit.log & cloudflared.log if >5MB
+        for log_fp in (AUDIT_LOG, LOG_DIR / "cloudflared.log"):
+            if log_fp.is_file() and log_fp.stat().st_size > max_bytes:
+                bak = log_fp.with_suffix(log_fp.suffix + ".1")
+                if log_fp == AUDIT_LOG:
+                    with _AUDIT_LOCK:
+                        if log_fp.is_file() and log_fp.stat().st_size > max_bytes:
+                            bak.unlink(missing_ok=True)
+                            log_fp.replace(bak)
+                else:
+                    try:
+                        bak.unlink(missing_ok=True)
+                        log_fp.replace(bak)
+                    except OSError:
+                        pass
     except OSError:
         pass
 
@@ -1820,10 +1867,4 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
 
 if __name__ == "__main__":
     _prune_old_logs()
-    if sys.stdout is None or sys.stderr is None:
-        _srv_log = (LOG_DIR / "server.log").open("a", encoding="utf-8", buffering=1)
-        if sys.stdout is None:
-            sys.stdout = _srv_log
-        if sys.stderr is None:
-            sys.stderr = _srv_log
     uvicorn.run(app, host=BIND_HOST, port=BIND_PORT, log_level="warning", log_config=None)

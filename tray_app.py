@@ -204,7 +204,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.9")
+        self.root.title("WinControl MCP 控制台 v0.2.10")
         self.root.geometry("900x660")
         self.root.minsize(820, 600)
         if ICON_ICO.is_file():
@@ -264,7 +264,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_box,
-            text="双轨混合桌面引擎 v0.2.9 · 低耗常驻托盘 + 实时安全隔离",
+            text="双轨混合桌面引擎 v0.2.10 · 低耗常驻托盘 + 实时安全隔离",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -468,9 +468,15 @@ class WinControlDesktopApp:
 
         log_hdr = ctk.CTkFrame(parent, fg_color="transparent")
         log_hdr.grid(row=0, column=0, padx=8, pady=(8, 4), sticky="ew")
-        ctk.CTkButton(log_hdr, text="审计日志", width=78, fg_color="#0284c7", command=lambda: self._switch_log("audit")).pack(side="left", padx=3)
-        ctk.CTkButton(log_hdr, text="服务日志", width=78, fg_color="#334155", command=lambda: self._switch_log("server")).pack(side="left", padx=3)
-        ctk.CTkButton(log_hdr, text="隧道日志", width=78, fg_color="#334155", command=lambda: self._switch_log("cloudflared")).pack(side="left", padx=3)
+        self._log_btns: dict[str, ctk.CTkButton] = {
+            "audit": ctk.CTkButton(log_hdr, text="审计日志", width=78, fg_color="#0284c7", command=lambda: self._switch_log("audit")),
+            "server": ctk.CTkButton(log_hdr, text="服务日志", width=78, fg_color="#334155", command=lambda: self._switch_log("server")),
+            "cloudflared": ctk.CTkButton(log_hdr, text="隧道日志", width=78, fg_color="#334155", command=lambda: self._switch_log("cloudflared")),
+        }
+        for b in self._log_btns.values():
+            b.pack(side="left", padx=3)
+        self.lbl_log_meta = ctk.CTkLabel(log_hdr, text="", text_color="#94a3b8", font=ctk.CTkFont(size=11))
+        self.lbl_log_meta.pack(side="left", padx=10)
         ctk.CTkButton(log_hdr, text="打开目录", width=78, fg_color="#334155", command=self._open_log_dir).pack(side="right", padx=3)
         self.var_autoscroll = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(log_hdr, text="自动滚屏", variable=self.var_autoscroll, width=90).pack(side="right", padx=8)
@@ -857,7 +863,37 @@ class WinControlDesktopApp:
     def _switch_log(self, src: str) -> None:
         self._log_src = src
         self._log_sig = None  # Force refresh on tab switch
+        for k, btn in self._log_btns.items():
+            btn.configure(fg_color="#0284c7" if k == src else "#334155")
         self._refresh_logs()
+
+    @staticmethod
+    def _read_log_tail(path: Path, max_bytes: int = 65536, max_lines: int = 120) -> list[str]:
+        """O(1) tail reader: seek near EOF so multi-MB logs never stall the UI."""
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+            chunk = f.read(max_bytes)
+        lines = chunk.decode("utf-8", errors="replace").splitlines()
+        if size > max_bytes and len(lines) > 1:
+            lines = lines[1:]  # Drop potentially split partial first line
+        return lines[-max_lines:]
+
+    @staticmethod
+    def _format_cf_line(line: str) -> str:
+        s = line.strip()
+        if not s.startswith("{"):
+            return line
+        try:
+            obj = json.loads(s)
+            ts = str(obj.get("time", ""))[11:19] or "--:--:--"
+            lvl = str(obj.get("level", "info")).upper()
+            msg = str(obj.get("message", ""))
+            err = str(obj.get("error", ""))
+            return f"[{ts}] [{lvl}] {msg}" + (f" | {err}" if err else "")
+        except Exception:
+            return line
 
     def _refresh_logs(self) -> None:
         p_map = {
@@ -871,6 +907,7 @@ class WinControlDesktopApp:
             if sig == self._log_sig:
                 return
             self._log_sig = sig
+            self.lbl_log_meta.configure(text="0 B")
             content = "(暂无日志)"
         else:
             st = target.stat()
@@ -878,7 +915,12 @@ class WinControlDesktopApp:
             if sig == self._log_sig:
                 return
             self._log_sig = sig
-            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()[-120:]
+            kb = st.st_size / 1024.0
+            sz_txt = f"{kb / 1024.0:.2f} MB" if kb >= 1024.0 else f"{kb:.1f} KB"
+            self.lbl_log_meta.configure(text=f"{sz_txt} · 末尾 120 行")
+            lines = self._read_log_tail(target)
+            if self._log_src == "cloudflared":
+                lines = [self._format_cf_line(ln) for ln in lines]
             content = "\n".join(lines)
 
         self.txt_logs.delete("1.0", "end")

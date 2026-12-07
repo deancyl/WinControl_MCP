@@ -85,6 +85,9 @@ if ($CfToken -and $CfToken.Trim().Length -gt 10 -and (Test-Path $CfExe)) {
         Where-Object { $_.CommandLine -like "*WinControl_MCP*" -or $_.CommandLine -like "*$CfToken*" }
     if (-not $existingCf) {
         $CfLog = Join-Path $LogDir "cloudflared.log"
+        if ((Test-Path $CfLog) -and ((Get-Item $CfLog).Length -gt 5MB)) {
+            Move-Item -Path $CfLog -Destination ($CfLog + ".1") -Force -ErrorAction SilentlyContinue
+        }
         $cfCmd = "`"$CfExe`" tunnel --no-autoupdate --logfile `"$CfLog`" run --protocol http2 --token $($CfToken.Trim())"
         $startedPid = $null
         for ($attempt = 1; $attempt -le 5; $attempt++) {
