@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.11: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.12: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -214,15 +214,28 @@ def _get_ui_remote_state() -> str:
     return mode if mode in {"off", "observe", "control"} else "off"
 
 
+def _current_client_label() -> str:
+    cid = _CURRENT_CLIENT_ID.get()
+    if not cid:
+        return ""
+    with _CLIENTS_LOCK:
+        rec = _CLIENTS.get(cid)
+        if rec is not None:
+            return f"[专属] {rec.label}" if rec.is_named else rec.label
+    return cid
+
+
 def _request_desktop_approval(tool: str, detail: str, timeout_sec: float = 30.0) -> tuple[bool, str]:
     """Wait up to timeout_sec for the local desktop tray UI to approve/deny an elevated action."""
     if not _PROFILE_CACHE.get("interactive_approval", True):
         return False, "interactive approval disabled"
     req_id = f"apr_{uuid.uuid4().hex[:8]}"
     req_file = APPROVAL_DIR / f"{req_id}.json"
+    client_lbl = _current_client_label()
     payload = {
         "id": req_id,
         "tool": tool,
+        "client": client_lbl,
         "detail": detail[:500],
         "status": "pending",
         "created_at": time.time(),
@@ -264,7 +277,9 @@ def _request_desktop_approval(tool: str, detail: str, timeout_sec: float = 30.0)
 
 def _audit(tool: str, detail: str) -> None:
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    line = f"[{ts}] {tool} | {detail}\n"
+    cid = _CURRENT_CLIENT_ID.get()
+    c_prefix = f"[{cid}] " if cid else ""
+    line = f"[{ts}] {c_prefix}{tool} | {detail}\n"
     with _AUDIT_LOCK:
         with AUDIT_LOG.open("a", encoding="utf-8") as f:
             f.write(line)
@@ -2049,7 +2064,11 @@ def _client_track_begin(
         if client_info:
             rec.client_info = client_info
             if not rec.is_named:
-                rec.label = f"{client_info} ({ip_grp})"
+                if rec.client_id.startswith("sess:"):
+                    sid_tag = rec.client_id.split(":", 1)[1][:6]
+                    rec.label = f"{client_info} [{sid_tag}] ({ip_grp})"
+                else:
+                    rec.label = f"{client_info} ({ip_grp})"
         rec.total_requests += 1
         if rpc_method:
             rec.last_method = rpc_method
@@ -2230,6 +2249,40 @@ def _client_ip(scope: dict[str, Any], headers: dict[bytes, bytes]) -> str:
     return str(client[0]) if client else "unknown"
 
 
+def _response_indicates_error(resp_bytes: bytes) -> bool:
+    """Detect JSON-RPC protocol errors, MCP isError=true, or tool-level Blocked/Error replies."""
+    if not resp_bytes:
+        return False
+    raw = resp_bytes.decode("utf-8", errors="ignore").strip()
+    if raw.startswith("event:") or raw.startswith("data:"):
+        for ln in raw.splitlines():
+            if ln.startswith("data:"):
+                raw = ln[5:].strip()
+                break
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return False
+    items = obj if isinstance(obj, list) else [obj]
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("error"):
+            return True
+        res = item.get("result")
+        if isinstance(res, dict):
+            if res.get("isError") is True:
+                return True
+            content = res.get("content")
+            if isinstance(content, list) and content:
+                first = content[0]
+                if isinstance(first, dict) and first.get("type") == "text":
+                    txt = str(first.get("text", "") or "").lstrip()
+                    if txt.startswith(("Error:", "Blocked", "Refused:")):
+                        return True
+    return False
+
+
 async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
     if scope["type"] == "http":
         path = scope.get("path", "")
@@ -2405,11 +2458,18 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             )
 
             status_code = 200
+            resp_sample = bytearray()
 
             async def _tracking_send(message: dict[str, Any]) -> None:
                 nonlocal status_code
-                if message.get("type") == "http.response.start":
+                mtype = message.get("type")
+                if mtype == "http.response.start":
                     status_code = int(message.get("status", 200))
+                elif mtype == "http.response.body" and tool_name and len(resp_sample) < 4096:
+                    chunk = message.get("body", b"")
+                    if chunk:
+                        remain = 4096 - len(resp_sample)
+                        resp_sample.extend(chunk[:remain])
                 await send(message)
 
             ctx_tok = _CURRENT_CLIENT_ID.set(client_id)
@@ -2417,6 +2477,9 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             try:
                 await _mcp_app(scope, forward_receive, _tracking_send)
                 ok = 200 <= status_code < 400
+                if ok and tool_name and resp_sample:
+                    if _response_indicates_error(bytes(resp_sample)):
+                        ok = False
             except Exception:
                 ok = False
                 raise

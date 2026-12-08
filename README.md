@@ -1,34 +1,98 @@
 # WinControl_MCP
 
-面向 Gemini Web Task 的轻量级 Windows 原生 MCP Server，通过 `cloudflared` 安全隧道暴露为公网 HTTPS Streamable HTTP 服务，实现与 Antigravity 类似的远程文件读写、精确局部编辑、检索、UTF-8 PowerShell 执行与长耗时异步任务管理。
+[![Version](https://img.shields.io/badge/version-v0.2.12-0284c7.svg)](docs/README.md)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0f172a.svg)](docs/setup-and-gemini.md)
+[![Protocol](https://img.shields.io/badge/MCP-Streamable%20HTTP-22c55e.svg)](docs/architecture.md)
 
-## 图形化管理界面（推荐）
+面向 **Gemini Web Task** 与标准 MCP 客户端的轻量级、高安全 **Windows 原生 MCP Server**。通过 `cloudflared` 加密隧道安全暴露为公网 HTTPS Streamable HTTP 端点，配套原生低耗桌面托盘控制台（CustomTkinter），支持远程工作区文件治理、精确局部编辑、异步命令/Python 执行、双轨桌面遥控（UIA 后台优先 + 按需视觉截图）、Android ADB 调试桥接以及**多客户端实时连接监控**。
 
-双击目录下的 [WinControl MCP 控制台.lnk](file:///d:/Google/Workspace/WinControl_MCP/WinControl%20MCP%20%E6%8E%A7%E5%88%B6%E5%8F%B0.lnk) 或 [open-admin.vbs](file:///d:/Google/Workspace/WinControl_MCP/open-admin.vbs)，将以 **无地址栏独立应用窗口** 打开本地控制台（仅监听 `127.0.0.1:8768`，与公网隧道端口 `8767` 物理隔离）：
-- 可视化查看 MCP 服务、`cloudflared` 隧道、开机自启状态；
-- 直接复制 Gemini Web 接入 URL 与 Bearer Token（支持一键轮换新 Token）；
-- 填写/保存 `public_url`、Cloudflare Tunnel Token 与工作区目录白名单；
-- 一键启动 / 重启 / 停止服务，开关开机自启，实时查看审计日志与隧道日志。
+> **本地离线阅读**：在 WinControl 原生控制台右上角或系统托盘右键菜单点击 **「使用 Wiki」**，即可离线打开内置交互式帮助手册 [`docs/wiki.html`](docs/wiki.html)。
 
-## 快速启用 Cloudflare 公网隧道
+---
 
-1. 登录 Cloudflare Zero Trust 控制台 -> `Networks` -> `Tunnels` -> `Create a tunnel`（选择 `Cloudflared`）。
-2. 复制页面给出的 Tunnel Token，填入本目录下的 `config.json` 中的 `cloudflare_tunnel_token` 字段。
-3. 在该 Tunnel 的 `Public Hostname` 中添加一条路由：
-   - 子域名：例如 `win-mcp.<你的域名>`
-   - Service Type：`HTTP`
-   - URL：`127.0.0.1:8767`
-4. 双击 `launch-silent.vbs`（或在终端执行 `.\start-all.ps1`）无黑框启动服务与隧道。
-5. （可选）执行 `.\install-autostart.ps1` 注册当前用户登录开机自启。
+## 核心能力一览
 
-## Gemini Web 接入参数
+| 能力域 | 亮点说明 | 对应工具 |
+| :--- | :--- | :--- |
+| **工作区文件与检索** | 目录智能折叠、内置 `ripgrep` 极速搜索、代码/Office/PDF 大纲提取、分页读取、`.zip` 压缩包直接诊断、原子多段局部编辑 | `win_list`, `win_search`, `win_outline`, `win_read`, `win_read_batch`, `win_edit`, `win_write` |
+| **命令与脚本托管** | UTF-8 强制编码、ANSI 清洗、密钥脱敏、超时自动转后台异步任务并可随时查日志/强杀 | `win_exec`, `win_run_python`, `win_task_status`, `win_sysinfo` |
+| **双轨桌面遥控 (Remote)** | 默认关闭；`Observe` 只读、`Control` 租约连贯操作；**UIA 后台模式优先不抢鼠标焦点**，支持 `PrintWindow` 截图与 `norm1000` 坐标映射 | `win_ui_inspect`, `win_ui_screen`, `win_ui_act` |
+| **图像与安全传档** | 任意工作区图片按区域裁剪与压缩读取；生成带有效期的 HMAC 签名临时下载链接 | `win_read_image`, `win_create_transfer_url` |
+| **Android ADB 桥接** | 只读态直接查看设备/`logcat`/`dumpsys`/UI 树/截屏；写入/控制操作受 L0–L3 与 `su` 防护门禁约束 | `win_adb` |
+| **多客户端实时监控** | 实时展示所有已连接的 Gemini Task 状态（执行中/活跃/空闲/离线）、正在调用的工具与后台任务，支持一键生成专属命名 URL | 原生控制台 **「活跃连接」** 页签 |
 
-- **Endpoint URL**：`https://win-mcp.<你的域名>/mcp`
-- **认证 Header**：`Authorization: Bearer <config.json 中的 bearer_token>`
+---
 
-## 常用运维脚本
+## 系统架构全景
 
-- `launch-silent.vbs`：无终端黑框静默启动 MCP 与隧道。
-- `status.ps1`：检查服务健康状态与后台进程。
-- `stop-all.ps1`：停止 `WinControl_MCP` 与对应 `cloudflared` 进程。
-- `test_mcp_smoke.py`：运行本地全链路协议与安全边界冒烟测试。
+```mermaid
+flowchart LR
+    subgraph Cloud["云端客户端 (Gemini Web Tasks / MCP Clients)"]
+        T1["Gemini Task #1<br/>/s/&lt;token&gt;/c/research/mcp"]
+        T2["Gemini Task #2<br/>/s/&lt;token&gt;/c/android/mcp"]
+        TN["更多 Task...<br/>/s/&lt;token&gt;/mcp"]
+    end
+
+    subgraph Edge["Cloudflare Zero Trust"]
+        CF["HTTPS Edge + Tunnel"]
+    end
+
+    subgraph Host["本地 Windows 主机 (127.0.0.1)"]
+        CFD["bin/cloudflared.exe<br/>HTTP/2 加密出站隧道"]
+        SRV["server.py (8767)<br/>ASGI 鉴权 / 速率封禁 / 客户端追踪<br/>17 个 MCP Tools + 审计脱敏"]
+        TRAY["tray_app.py (原生托盘 GUI)<br/>权限热切换 / 30s 审批弹窗<br/>活跃连接面板 / 实时日志"]
+        CFG[("config.json<br/>.logs/ & audit.log")]
+    end
+
+    T1 & T2 & TN -->|HTTPS| CF
+    CF <-->|出站隧道| CFD
+    CFD -->|127.0.0.1:8767| SRV
+    TRAY <-->|"本机回环 /_internal/clients<br/>(拒绝一切代理头)"| SRV
+    TRAY <-->|热读写配置 & 审批文件| CFG
+    SRV <-->|读取策略 & 写入日志| CFG
+```
+
+---
+
+## 完整 Wiki 导航
+
+| 章节 | 内容简介 |
+| :--- | :--- |
+| **[Wiki 总目录](docs/README.md)** | 按角色划分的阅读路线图与完整文档索引 |
+| **[01. 系统架构与数据流](docs/architecture.md)** | 组件分层、ASGI 鉴权与追踪链路、双进程无黑框托管模型、文件目录结构 |
+| **[02. 安装部署与 Gemini 接入指南](docs/setup-and-gemini.md)** | 环境准备、Cloudflare Tunnel 配置、Gemini Web Task 接入步骤与专属 URL 命名 |
+| **[03. 安全模型与纵深防御](docs/security-model.md)** | L0–L3 四档权限、L3 临时租约、L2 命令守卫、30s 桌面审批弹窗、脱敏与防爆破 |
+| **[04. 多客户端连接监控指南](docs/multi-client-monitor.md)** | 三层身份识别机制、4 态状态机、多 Task 扩展策略与已知协议边界 |
+| **[05. MCP 工具参考手册](docs/tools-reference.md)** | 全部 17 个工具的完整参数、权限要求与 Token 优化最佳实践 |
+| **[06. 日常运维、日志与排障 FAQ](docs/operations-and-troubleshooting.md)** | 托盘控制台操作、日志轮转与过滤、隧道自愈机制与高频问题排查 |
+
+---
+
+## 5 分钟快速上手
+
+1. **准备配置**：复制 [`config.example.json`](config.example.json) 为 `config.json`，填入：
+   - `public_url`：你的 Cloudflare Tunnel 公网域名（如 `https://win-mcp.example.com`）
+   - `bearer_token`：长随机密钥（也可启动控制台后在「连接与安全设置」点击 **轮换** 自动生成）
+   - `cloudflare_tunnel_token`：Cloudflare Zero Trust 颁发的 Tunnel Token
+   - `default_root` / `allowed_roots`：允许 AI 访问的本地目录白名单
+2. **静默启动**：双击 [`launch-silent.vbs`](launch-silent.vbs)（无黑框同时启动 MCP 服务、隧道与常驻托盘），或双击 [`WinControl MCP 控制台.lnk`](WinControl%20MCP%20%E6%8E%A7%E5%88%B6%E5%8F%B0.lnk) 打开控制台。
+3. **接入 Gemini Web Task**：
+   - 单个接入：在「控制台与权限」点击 **复制 Gemini MCP URL**（格式 `https://<域名>/s/<token>/mcp`）。
+   - 多个 Task 并行接入（**推荐**）：在 **「活跃连接」** 页签点击 **生成专属连接 URL**，为每个 Task 分配易读名称（格式 `https://<域名>/s/<token>/c/<任务名>/mcp`）。
+   - 在 Gemini Web 中添加 MCP 连接时，直接粘贴该 URL（认证方式选无额外 Header，密钥已安全嵌入 HTTPS 路径并全链路日志脱敏）。
+4. **验证运行**：运行 `.\status.ps1` 检查健康状态与进程，或运行 `.\.venv\Scripts\python.exe .\test_mcp_smoke.py` 执行 18 项端到端回归测试。
+
+---
+
+## 常用脚本速查
+
+| 文件 | 作用 |
+| :--- | :--- |
+| `launch-silent.vbs` | 无黑框静默拉起 `server.py`、`cloudflared.exe` 与最小化托盘 `tray_app.py`（开机自启入口） |
+| `open-admin.vbs` | 打开或唤醒原生桌面控制台窗口（单实例自动置顶） |
+| `start-all.ps1` | 仅启动/恢复 `server.py` 与 `cloudflared.exe`（含 DNS SRV 就绪探测与退避重试） |
+| `stop-all.ps1` | 停止 `server.py` 与 `cloudflared.exe`（传入 `-IncludeTray` 时同时关闭托盘） |
+| `status.ps1` | 查询 `/health` 健康状态及 `server.py` / `tray_app.py` / `cloudflared.exe` 进程状态 |
+| `install-autostart.ps1` | 注册当前用户登录时自动触发的 Windows 计划任务 `WinControl_MCP_Autostart` |
+| `test_mcp_smoke.py` | 18 项全链路功能、安全边界与多客户端追踪自动化冒烟测试 |
+| `scripts/build_wiki_html.py` | 将 `docs/*.md` 重新编译为单页离线可视化手册 `docs/wiki.html` |

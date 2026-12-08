@@ -204,7 +204,7 @@ def _make_tray_icon(mcp_ok: bool, cf_ok: bool, profile: str, ui_mode: str = "off
     return img
 
 
-def _run_ps(script_name: str) -> tuple[int, str]:
+def _run_ps(script_name: str, timeout: int = 30) -> tuple[int, str]:
     script = BASE_DIR / script_name
     res = subprocess.run(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
@@ -213,7 +213,7 @@ def _run_ps(script_name: str) -> tuple[int, str]:
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=30,
+        timeout=timeout,
         creationflags=CREATE_NO_WINDOW,
     )
     return res.returncode, (res.stdout + "\n" + res.stderr).strip()
@@ -225,7 +225,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.11")
+        self.root.title("WinControl MCP 控制台 v0.2.12")
         self.root.geometry("920x670")
         self.root.minsize(840, 600)
         if ICON_ICO.is_file():
@@ -246,6 +246,7 @@ class WinControlDesktopApp:
         self._last_state: dict[str, Any] = {}
         self._last_clients_sig: str = ""
         self._current_tab: str = "控制台与权限"
+        self._window_visible: bool = not start_minimized
         self._autostart_cached: bool = False
         self._active_approvals: set[str] = set()
         self._explorer_pids: set[int] = set()
@@ -271,7 +272,7 @@ class WinControlDesktopApp:
         self._refresh_once()
 
     # ------------------------------------------------------------------
-    # UI Layout (Header + 3 Tabs)
+    # UI Layout (Header + 4 Tabs)
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         self.root.grid_columnconfigure(0, weight=1)
@@ -287,7 +288,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_box,
-            text="双轨混合桌面引擎 v0.2.11 · 低耗常驻托盘 + 多客户端实时监控",
+            text="双轨混合桌面引擎 v0.2.12 · 低耗常驻托盘 + 多客户端实时监控",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -295,6 +296,7 @@ class WinControlDesktopApp:
 
         btn_box = ctk.CTkFrame(hdr, fg_color="transparent")
         btn_box.grid(row=0, column=1, padx=14, pady=10, sticky="e")
+        ctk.CTkButton(btn_box, text="使用 Wiki", width=82, fg_color="#1e293b", hover_color="#334155", command=self._open_wiki).pack(side="left", padx=4)
         ctk.CTkButton(btn_box, text="启动全部", width=82, command=lambda: self._bg_action("start")).pack(side="left", padx=4)
         ctk.CTkButton(btn_box, text="重启服务", width=82, fg_color="#334155", command=lambda: self._bg_action("restart")).pack(side="left", padx=4)
         ctk.CTkButton(btn_box, text="停止全部", width=82, fg_color="#991b1b", hover_color="#b91c1c", command=lambda: self._bg_action("stop")).pack(side="left", padx=4)
@@ -808,6 +810,7 @@ class WinControlDesktopApp:
     def _show_approval_dialog(self, req_file: Path, data: dict[str, Any]) -> None:
         req_id = str(data.get("id", req_file.stem))
         tool = str(data.get("tool", "win_exec"))
+        client_lbl = str(data.get("client", "") or "").strip()
         detail = str(data.get("detail", ""))
         try:
             winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
@@ -823,7 +826,9 @@ class WinControlDesktopApp:
             except Exception:
                 pass
 
-        ctk.CTkLabel(dlg, text=f"Gemini Web 请求执行提权操作: {tool}", font=ctk.CTkFont(size=15, weight="bold"), text_color="#fbbf24").pack(anchor="w", padx=16, pady=(14, 6))
+        ctk.CTkLabel(dlg, text=f"远程客户端请求执行提权操作: {tool}", font=ctk.CTkFont(size=15, weight="bold"), text_color="#fbbf24").pack(anchor="w", padx=16, pady=(14, 2))
+        if client_lbl:
+            ctk.CTkLabel(dlg, text=f"来源客户端: {client_lbl}", font=ctk.CTkFont(size=12, weight="bold"), text_color="#38bdf8").pack(anchor="w", padx=16, pady=(0, 4))
         box = ctk.CTkTextbox(dlg, height=130, font=ctk.CTkFont(family="Consolas", size=12))
         box.pack(fill="both", expand=True, padx=16, pady=6)
         box.insert("1.0", detail)
@@ -919,6 +924,14 @@ class WinControlDesktopApp:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         os.startfile(str(LOG_DIR))
 
+    def _open_wiki(self) -> None:
+        for candidate in (BASE_DIR / "docs" / "wiki.html", BASE_DIR / "docs" / "README.md", BASE_DIR / "README.md"):
+            if candidate.is_file():
+                os.startfile(str(candidate))
+                self.lbl_sub.configure(text=f"已打开本地文档: {candidate.name}")
+                return
+        self.lbl_sub.configure(text="未找到本地 Wiki 文档")
+
     def _toggle_autostart(self) -> None:
         act = "disable_autostart" if self._autostart_cached else "enable_autostart"
         self._bg_action(act)
@@ -929,14 +942,14 @@ class WinControlDesktopApp:
         def worker() -> None:
             if action == "start":
                 self._user_stopped = False
-                rc, out = _run_ps("start-all.ps1")
+                rc, out = _run_ps("start-all.ps1", timeout=120)
             elif action == "stop":
                 self._user_stopped = True
-                rc, out = _run_ps("stop-all.ps1")
+                rc, out = _run_ps("stop-all.ps1", timeout=30)
             elif action == "restart":
                 self._user_stopped = False
-                _run_ps("stop-all.ps1")
-                rc, out = _run_ps("start-all.ps1")
+                _run_ps("stop-all.ps1", timeout=30)
+                rc, out = _run_ps("start-all.ps1", timeout=120)
             elif action == "enable_autostart":
                 rc, out = _run_ps("install-autostart.ps1")
                 self._autostart_cached = _query_autostart()
@@ -978,13 +991,17 @@ class WinControlDesktopApp:
         if not label:
             return
         cfg = _read_cfg()
-        domain = str(cfg.get("public_domain", "thinkbook.299868.xyz")).strip() or "thinkbook.299868.xyz"
+        pub = str(cfg.get("public_url", "")).strip().rstrip("/")
+        host = str(cfg.get("bind_host", "127.0.0.1")).strip() or "127.0.0.1"
+        port = int(cfg.get("bind_port", 8767))
         token = str(cfg.get("bearer_token", "")).strip()
         encoded = urllib.parse.quote(label, safe="")
-        url = f"https://{domain}/s/{token}/c/{encoded}/mcp"
+        base = pub if pub else f"http://{host}:{port}"
+        url = f"{base}/s/{token}/c/{encoded}/mcp" if token else f"{base}/mcp?client={encoded}"
         self.root.clipboard_clear()
         self.root.clipboard_append(url)
-        self.lbl_sub.configure(text=f"已复制专属连接 URL [{label}] 到剪贴板")
+        suffix = "" if pub else "（未配置 public_url，已生成本地地址）"
+        self.lbl_sub.configure(text=f"已复制专属连接 URL [{label}] 到剪贴板{suffix}")
 
     def _clear_offline_clients(self) -> None:
         def worker() -> None:
@@ -1295,7 +1312,7 @@ class WinControlDesktopApp:
 
             def _heal_tunnel() -> None:
                 try:
-                    _run_ps("start-all.ps1")
+                    _run_ps("start-all.ps1", timeout=120)
                 finally:
                     self._cf_healing = False
                     self.root.after(200, lambda: threading.Thread(target=self._refresh_once, daemon=True).start())
@@ -1404,7 +1421,7 @@ class WinControlDesktopApp:
                     wake_flag.unlink(missing_ok=True)
                     self.show_window()
 
-                is_hidden = self.root.state() == "withdrawn"
+                is_hidden = not self._window_visible
                 if is_hidden:
                     probe_interval = 12.0
                 elif self._current_tab == "活跃连接":
@@ -1431,6 +1448,7 @@ class WinControlDesktopApp:
         self.root.after(0, self._do_show)
 
     def _do_show(self) -> None:
+        self._window_visible = True
         self._load_cfg_to_ui()
         self._log_sig = None
         if self.tabs.get() == "实时日志":
@@ -1441,6 +1459,7 @@ class WinControlDesktopApp:
         self.root.focus_force()
 
     def hide_window(self) -> None:
+        self._window_visible = False
         self.root.withdraw()
 
     def quit_app(self) -> None:
@@ -1458,6 +1477,7 @@ class WinControlDesktopApp:
 
         menu = pystray.Menu(
             pystray.MenuItem("打开控制面板", lambda icon, item: self.show_window(), default=True),
+            pystray.MenuItem("打开使用 Wiki", lambda icon, item: self.root.after(0, self._open_wiki)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "桌面遥控 (Remote)",

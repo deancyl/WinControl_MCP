@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>WinControl_MCP 完整使用 Wiki (v0.2.12)</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --card: #162033;
+    --border: #1e293b;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-bg: rgba(56, 189, 248, 0.12);
+    --green: #22c55e;
+    --code-bg: #070c18;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    min-height: 100vh;
+    line-height: 1.65;
+  }
+  aside {
+    width: 280px;
+    flex-shrink: 0;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    padding: 18px 14px;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    overflow-y: auto;
+  }
+  .brand {
+    padding: 4px 8px 14px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 12px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 18px;
+    color: #f8fafc;
+    letter-spacing: 0.3px;
+  }
+  .brand .ver {
+    display: inline-block;
+    margin-top: 6px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--accent-bg);
+    color: var(--accent);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+  }
+  .search-box {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--code-bg);
+    color: var(--text);
+    font-size: 13px;
+    margin-bottom: 12px;
+    outline: none;
+  }
+  .search-box:focus { border-color: var(--accent); }
+  .nav-group { margin-bottom: 6px; }
+  .nav-btn {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text);
+    padding: 8px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 600;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .nav-btn:hover { background: rgba(148, 163, 184, 0.08); }
+  .nav-btn.active {
+    background: var(--accent-bg);
+    color: var(--accent);
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+  .sub-nav {
+    padding: 2px 0 4px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sub-link {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 12px;
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+  .sub-link:hover { color: var(--accent); background: rgba(56, 189, 248, 0.06); }
+  main {
+    flex: 1;
+    max-width: 980px;
+    margin: 0 auto;
+    padding: 28px 36px 64px;
+  }
+  .wiki-sec { display: none; }
+  .wiki-sec.active { display: block; }
+  .search-banner {
+    display: none;
+    background: var(--card);
+    border: 1px solid var(--accent);
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 18px;
+    font-size: 13px;
+  }
+  .search-banner.show { display: block; }
+  .hit-item {
+    display: block;
+    color: var(--accent);
+    text-decoration: none;
+    padding: 4px 0;
+  }
+  .hit-item:hover { text-decoration: underline; }
+  h1 { font-size: 28px; margin: 0 0 14px; color: #f8fafc; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+  h2 { font-size: 20px; margin: 28px 0 12px; color: #f1f5f9; border-left: 3px solid var(--accent); padding-left: 10px; }
+  h3 { font-size: 16px; margin: 20px 0 8px; color: #bae6fd; }
+  h4 { font-size: 14px; margin: 14px 0 6px; color: #cbd5e1; }
+  p { margin: 10px 0; color: #cbd5e1; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  hr { border: 0; border-top: 1px solid var(--border); margin: 22px 0; }
+  ul, ol { padding-left: 22px; margin: 10px 0; color: #cbd5e1; }
+  li { margin: 5px 0; }
+  .sub-li { margin-top: 4px; color: var(--muted); font-size: 13.5px; }
+  blockquote {
+    margin: 14px 0;
+    padding: 10px 14px;
+    background: var(--card);
+    border-left: 3px solid var(--accent);
+    border-radius: 0 8px 8px 0;
+    color: #cbd5e1;
+    font-size: 13.5px;
+  }
+  code {
+    font-family: Consolas, "Cascadia Code", monospace;
+    background: var(--code-bg);
+    color: #7dd3fc;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-size: 12.5px;
+    border: 1px solid #1e293b;
+  }
+  .code-box, .mermaid-box {
+    margin: 14px 0;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--code-bg);
+  }
+  .code-hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 12px;
+    background: #0f172a;
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .copy-btn {
+    background: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 2px 9px;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .copy-btn:hover { background: #334155; }
+  pre {
+    margin: 0;
+    padding: 12px 14px;
+    overflow-x: auto;
+    line-height: 1.5;
+  }
+  pre code {
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: #e2e8f0;
+    font-size: 12.5px;
+  }
+  .tbl-wrap { overflow-x: auto; margin: 14px 0; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    font-size: 13.5px;
+  }
+  th, td {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+    vertical-align: top;
+  }
+  th { background: #162033; color: #f8fafc; font-weight: 600; }
+  tr:hover td { background: rgba(56, 189, 248, 0.04); }
+  .footer-bar {
+    margin-top: 36px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+  }
+  @media (max-width: 820px) {
+    body { flex-direction: column; }
+    aside { width: 100%; height: auto; position: static; }
+    main { padding: 18px 16px 40px; }
+  }
+</style>
+</head>
+<body>
+  <aside>
+    <div class="brand">
+      <h1>WinControl_MCP Wiki</h1>
+      <span class="ver">v0.2.12 · 本地离线版</span>
+    </div>
+    <input id="q" class="search-box" type="search" placeholder="搜索章节、工具名、报错关键词..." oninput="runSearch(this.value)" />
+    <nav id="nav-list">
+      <div class="nav-group"><button class="nav-btn active" data-sec="overview" onclick="openSec('overview')">总览与导航</button><div class="sub-nav"><a class="sub-link" href="#overview-h2" onclick="openSec('overview', 'overview-h2')">文档目录</a><a class="sub-link" href="#overview-h3" onclick="openSec('overview', 'overview-h3')">推荐阅读路线</a><a class="sub-link" href="#overview-h7" onclick="openSec('overview', 'overview-h7')">版本演进里程碑</a></div></div><div class="nav-group"><button class="nav-btn" data-sec="architecture" onclick="openSec('architecture')">01. 系统架构与数据流</button><div class="sub-nav"><a class="sub-link" href="#architecture-h2" onclick="openSec('architecture', 'architecture-h2')">1. 设计目标与核心原则</a><a class="sub-link" href="#architecture-h3" onclick="openSec('architecture', 'architecture-h3')">2. 组件分层架构</a><a class="sub-link" href="#architecture-h4" onclick="openSec('architecture', 'architecture-h4')">3. 一次远程工具调用的完整生命周期</a><a class="sub-link" href="#architecture-h5" onclick="openSec('architecture', 'architecture-h5')">4. 关键协议与传输选型</a><a class="sub-link" href="#architecture-h6" onclick="openSec('architecture', 'architecture-h6')">5. 仓库文件目录说明</a></div></div><div class="nav-group"><button class="nav-btn" data-sec="setup" onclick="openSec('setup')">02. 安装部署与 Gemini 接入</button><div class="sub-nav"><a class="sub-link" href="#setup-h2" onclick="openSec('setup', 'setup-h2')">1. 环境前置要求</a><a class="sub-link" href="#setup-h3" onclick="openSec('setup', 'setup-h3')">2. 本地初始化安装</a><a class="sub-link" href="#setup-h6" onclick="openSec('setup', 'setup-h6')">3. 配置 Cloudflare Zero Trust 公网隧道</a><a class="sub-link" href="#setup-h8" onclick="openSec('setup', 'setup-h8')">4. 启动服务与设置开机自启</a><a class="sub-link" href="#setup-h11" onclick="openSec('setup', 'setup-h11')">5. 在 Gemini Web Task 中接入 MCP</a></div></div><div class="nav-group"><button class="nav-btn" data-sec="security" onclick="openSec('security')">03. 安全模型与纵深防御</button><div class="sub-nav"><a class="sub-link" href="#security-h2" onclick="openSec('security', 'security-h2')">1. 安全设计总览（7 层纵深防御）</a><a class="sub-link" href="#security-h3" onclick="openSec('security', 'security-h3')">2. 四档权限模型（L0 – L3，热生效）</a><a class="sub-link" href="#security-h5" onclick="openSec('security', 'security-h5')">3. L2 命令参数守卫与绝对红线</a><a class="sub-link" href="#security-h6" onclick="openSec('security', 'security-h6')">4. 双轨桌面遥控三态防线</a><a class="sub-link" href="#security-h7" onclick="openSec('security', 'security-h7')">5. 本机内部接口隔离（`/_internal/*`）</a><a class="sub-link" href="#security-h8" onclick="openSec('security', 'security-h8')">6. 多客户端安全归因（v0.2.12 强化）</a></div></div><div class="nav-group"><button class="nav-btn" data-sec="monitor" onclick="openSec('monitor')">04. 多客户端连接监控</button><div class="sub-nav"><a class="sub-link" href="#monitor-h2" onclick="openSec('monitor', 'monitor-h2')">1. 为什么需要多客户端监控？</a><a class="sub-link" href="#monitor-h3" onclick="openSec('monitor', 'monitor-h3')">2. 三层客户端身份识别策略</a><a class="sub-link" href="#monitor-h4" onclick="openSec('monitor', 'monitor-h4')">3. 四态生命周期状态机</a><a class="sub-link" href="#monitor-h5" onclick="openSec('monitor', 'monitor-h5')">4. 在原生客户端中使用监控面板</a><a class="sub-link" href="#monitor-h6" onclick="openSec('monitor', 'monitor-h6')">5. 已知边界与设计取舍</a></div></div><div class="nav-group"><button class="nav-btn" data-sec="tools" onclick="openSec('tools')">05. MCP 工具参考手册</button><div class="sub-nav"><a class="sub-link" href="#tools-h2" onclick="openSec('tools', 'tools-h2')">一、工作区浏览、搜索与读取（只读类 · L0 起可用）</a><a class="sub-link" href="#tools-h10" onclick="openSec('tools', 'tools-h10')">二、工作区写入与局部编辑（写入类 · L1 起直通，L0 需审批）</a><a class="sub-link" href="#tools-h13" onclick="openSec('tools', 'tools-h13')">三、命令、脚本与系统观测</a><a class="sub-link" href="#tools-h18" onclick="openSec('tools', 'tools-h18')">四、双轨桌面遥控（独立受 `ui_remote_mode` 控制）</a><a class="sub-link" href="#tools-h22" onclick="openSec('tools', 'tools-h22')">五、Android ADB 桥接</a></div></div><div class="nav-group"><button class="nav-btn" data-sec="ops" onclick="openSec('ops')">06. 日常运维、日志与 FAQ</button><div class="sub-nav"><a class="sub-link" href="#ops-h2" onclick="openSec('ops', 'ops-h2')">1. 原生托盘控制台功能速览</a><a class="sub-link" href="#ops-h4" onclick="openSec('ops', 'ops-h4')">2. 日志体系与磁盘保护</a><a class="sub-link" href="#ops-h5" onclick="openSec('ops', 'ops-h5')">3. 开机自启与隧道自愈机制</a><a class="sub-link" href="#ops-h6" onclick="openSec('ops', 'ops-h6')">4. 高频排障 FAQ</a></div></div>
+    </nav>
+  </aside>
+  <main>
+    <div id="search-res" class="search-banner"></div>
+    <article id="sec-overview" class="wiki-sec active" data-sec="overview" data-title="总览与导航"><h1 id="overview-h1">WinControl_MCP 完整 Wiki 文档</h1>
+<p>欢迎来到 <strong>WinControl_MCP (v0.2.12)</strong> 官方 Wiki。本套文档既可在 GitHub 仓库 <code>docs/</code> 下直接在线浏览，也可通过桌面客户端点击 <strong>「使用 Wiki」</strong> 打开离线单页版 <a href="#sec-overview" data-nav="overview"><code>wiki.html</code></a> 阅读。</p>
+<hr/>
+<h2 id="overview-h2">文档目录</h2>
+<div class="tbl-wrap"><table><thead><tr><th>编号</th><th>章节</th><th>适用读者</th></tr></thead><tbody><tr><td>01</td><td><strong><a href="#sec-architecture" data-nav="architecture">系统架构与数据流</a></strong></td><td>架构师、开发者、安全审计人员</td></tr><tr><td>02</td><td><strong><a href="#sec-setup" data-nav="setup">安装部署与 Gemini 接入指南</a></strong></td><td>首次部署用户、新增 Gemini Task 配置人员</td></tr><tr><td>03</td><td><strong><a href="#sec-security" data-nav="security">安全模型与纵深防御</a></strong></td><td>所有用户（强烈建议部署前通读）</td></tr><tr><td>04</td><td><strong><a href="#sec-monitor" data-nav="monitor">多客户端连接监控指南</a></strong></td><td>同时挂载多个 Gemini Task / MCP 客户端的用户</td></tr><tr><td>05</td><td><strong><a href="#sec-tools" data-nav="tools">MCP 工具参考手册</a></strong></td><td>编写 Prompt、调试自动化流程、查阅参数边界</td></tr><tr><td>06</td><td><strong><a href="#sec-ops" data-nav="ops">日常运维、日志与排障 FAQ</a></strong></td><td>日常巡检、异常排查、升级与备份</td></tr></tbody></table></div>
+<hr/>
+<h2 id="overview-h3">推荐阅读路线</h2>
+<h3 id="overview-h4">新手首次部署</h3>
+<ol><li>先看 <strong><a href="#sec-setup" data-nav="setup">安装部署与 Gemini 接入指南</a></strong> 完成 <code>config.json</code>、Cloudflare Tunnel 与首次连接。</li><li>再看 <strong><a href="#sec-security" data-nav="security">安全模型与纵深防御</a></strong>，了解默认的 <strong>L1 + Remote OFF</strong> 策略以及何时使用 15 分钟临时租约。</li></ol>
+<h3 id="overview-h5">多 Gemini Task 并行协同</h3>
+<ol><li>阅读 <strong><a href="#sec-monitor" data-nav="monitor">多客户端连接监控指南</a></strong>，理解「零配置 <code>/24</code> 自动区分」与「专属命名 URL <code>/s/&lt;token&gt;/c/&lt;label&gt;/mcp</code>」的区别与最佳实践。</li><li>遇到多个 Task 同时触发提权审批时，注意弹窗内的 <strong>来源客户端</strong> 提示与 <code>audit.log</code> 中的 <code>[client_id]</code> 前缀。</li></ol>
+<h3 id="overview-h6">排障与二次开发</h3>
+<ol><li>先查阅 <strong><a href="#sec-ops" data-nav="ops">日常运维、日志与排障 FAQ</a></strong> 定位常见问题（隧道 DNS 超时、权限拦截、Bot Fight Mode、日志轮转等）。</li><li>参考 <strong><a href="#sec-architecture" data-nav="architecture">系统架构与数据流</a></strong> 与 <strong><a href="#sec-tools" data-nav="tools">MCP 工具参考手册</a></strong> 进行扩展开发，修改后务必运行 <code>.\.venv\Scripts\python.exe .\test_mcp_smoke.py</code> 验证 18 项回归用例全部 <code>[PASS]</code>。</li></ol>
+<hr/>
+<h2 id="overview-h7">版本演进里程碑</h2>
+<div class="tbl-wrap"><table><thead><tr><th>版本</th><th>核心变更</th></tr></thead><tbody><tr><td><strong>v0.2.12</strong></td><td>全链路回检加固：修复专属 URL 域名配置读取缺陷、为审计日志与 30s 审批弹窗补全来源客户端归因、增强 JSON-RPC/工具错误状态精确判定、优化后台轮询线程安全与隧道启动超时、新增内置离线 Wiki 与完整 <code>docs/</code> 文档体系</td></tr><tr><td><strong>v0.2.11</strong></td><td>多客户端 MCP 连接追踪器、本机隔离端点 <code>/_internal/clients</code>、原生 GUI <strong>「活跃连接」</strong> 监控面板、专属命名 URL <code>/s/&lt;token&gt;/c/&lt;label&gt;/mcp</code> 生成器与并发状态测试</td></tr><tr><td><strong>v0.2.10</strong></td><td>修复 <code>pythonw.exe</code> 无标准流日志崩溃、落地 5 MB 轮转脱敏服务日志（<code>server.log</code>）与 O(1) 尾部日志读取器</td></tr><tr><td><strong>v0.2.8 – v0.2.9</strong></td><td>新增 Android ADB 桥接（<code>win_adb</code>）、工作区图片裁剪读取（<code>win_read_image</code>）、<code>.zip</code> 流式安全诊断与 L2 命令参数硬防线</td></tr><tr><td><strong>v0.2.7</strong></td><td>引入 Cua 风格双轨桌面遥控：UIA 后台 Pattern 优先（不抢焦点）、<code>PrintWindow</code> 截图、<code>PostMessageW</code> 回退与操作意图审计</td></tr><tr><td><strong>v0.2.6</strong></td><td>开机阶段隧道 DNS SRV 就绪探测、指数退避重试与托盘 60s 限频自动自愈</td></tr><tr><td><strong>v0.2.5</strong></td><td>全新低耗原生 CustomTkinter 托盘控制台，取代早期独立 Web 控制台</td></tr></tbody></table></div></article><article id="sec-architecture" class="wiki-sec" data-sec="architecture" data-title="01. 系统架构与数据流"><h1 id="architecture-h1">01. 系统架构与数据流</h1>
+<hr/>
+<h2 id="architecture-h2">1. 设计目标与核心原则</h2>
+<p><code>WinControl_MCP</code> 专为 <strong>云端 AI（特别是 Gemini Web Task）远程受控操作个人 Windows 主机</strong> 设计，围绕四个工程原则构建：</p>
+<ol><li><strong>无公网暴露端口（Outbound-Only Tunnel）</strong>：本地 MCP 服务仅监听 <code>127.0.0.1:8767</code>，通过 <code>cloudflared</code> 主动发起 HTTP/2 加密出站隧道连接 Cloudflare Edge，宿主机无需公网 IP，也无需配置路由器端口转发。</li><li><strong>默认最小权限 + 热切换（Zero-Trust &amp; Hot-Reload）</strong>：权限档位（<code>L0–L3</code>）、L2 白名单、桌面遥控模式（<code>Off/Observe/Control</code>）与临时租约均保存在 <code>config.json</code>，每次调用通过 <code>mtime</code> 缓存实现毫秒级热生效，无需重启服务。</li><li><strong>低耗无黑框原生托管</strong>：后端 <code>server.py</code> 与前端 <code>tray_app.py</code> 均通过 <code>pythonw.exe</code> + <code>CREATE_NO_WINDOW</code>（<code>0x08000000</code>）静默运行，绝不在桌面残留任何终端黑框；托盘空闲轮询周期自动退避至 12 秒，几乎零 CPU 占用。</li><li><strong>控制面与数据面物理隔离</strong>：管理控制台不是暴露在公网的 Web 页面，而是纯本地原生客户端 <code>tray_app.py</code>；仅供客户端读取监控数据的 <code>/_internal/*</code> 接口在 ASGI 层强制拦截一切非回环或带代理头请求。</li></ol>
+<hr/>
+<h2 id="architecture-h3">2. 组件分层架构</h2>
+<div class="mermaid-box"><div class="code-hdr"><span>MERMAID 架构/流程图（在线 GitHub 自动渲染，离线以结构源码展示）</span><button class="copy-btn" onclick="copyCode(this)">复制</button></div><pre><code>flowchart TB
+    subgraph External[&quot;外部网络层&quot;]
+        Client[&quot;Gemini Web Task / MCP Client&quot;]
+        CFEdge[&quot;Cloudflare Zero Trust Edge (HTTPS)&quot;]
+    end
+
+    subgraph LocalHost[&quot;Windows 宿主机 (127.0.0.1)&quot;]
+        Tunnel[&quot;bin/cloudflared.exe&lt;br/&gt;(HTTP/2 Tunnel, 无窗口)&quot;]
+
+        subgraph Server[&quot;server.py (FastMCP + Uvicorn ASGI, 127.0.0.1:8767)&quot;]
+            Auth[&quot;ASGI 守门员&lt;br/&gt;• 路径密钥 /s/&amp;lt;token&amp;gt;/[c/&amp;lt;label&amp;gt;/]mcp&lt;br/&gt;• Bearer Header 鉴权&lt;br/&gt;• 失败速率封禁 (10次/分 → 封10分)&quot;]
+            Tracker[&quot;多客户端实时追踪器&lt;br/&gt;• 请求体非侵入解析 (4MB上限)&lt;br/&gt;• ContextVar 客户端归因&lt;br/&gt;• 响应错误态检测&quot;]
+            Internal[&quot;本机内部接口&lt;br/&gt;GET /_internal/clients&lt;br/&gt;POST /_internal/clients/clear&quot;]
+            Tools[&quot;17 个 MCP 工具集&lt;br/&gt;文件 / 搜索 / 命令 / UIA / ADB / 传档&quot;]
+            Guard[&quot;安全策略引擎&lt;br/&gt;L0-L3 / L2守卫 / 路径沙箱 / 30s桌面审批&quot;]
+        end
+
+        subgraph Modules[&quot;功能子模块&quot;]
+            Desktop[&quot;desktop_remote.py&lt;br/&gt;UIA后台Pattern / PrintWindow / SendInput&quot;]
+            ADB[&quot;adb_bridge.py&lt;br/&gt;ADB 只读/控制桥接 + su/破坏命令拦截&quot;]
+            RG[&quot;bin/rg.exe&lt;br/&gt;内置 ripgrep 极速搜索引擎&quot;]
+        end
+
+        subgraph GUI[&quot;tray_app.py (CustomTkinter + pystray)&quot;]
+            Panel[&quot;4 页签主界面&lt;br/&gt;控制台与权限 | 活跃连接 | 连接与安全设置 | 实时日志&quot;]
+            Popup[&quot;30s 置顶安全审批弹窗&lt;br/&gt;(展示来源客户端与操作详情)&quot;]
+            Tray[&quot;系统托盘图标&lt;br/&gt;颜色编码状态点 + 快捷菜单 + Explorer重启自愈&quot;]
+        end
+
+        subgraph Storage[&quot;本地状态与日志&quot;]
+            Cfg[(&quot;config.json&quot;)]
+            Apr[(&quot;.logs/approvals/apr_*.json&quot;)]
+            Logs[(&quot;.logs/server.log &amp; cloudflared.log&lt;br/&gt;audit.log&quot;)]
+        end
+    end
+
+    Client --&gt;|HTTPS| CFEdge &lt;--&gt; Tunnel --&gt;|HTTP 127.0.0.1:8767| Auth
+    Auth --&gt; Tracker --&gt; Tools
+    Tools &lt;--&gt; Guard
+    Tools --&gt; Desktop &amp; ADB &amp; RG
+    Guard &lt;--&gt;|写入pending / 轮询决策| Apr
+    Popup &lt;--&gt;|0.5s 扫描并写入决策| Apr
+    Panel &lt;--&gt;|本机回环 + Bearer| Internal
+    Panel &lt;--&gt;|热读写配置| Cfg
+    Guard --&gt;|mtime热加载| Cfg
+    Server --&gt; Logs
+    Panel --&gt;|O(1) 尾部读取| Logs</code></pre></div>
+<hr/>
+<h2 id="architecture-h4">3. 一次远程工具调用的完整生命周期</h2>
+<div class="mermaid-box"><div class="code-hdr"><span>MERMAID 架构/流程图（在线 GitHub 自动渲染，离线以结构源码展示）</span><button class="copy-btn" onclick="copyCode(this)">复制</button></div><pre><code>sequenceDiagram
+    participant G as Gemini Web Task
+    participant CF as Cloudflare Tunnel
+    participant A as server.py (ASGI 入口)
+    participant T as MCP Tool + 安全引擎
+    participant UI as tray_app.py (桌面托盘)
+
+    G-&gt;&gt;CF: POST /s/&lt;token&gt;/c/research/mcp (tools/call)
+    CF-&gt;&gt;A: 转发请求 (附带 CF-Connecting-IP)
+    A-&gt;&gt;A: 校验路径 token (constant-time hmac.compare_digest)
+    A-&gt;&gt;A: 提取专属标签 research，剥离前缀为 /mcp
+    A-&gt;&gt;A: 缓冲请求体 (≤4MB) 解析 method/tool/args 摘要
+    A-&gt;&gt;A: 写入 _CLIENTS[named:research].in_flight 并设置 ContextVar
+    A-&gt;&gt;T: 透传给 FastMCP (stateless_http=True)
+    T-&gt;&gt;T: 校验路径沙箱 &amp; 当前 L0-L3 / UI Remote 策略
+    alt 需要人工提权审批
+        T-&gt;&gt;UI: 写入 .logs/approvals/apr_xxxx.json (含 client 标签)
+        UI--&gt;&gt;UI: 蜂鸣 + 置顶弹出 30s 倒计时审批窗口
+        UI-&gt;&gt;T: 用户点击“允许本次 / 15分钟租约 / 拒绝”
+    end
+    T-&gt;&gt;T: 执行操作，输出经 ANSI 清洗与密钥脱敏
+    T-&gt;&gt;T: 写入 audit.log (自动附带 [named:research] 归因)
+    T--&gt;&gt;A: 返回 JSON-RPC 响应
+    A-&gt;&gt;A: 检查响应状态与 isError/Blocked，移除 in_flight，更新统计
+    A--&gt;&gt;CF: HTTP 200 JSON-RPC Response
+    CF--&gt;&gt;G: 返回结果</code></pre></div>
+<hr/>
+<h2 id="architecture-h5">4. 关键协议与传输选型</h2>
+<div class="tbl-wrap"><table><thead><tr><th>项</th><th>选型与理由</th></tr></thead><tbody><tr><td><strong>MCP 传输模式</strong></td><td><code>streamable_http_app(streamable_http_path=&quot;/mcp&quot;, json_response=True, stateless_http=True)</code>。Gemini Web Task 多节点短连接并发访问时，<code>stateless_http=True</code> 彻底避免因会话漂移导致的 <code>404 Session not found</code>。</td></tr><tr><td><strong>鉴权双通道</strong></td><td>同时支持 <code>Authorization: Bearer &lt;token&gt;</code>（供本地/标准客户端使用）与路径密钥 <code>/s/&lt;token&gt;/mcp</code> 及 <code>/s/&lt;token&gt;/c/&lt;label&gt;/mcp</code>（专为不支持自定义 Header 的 Gemini Web 设计）。</td></tr><tr><td><strong>大文件下载</strong></td><td>不把大文件塞进 MCP JSON 响应，而是通过 <code>win_create_transfer_url</code> 签发带 <code>exp</code> 的 HMAC-SHA256 短期令牌（30s–3600s），由 <code>/transfer?token=...</code> 直接流式下发。</td></tr><tr><td><strong>日志脱敏</strong></td><td>全局 <code>_RedactingFormatter</code> + <code>_redact_log_text</code> 拦截所有日志文本，自动抹除真实 <code>bearer_token</code>、<code>cloudflare_tunnel_token</code>、<code>/s/[REDACTED]/</code> 路径密钥及 <code>?token=[REDACTED]</code> 下载令牌。</td></tr></tbody></table></div>
+<hr/>
+<h2 id="architecture-h6">5. 仓库文件目录说明</h2>
+<div class="code-box"><div class="code-hdr"><span>TEXT</span><button class="copy-btn" onclick="copyCode(this)">复制</button></div><pre><code>WinControl_MCP/
+├── server.py                 # 核心 MCP 服务端、ASGI 鉴权、多客户端追踪与 17 个工具
+├── tray_app.py               # 原生 CustomTkinter + pystray 桌面控制台与托盘守护
+├── desktop_remote.py         # 双轨桌面遥控引擎（UIA 后台 Pattern / PrintWindow / SendInput）
+├── adb_bridge.py             # Android ADB 桥接器（设备信息、UI 树、截屏、受控操作）
+├── config.example.json       # 配置模板（真实密钥放在被 gitignore 的 config.json）
+├── launch-silent.vbs         # 无黑框全栈启动器（拉起 server + cloudflared + 托盘）
+├── open-admin.vbs            # 打开/唤醒桌面控制台窗口
+├── start-all.ps1             # 服务与隧道启动脚本（含 DNS SRV 探测与重试）
+├── stop-all.ps1              # 停止服务与隧道脚本（可选 -IncludeTray）
+├── status.ps1                # 健康检查与进程状态查询脚本
+├── install-autostart.ps1     # 注册开机登录自动启动计划任务
+├── test_mcp_smoke.py         # 18 项端到端功能与安全自动化回归测试
+├── bin/
+│   ├── cloudflared.exe       # Cloudflare Tunnel 客户端
+│   └── rg.exe                # 内置 ripgrep 搜索引擎
+├── assets/                   # 托盘与窗口多分辨率品牌图标
+├── scripts/
+│   └── build_wiki_html.py    # 从 docs/*.md 编译离线单页可视化 Wiki 的脚本
+└── docs/                     # 完整项目 Wiki（Markdown + 离线 wiki.html）</code></pre></div>
+<blockquote><strong>关于遗留文件 <code>admin_server.py</code></strong>：该文件为 v0.2.5 之前早期本地 Web 控制台（8768 端口）的历史残留，现已完全由原生 <code>tray_app.py</code> 取代，不再参与启动流程。</blockquote>
+<hr/></article><article id="sec-setup" class="wiki-sec" data-sec="setup" data-title="02. 安装部署与 Gemini 接入"><h1 id="setup-h1">02. 安装部署与 Gemini 接入指南</h1>
+<hr/>
+<h2 id="setup-h2">1. 环境前置要求</h2>
+<ul><li><strong>操作系统</strong>：Windows 10 / Windows 11（64 位）</li><li><strong>Python</strong>：Python 3.11+（建议使用虚拟环境 <code>.venv</code>）</li><li><strong>域名与隧道</strong>：一个托管在 Cloudflare 的域名（免费套餐即可），用于配置 Cloudflare Zero Trust Tunnel</li><li><strong>可选组件</strong>：</li><li><code>bin/cloudflared.exe</code>：Cloudflare 官方隧道二进制</li><li><code>bin/rg.exe</code>：ripgrep 搜索引擎（缺失时自动回退到纯 Python 搜索）</li><li><code>adb.exe</code>：如需启用 Android 设备调试（<code>win_adb</code>），可在控制台「连接与安全设置」指定路径，或让系统自动从 <code>PATH</code> / Android SDK 探测</li></ul>
+<hr/>
+<h2 id="setup-h3">2. 本地初始化安装</h2>
+<h3 id="setup-h4">2.1 创建虚拟环境并安装依赖</h3>
+<p>在项目根目录下打开 PowerShell：</p>
+<div class="code-box"><div class="code-hdr"><span>POWERSHELL</span><button class="copy-btn" onclick="copyCode(this)">复制</button></div><pre><code>py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt</code></pre></div>
+<h3 id="setup-h5">2.2 生成配置文件 <code>config.json</code></h3>
+<p>复制 <code>config.example.json</code> 为 <code>config.json</code>（<code>config.json</code> 已加入 <code>.gitignore</code>，严禁提交到仓库）：</p>
+<div class="code-box"><div class="code-hdr"><span>POWERSHELL</span><button class="copy-btn" onclick="copyCode(this)">复制</button></div><pre><code>Copy-Item config.example.json config.json</code></pre></div>
+<p>关键配置字段说明：</p>
+<div class="tbl-wrap"><table><thead><tr><th>字段</th><th>必填</th><th>默认值</th><th>说明</th></tr></thead><tbody><tr><td><code>bind_host</code> / <code>bind_port</code></td><td>是</td><td><code>127.0.0.1</code> / <code>8767</code></td><td>本地监听地址，<strong>强烈建议保持 <code>127.0.0.1</code></strong>，不要绑定 <code>0.0.0.0</code></td></tr><tr><td><code>public_url</code></td><td>推荐</td><td><code>&quot;&quot;</code></td><td>Cloudflare 绑定的完整公网根地址，如 <code>https://win-mcp.example.com</code>（末尾不带 <code>/</code>）</td></tr><tr><td><code>bearer_token</code></td><td>是</td><td>随机密钥</td><td>鉴权核心密钥，建议 32 字节以上随机字符串（控制台支持一键轮换）</td></tr><tr><td><code>cloudflare_tunnel_token</code></td><td>公网必填</td><td><code>&quot;&quot;</code></td><td>Cloudflare Zero Trust 颁发的 Tunnel Token</td></tr><tr><td><code>default_root</code></td><td>是</td><td><code>D:\Google\Gemini_Web</code></td><td>相对路径的默认工作区根目录</td></tr><tr><td><code>allowed_roots</code></td><td>是</td><td><code>[default_root]</code></td><td>允许 AI 访问的目录白名单列表；任何越界访问都会被路径沙箱拒绝</td></tr><tr><td><code>security_profile</code></td><td>是</td><td><code>&quot;L1&quot;</code></td><td>默认安全档位：<code>L0</code> / <code>L1</code> / <code>L2</code> / <code>L3</code></td></tr><tr><td><code>interactive_approval</code></td><td>是</td><td><code>true</code></td><td>越级操作时是否弹出 30 秒桌面人工审批窗口</td></tr><tr><td><code>ui_remote_mode</code></td><td>是</td><td><code>&quot;off&quot;</code></td><td>桌面遥控模式：<code>off</code> / <code>observe</code> / <code>control</code></td></tr><tr><td><code>l2_allowlist</code></td><td>否</td><td><code>[&quot;py&quot;,&quot;python&quot;,&quot;git&quot;,...]</code></td><td>L2 档位允许免审批直通的可执行命令名</td></tr><tr><td><code>adb_path</code></td><td>否</td><td><code>&quot;&quot;</code></td><td>手动指定 <code>adb.exe</code> 绝对路径，留空自动探测</td></tr><tr><td><code>max_sync_timeout_sec</code></td><td>否</td><td><code>45</code></td><td><code>win_exec</code> / <code>win_run_python</code> 同步等待上限（5–60s），超时自动转后台</td></tr><tr><td><code>max_output_chars</code></td><td>否</td><td><code>8000</code></td><td>单次工具返回字符截断上限（2000–16000），保护 AI 上下文窗口</td></tr></tbody></table></div>
+<hr/>
+<h2 id="setup-h6">3. 配置 Cloudflare Zero Trust 公网隧道</h2>
+<ol><li>登录 <a href="https://one.dash.cloudflare.com/" target="_blank" rel="noopener noreferrer">Cloudflare Zero Trust 控制台</a>。</li><li>进入左侧 <strong>Networks → Tunnels</strong>，点击 <strong>Create a tunnel</strong>，类型选择 <strong>Cloudflared</strong>，给隧道命名（例如 <code>wincontrol-mcp</code>）。</li><li>在安装命令页面复制 <code>--token</code> 后面的长字符串，粘贴到控制台 <strong>「连接与安全设置 → CF Tunnel Token」</strong>（或直接写入 <code>config.json</code> 的 <code>cloudflare_tunnel_token</code>）。</li><li>切换到该 Tunnel 的 <strong>Public Hostname</strong> 页签，点击 <strong>Add a public hostname</strong>：<div class='sub-li'>• <strong>Subdomain / Domain</strong>：例如 <code>thinkbook.example.com</code></div><div class='sub-li'>• <strong>Service Type</strong>：<code>HTTP</code></div><div class='sub-li'>• <strong>URL</strong>：<code>127.0.0.1:8767</code></div></li><li>保存后，将 <code>https://thinkbook.example.com</code> 填入 <code>config.json</code> 的 <code>public_url</code>（或在控制台保存并重启）。</li></ol>
+<h3 id="setup-h7">防火墙与 Bot Fight Mode 注意事项</h3>
+<ul><li>如果你的 Cloudflare 域名启用了 <strong>Bot Fight Mode</strong> 或严格 WAF，使用 Python <code>urllib</code> 默认 UA 探测公网 <code>/health</code> 可能收到 <code>403</code>；这不影响 Gemini Web 官方出口正常访问，如需自测脚本探测请附带常规 <code>User-Agent</code> Header。</li><li>强烈建议在 Cloudflare 侧 <strong>不要</strong> 关闭 TLS（保持 Full/HTTPS），确保路径中的 <code>/s/&lt;token&gt;/</code> 全程处于 TLS 加密传输中。</li></ul>
+<hr/>
+<h2 id="setup-h8">4. 启动服务与设置开机自启</h2>
+<h3 id="setup-h9">日常启动方式</h3>
+<ul><li><strong>无黑框全栈启动（推荐）</strong>：双击 <code>launch-silent.vbs</code></li><li>自动在后台静默运行 <code>start-all.ps1</code>（拉起 <code>server.py</code> 与 <code>cloudflared.exe</code>）</li><li>同时拉起最小化到系统托盘的 <code>tray_app.py --minimized</code></li><li><strong>打开/唤醒控制台界面</strong>：双击 <code>WinControl MCP 控制台.lnk</code> 或 <code>open-admin.vbs</code>（如果已在托盘运行，不会重复启动第二实例，而是自动把现有窗口置顶弹出）</li><li><strong>开启开机自启</strong>：</li><li>方式一：在原生控制台顶部状态栏直接点击 <strong>「开机自启: 未开启」</strong> 按钮切换。</li><li>方式二：运行 <code>.\install-autostart.ps1</code> 注册计划任务 <code>WinControl_MCP_Autostart</code>。</li></ul>
+<h3 id="setup-h10">本地验证</h3>
+<p>执行健康与进程检查：</p>
+<div class="code-box"><div class="code-hdr"><span>POWERSHELL</span><button class="copy-btn" onclick="copyCode(this)">复制</button></div><pre><code>.\status.ps1</code></pre></div>
+<p>正常输出应显示 <code>[HEALTH] {&quot;status&quot;:&quot;ok&quot;,&quot;service&quot;:&quot;WinControl_MCP&quot;}</code>，并列出 <code>server.py</code>、<code>tray_app.py</code> 与 <code>cloudflared.exe</code> 三个进程。</p>
+<hr/>
+<h2 id="setup-h11">5. 在 Gemini Web Task 中接入 MCP</h2>
+<p>由于 Gemini Web Task 配置远程 MCP 时通常只需要一个 HTTPS URL（不方便或不支持配置自定义 <code>Authorization</code> Header），<code>WinControl_MCP</code> 专门提供了<strong>路径密钥鉴权</strong>与<strong>专属客户端命名路径</strong>两种接入 URL：</p>
+<h3 id="setup-h12">方式 A：专属命名 URL（多 Task 强烈推荐）</h3>
+<ol><li>打开 WinControl 原生控制台，切换到 <strong>「活跃连接」</strong> 页签。</li><li>点击右上角 <strong>「生成专属连接 URL」</strong>。</li><li>输入该 Gemini Task 的易读名称（例如 <code>工作助手</code>、<code>代码研究</code>、<code>android调试</code>，最多 32 字符，支持中英文、数字、<code>-</code>、<code>_</code>）。</li><li>程序会自动生成并复制如下格式的 URL 到剪贴板：<div class='sub-li'>```text</div><div class='sub-li'>https://&lt;你的域名&gt;/s/&lt;bearer_token&gt;/c/&lt;编码后的任务名&gt;/mcp</div><div class='sub-li'>```</div></li><li>在 Gemini Web Task 的 MCP / 工具配置界面中新建远程 MCP 连接，粘贴该 URL，认证选择无额外 Header（或 None），保存并测试连接。</li><li>连接握手成功后，WinControl 控制台的 <strong>「活跃连接」</strong> 页签会立即出现带有 <code>[专属] &lt;任务名&gt;</code> 标识的独立卡片！</li></ol>
+<h3 id="setup-h13">方式 B：通用 URL（单客户端或快速临时接入）</h3>
+<ul><li>在控制台 <strong>「控制台与权限」</strong> 点击 <strong>「复制 Gemini MCP URL」</strong>，获取：<div class='sub-li'>```text</div><div class='sub-li'>https://&lt;你的域名&gt;/s/&lt;bearer_token&gt;/mcp</div><div class='sub-li'>```</div></li><li>接入后服务端会自动按来源网段（<code>/24</code>）或 <code>Mcp-Session-Id</code> 识别展示。</li></ul>
+<h3 id="setup-h14">方式 C：标准 MCP 客户端（支持 Bearer Header）</h3>
+<p>对于 Claude Desktop、Cursor、Antigravity 或自研脚本等支持自定义请求头的客户端，也可以使用标准路径 + Header 方式：</p>
+<ul><li><strong>URL</strong>：<code>https://&lt;你的域名&gt;/mcp</code>（或本地 <code>http://127.0.0.1:8767/mcp</code>）</li><li><strong>Header</strong>：<code>Authorization: Bearer &lt;bearer_token&gt;</code></li><li>可选通过 Query 参数指定名称：<code>https://&lt;你的域名&gt;/mcp?client=my-agent</code></li></ul>
+<hr/></article><article id="sec-security" class="wiki-sec" data-sec="security" data-title="03. 安全模型与纵深防御"><h1 id="security-h1">03. 安全模型与纵深防御</h1>
+<hr/>
+<h2 id="security-h2">1. 安全设计总览（7 层纵深防御）</h2>
+<p>将个人 Windows 主机开放给云端大模型，安全边界是不可妥协的第一红线。<code>WinControl_MCP</code> 从网络入口到系统调用设置了 <strong>7 层纵深防线</strong>：</p>
+<ol><li><strong>传输与鉴权防线</strong>：全链路 HTTPS（Cloudflare Tunnel），支持路径密钥 <code>/s/&lt;token&gt;/</code> 与 <code>Bearer</code> 恒定时间比对（<code>hmac.compare_digest</code>）。</li><li><strong>暴力破解自动封禁</strong>：同一源 IP（识别 <code>CF-Connecting-IP</code>）60 秒内鉴权失败达到 <strong>10 次</strong>，自动拉黑 <strong>600 秒（10 分钟）</strong> 返回 <code>429 Too Many Requests</code> 并记入 <code>audit.log</code>。</li><li><strong>路径沙箱与敏感文件黑名单</strong>：所有文件读写/搜索/传档工具强经 <code>_safe_path()</code> 校验，禁止越出 <code>allowed_roots</code>，<strong>物理屏蔽 <code>WinControl_MCP</code> 自身目录</strong>、以及 <code>.git-credentials</code>、<code>id_rsa</code>、<code>id_ed25519</code>、<code>id_ecdsa</code> 等凭据文件。</li><li><strong>四档动态权限模型（L0–L3）+ 临时租约</strong>：默认 <code>L1</code>，高危操作按需授予 15/30 分钟临时 L3 租约，到期自动回落。</li><li><strong>独立三态桌面遥控（Off / Observe / Control）</strong>：与文件/命令权限解耦，默认 <code>Off</code>，随时可从托盘一键急停。</li><li><strong>30 秒桌面置顶人工审批（带客户端归因）</strong>：越级操作触发系统蜂鸣并弹出置顶确认窗，明确显示 <strong>来源客户端 + 工具 + 操作细节</strong>，超时 30 秒自动拒绝。</li><li><strong>输出与日志全链路密钥脱敏</strong>：所有工具输出与 <code>server.log</code> 经过正则与字面量双重打码，自动替换为 <code>[REDACTED]</code>。</li></ol>
+<hr/>
+<h2 id="security-h3">2. 四档权限模型（L0 – L3，热生效）</h2>
+<p>在原生控制台「控制台与权限」页签或系统托盘右键菜单可随时切换，<strong>无需重启服务</strong>（<code>server.py</code> 基于 <code>config.json</code> 的 <code>mtime</code> 实时热重载）。</p>
+<div class="tbl-wrap"><table><thead><tr><th>档位</th><th>名称</th><th>文件读写 (<code>win_read</code>/<code>edit</code>/<code>write</code>)</th><th>命令执行 (<code>win_exec</code>)</th><th>Python 执行 (<code>win_run_python</code>)</th><th>ADB 写操作 (<code>win_adb</code>)</th><th>适用场景</th></tr></thead><tbody><tr><td><strong>L0</strong></td><td>仅只读</td><td>仅允许读；写/编辑需审批或拒绝</td><td>需桌面 30s 审批</td><td>需桌面 30s 审批</td><td>强制拦截</td><td>纯代码审查、只读文档分析、最高安全防护</td></tr><tr><td><strong>L1</strong></td><td>沙箱编辑 <em>(推荐默认)</em></td><td>允许在 <code>allowed_roots</code> 内读写编辑</td><td>纯只读白名单命令免审批直通；其余需 30s 审批</td><td>需桌面 30s 审批</td><td>需桌面 30s 审批</td><td>日常文档整理、代码修改、配合按次弹窗执行少量命令</td></tr><tr><td><strong>L2</strong></td><td>白名单工具</td><td>允许在 <code>allowed_roots</code> 内读写编辑</td><td>允许 <code>l2_allowlist</code> 中安全参数命令直通；遇 Shell 管道/重定向/危险参数触发审批</td><td>需桌面 30s 审批</td><td>若 <code>adb</code> 在白名单内允许（但 <code>su</code> 仍强制审批）</td><td>频繁运行 <code>git</code> / <code>rg</code> / <code>ffmpeg</code> / <code>adb</code> / <code>pytest</code> 等标准工具</td></tr><tr><td><strong>L3</strong></td><td>全能力</td><td>允许在 <code>allowed_roots</code> 内读写编辑</td><td>允许 PowerShell 命令（仍受毁灭性命令硬拦截）</td><td>允许直通</td><td>允许（仍拦截毁灭性设备命令）</td><td>深度开发调试；<strong>强烈建议通过“L3 临时 15分”租约替代常驻 L3</strong></td></tr></tbody></table></div>
+<h3 id="security-h4">临时租约机制（推荐工作流）</h3>
+<ul><li>保持常驻档位为 <strong>L1</strong>，遇到需要连续跑脚本或编译的任务时，点击 <strong>「L3 临时 15分」</strong>（或在弹窗审批时点 <strong>「允许并开 L3 15分钟」</strong>）。</li><li>租约期间界面与托盘实时倒计时，可随时点击 <strong>「结束租约」</strong> 立即收回；租约自然到期后毫秒级自动回落至原基础档位，杜绝忘记降权的风险。</li></ul>
+<hr/>
+<h2 id="security-h5">3. L2 命令参数守卫与绝对红线</h2>
+<p>即便处于 <strong>L2</strong> 或 <strong>L3</strong>，系统仍内置不可绕过的代码级安全护栏：</p>
+<ul><li><strong>毁灭性命令硬拦截（所有档位生效）</strong>：拦截磁盘格式化、系统关机重启、注册表破坏、清盘删除（如 <code>rm -rf /</code>、<code>Remove-Item -Recurse</code> 针对系统根路径）、编码混淆 PowerShell（<code>-EncodedCommand</code> / <code>-enc</code>）等高危模式。</li><li><strong>L2 精细参数守卫</strong>：</li><li>禁止 Shell 链式符与重定向（<code>|</code>, <code>&amp;</code>, <code>&amp;&amp;</code>, <code>||</code>, <code>;</code>, <code>&gt;</code>, <code>&lt;</code>, `<code> </code> `<code>, </code>$(`）绕过白名单；</li><li>对 <code>py</code> / <code>python</code> 禁止 <code>-c</code> 内联任意代码直通，对 <code>git</code> 拦截高危参数（如 <code>push --force</code>、修改远程凭据等），对 <code>adb</code> 拦截 <code>su</code> / <code>/system/bin/su</code> 提权和无限阻塞命令（如无 <code>-d</code> 的 <code>adb logcat</code>）；</li><li>命中以上规则时不会粗暴中断任务，而是自动降级为触发 <strong>30 秒桌面审批弹窗</strong>，交由你人工把关。</li></ul>
+<hr/>
+<h2 id="security-h6">4. 双轨桌面遥控三态防线</h2>
+<p>桌面 UI 遥控（<code>win_ui_inspect</code> / <code>win_ui_screen</code> / <code>win_ui_act</code>）拥有独立开关，与 L0–L3 叠加生效：</p>
+<div class="tbl-wrap"><table><thead><tr><th>模式</th><th>状态</th><th><code>win_ui_inspect</code> / <code>win_ui_screen</code></th><th><code>win_ui_act</code>（点击/输入/快捷键）</th></tr></thead><tbody><tr><td><strong>Off</strong> <em>(默认)</em></td><td>关闭</td><td>全部拦截</td><td>全部拦截</td></tr><tr><td><strong>Observe</strong></td><td>只读观察</td><td>允许查看窗口树与按需截图</td><td>每次动作均弹出 30s 桌面审批（弹窗前精确解析目标窗口/<code>element_id</code>）</td></tr><tr><td><strong>Control</strong></td><td>遥控租约</td><td>允许</td><td>租约期间免打断连贯执行；<strong>L0 档位下强制禁止一切 UI 输入</strong></td></tr></tbody></table></div>
+<p>此外，<code>desktop_remote.py</code> 内置<strong>受保护窗口/进程屏蔽清单</strong>，禁止远程操控密码管理器、系统 UAC、关键安全控制台及 WinControl 自身窗口，防止 AI 通过遥控给自己“点同意”提权！</p>
+<hr/>
+<h2 id="security-h7">5. 本机内部接口隔离（<code>/_internal/*</code>）</h2>
+<p>为支撑原生桌面端「活跃连接」实时监控，<code>server.py</code> 暴露了 <code>GET /_internal/clients</code> 与 <code>POST /_internal/clients/clear</code>，但施加了四重隔离锁：</p>
+<ol><li><strong>Peer IP 硬校验</strong>：TCP 对端必须严格是 <code>127.0.0.1</code> 或 <code>::1</code>。</li><li><strong>反代头零容忍</strong>：只要请求携带 <code>CF-Connecting-IP</code>、<code>CF-Ray</code>、<code>X-Forwarded-For</code>、<code>X-Real-IP</code> 中任意一个请求头，<strong>立即返回 <code>403 Forbidden</code></strong>（即使通过 Cloudflare Tunnel 并附带了正确的 Bearer Token 也绝对无法访问）。</li><li><strong>Bearer Token 校验</strong>：本机进程调用仍需携带 <code>Authorization: Bearer &lt;bearer_token&gt;</code>，缺失或错误返回 <code>401 Unauthorized</code>。</li><li><strong>日志静默</strong>：正常的本地 <code>200</code> 轮询由 <code>_AccessLogFilter</code> 过滤，不污染 <code>server.log</code>。</li></ol>
+<hr/>
+<h2 id="security-h8">6. 多客户端安全归因（v0.2.12 强化）</h2>
+<p>当你同时连接多个 Gemini Task 时：</p>
+<ul><li><strong>桌面审批弹窗</strong>：醒目展示 <code>来源客户端: [专属] &lt;任务名&gt;</code>（或网段标识），防止误批未知来源的提权请求。</li><li><strong>审计日志 (<code>audit.log</code>)</strong>：每条由 MCP 客户端触发的记录均自动携带 <code>[client_id]</code> 前缀（例如 <code>[2026-12-08 22:58:10] [named:android] win_adb | ...</code>），事后审计精准到具体 Task。</li></ul>
+<hr/></article><article id="sec-monitor" class="wiki-sec" data-sec="monitor" data-title="04. 多客户端连接监控"><h1 id="monitor-h1">04. 多客户端连接监控指南</h1>
+<hr/>
+<h2 id="monitor-h2">1. 为什么需要多客户端监控？</h2>
+<p>随着你在 Gemini Web 上同时运行多个并行 Task（例如一个负责文档整理、一个负责代码分析、一个负责 Android 设备调试），它们都会同时连接到同一台本地 <code>WinControl_MCP</code>。如果没有可视化监控，你很难回答三个问题：</p>
+<ol><li><strong>现在一共有几个 MCP 客户端连着我的电脑？</strong></li><li><strong>谁处于活跃态、谁正在执行耗时工具或后台脚本、谁已经空闲离线？</strong></li><li><strong>刚才弹出提权审批或修改文件的到底是哪一个 Task？</strong></li></ol>
+<p>从 <strong>v0.2.11</strong>（并在 <strong>v0.2.12</strong> 完成归因闭环）开始，<code>WinControl_MCP</code> 内置了完整的非侵入式多客户端追踪器与原生 GUI <strong>「活跃连接」</strong> 监控面板。</p>
+<hr/>
+<h2 id="monitor-h3">2. 三层客户端身份识别策略</h2>
+<p>因为 <code>server.py</code> 为兼容云端无状态多节点请求启用了 <code>stateless_http=True</code>，服务端通过以下<strong>三级优先级</strong>自动识别并归并客户端身份：</p>
+<div class="tbl-wrap"><table><thead><tr><th>优先级</th><th>识别维度</th><th>生成的 <code>client_id</code></th><th>显示名称示例</th><th>特点与适用场景</th></tr></thead><tbody><tr><td><strong>1 (最高)</strong></td><td><strong>专属命名 URL</strong>&lt;br/&gt;<code>/s/&lt;token&gt;/c/&lt;label&gt;/mcp</code> 或 <code>?client=&lt;label&gt;</code></td><td><code>named:&lt;label&gt;</code></td><td><code>[专属] android调试</code></td><td><strong>100% 精准隔离</strong>，不受出口 IP 切换或无状态重启影响；<strong>多于 2 个 Task 时强烈推荐</strong></td></tr><tr><td><strong>2</strong></td><td><strong>MCP 会话头</strong>&lt;br/&gt;<code>Mcp-Session-Id</code></td><td><code>sess:&lt;sid&gt;</code></td><td><code>GeminiTask [a1b2c3] (108.177.68.*)</code></td><td>若客户端保持持久 Session ID，即使落在同一 <code>/24</code> 网段也能自动区分</td></tr><tr><td><strong>3 (兜底)</strong></td><td><strong>零配置网段聚类</strong>&lt;br/&gt;源 IPv4 <code>/24</code>（或 IPv6 <code>/64</code>）+ <code>clientInfo</code>/UA</td><td><code>net:&lt;ip_group&gt;</code></td><td><code>MCP (108.177.68.*)</code></td><td><strong>老配置零改造即可生效</strong>；自动合并同一 Google 出口池内的轮换 IP（如 <code>.40/.45/.46</code>）</td></tr></tbody></table></div>
+<blockquote><strong>关键认知（同网段合并边界）</strong>：<br/>Google Cloud / Gemini 出口有时会给不同 Task 分配不同的 <code>/24</code> 出口池（例如 <code>108.177.68.*</code> 与 <code>192.178.10.*</code>），此时零配置也能天然拆分为两张卡片。但当接入第 3、第 4 个 Task 时，不同 Task 有概率命中同一个 <code>/24</code> 池。若它们共用通用 URL <code>/s/&lt;token&gt;/mcp</code> 且未携带持久 <code>Mcp-Session-Id</code>，会被归入同一张 <code>net:</code> 卡片。<br/><strong>最佳实践</strong>：保留现有 1–2 个 Task 不动即可；<strong>从第 3 个 Task 开始（或希望获得清晰中文命名与审计归因时），一律使用「生成专属连接 URL」</strong>！</blockquote>
+<hr/>
+<h2 id="monitor-h4">3. 四态生命周期状态机</h2>
+<p>服务端根据每个客户端的 <strong>在途工具调用 (<code>in_flight</code>)</strong>、<strong>关联后台任务 (<code>bg_tasks</code>)</strong>、<strong>活跃 SSE 连接数</strong> 与 <strong>最后活动时间 (<code>last_seen</code>)</strong> 实时计算状态，并按活跃度从高到低排序展示：</p>
+<div class="mermaid-box"><div class="code-hdr"><span>MERMAID 架构/流程图（在线 GitHub 自动渲染，离线以结构源码展示）</span><button class="copy-btn" onclick="copyCode(this)">复制</button></div><pre><code>stateDiagram-v2
+    [*] --&gt; executing: 发起 tools/call 或存在运行中的后台任务
+    [*] --&gt; active: 发起 initialize / tools/list / GET SSE
+    executing --&gt; active: 工具返回且无运行中后台任务
+    active --&gt; executing: 发起新的 tools/call
+    active --&gt; idle: 超过 120 秒无活动且无活跃 SSE
+    idle --&gt; active: 收到新的协议交互
+    idle --&gt; executing: 收到新的 tools/call
+    idle --&gt; offline: 超过 900 秒 (15 分钟) 无活动
+    offline --&gt; active: 客户端重新连接交互
+    offline --&gt; [*]: 手动点击“清理离线”或超过 50 条上限自动淘汰</code></pre></div>
+<div class="tbl-wrap"><table><thead><tr><th>状态</th><th>徽章颜色</th><th>判定条件</th><th>界面展示内容</th></tr></thead><tbody><tr><td><strong>执行中 (<code>executing</code>)</strong></td><td>亮蓝 <code>#38bdf8</code></td><td>正在执行同步工具调用 <strong>或</strong> 存在尚未退出的 <code>win_exec</code>/<code>win_run_python</code> 后台任务</td><td>高亮框实时显示 <code>▶ 正在执行: &lt;tool&gt;(&lt;脱敏参数摘要&gt;) · Xs</code> 及关联 <code>⚙ 后台任务 t_xxxx (PID ...)</code></td></tr><tr><td><strong>活跃 (<code>active</code>)</strong></td><td>翠绿 <code>#22c55e</code></td><td>最近 120 秒内有交互，或保持 <code>GET /mcp</code> SSE 长连接</td><td>显示最近一次工具调用结果（<code>✓</code> 成功 / <code>✗</code> 拦截或报错）、参数摘要与耗时（ms）</td></tr><tr><td><strong>空闲 (<code>idle</code>)</strong></td><td>琥珀 <code>#f59e0b</code></td><td>120 秒 ~ 15 分钟内无新请求</td><td>显示距离上次活动的相对时间与历史调用统计</td></tr><tr><td><strong>离线 (<code>offline</code>)</strong></td><td>灰蓝 <code>#64748b</code></td><td>超过 15 分钟无活动（最多保留 50 个历史客户端，可一键清理）</td><td>保留最后一次活动记录供回溯</td></tr></tbody></table></div>
+<hr/>
+<h2 id="monitor-h5">4. 在原生客户端中使用监控面板</h2>
+<ol><li><strong>全局状态条快捷入口</strong>：<div class='sub-li'>• 窗口顶部状态栏新增可点击胶囊按钮（如 <strong><code>连接: 2 活跃 · 1 执行中</code></strong>），任意页签下点击即可一键跳转到 <strong>「活跃连接」</strong> 页签。</div><div class='sub-li'>• 鼠标悬停系统托盘图标时，Tooltip 也会同步展示 <code>| 连接:N(M执行中)</code>，无需打开窗口即可掌握全局动态。</div></li><li><strong>自适应低耗刷新</strong>：<div class='sub-li'>• 停留在 <strong>「活跃连接」</strong> 页签时：每 <strong>1.5 秒</strong> 自动刷新（卡片采用内容签名 Diff，无变化时不重建 UI 控件，杜绝闪烁与 CPU 飙升）。</div><div class='sub-li'>• 切换到其他页签时：每 <strong>4 秒</strong> 刷新。</div><div class='sub-li'>• 最小化隐藏到托盘时：自动降频至每 <strong>12 秒</strong> 刷新。</div></li><li><strong>一键生成专属 URL</strong>：<div class='sub-li'>• 点击「活跃连接」右上角 <strong>「生成专属连接 URL」</strong> → 输入名称 → 自动按 <code>config.json</code> 中的 <code>public_url</code> 与 <code>bearer_token</code> 拼接 <code>/s/&lt;token&gt;/c/&lt;label&gt;/mcp</code> 并复制到剪贴板。</div></li><li><strong>清理离线记录</strong>：<div class='sub-li'>• 点击 <strong>「清理离线」</strong> 调用本机 <code>POST /_internal/clients/clear</code>，安全移除所有超过 15 分钟无活动且无运行中后台任务的离线卡片（不会影响任何活跃或执行中的连接）。</div></li></ol>
+<hr/>
+<h2 id="monitor-h6">5. 已知边界与设计取舍</h2>
+<ul><li><strong>纯内存状态（重启清零）</strong>：客户端追踪表 <code>_CLIENTS</code> 驻留在 <code>server.py</code> 内存中，服务重启后卡片列表会重置为空，待下次请求到来自动重新出现；持久化历史记录请查阅 <code>audit.log</code>。</li><li><strong>超大请求体保护</strong>：为防止大文件写入（<code>win_write</code>）占用过多内存，ASGI 请求体解析上限设为 <strong>4 MB</strong>；超过 4 MB 的 POST 请求会直接透传给 FastMCP 不中断业务，仅跳过参数摘要提取。</li><li><strong>工具结果成功/失败判定 (<code>✓</code> / <code>✗</code>)</strong>：v0.2.12 已支持解析 JSON-RPC 响应体前 4 KB，即使 HTTP 返回 <code>200</code>，只要响应包含 JSON-RPC <code>error</code>、<code>isError: true</code> 或以 <code>Blocked</code> / <code>Error:</code> / <code>Refused:</code> 开头的工具文本，都会准确标记为 <code>✗</code>。</li></ul>
+<hr/></article><article id="sec-tools" class="wiki-sec" data-sec="tools" data-title="05. MCP 工具参考手册"><h1 id="tools-h1">05. MCP 工具参考手册</h1>
+<hr/>
+<p><code>WinControl_MCP</code> 共暴露 <strong>17 个精心设计的 MCP 工具</strong>，围绕 <strong>低 Token 消耗</strong>、<strong>安全可控</strong> 与 <strong>高信噪比输出</strong> 优化。以下按功能域逐一列出完整签名、权限门槛与推荐用法。</p>
+<hr/>
+<h2 id="tools-h2">一、工作区浏览、搜索与读取（只读类 · L0 起可用）</h2>
+<h3 id="tools-h3">1. <code>win_list</code></h3>
+<p>列出目录结构（支持自动折叠超过 25 个文件的叶子目录，防止撑爆模型上下文）。</p>
+<ul><li><strong>参数</strong>：<code>path=&quot;.&quot;</code>, <code>depth=1</code> (1–4), <code>dirs_only=False</code>, <code>pattern=&quot;&quot;</code>, <code>sort_by=&quot;mtime&quot;</code> (<code>&quot;mtime&quot;</code> | <code>&quot;name&quot;</code>), <code>limit=60</code> (1–150)</li><li><strong>推荐用法</strong>：新任务启动时先调 <code>win_list(depth=1)</code> 快速摸清目录结构。</li></ul>
+<h3 id="tools-h4">2. <code>win_search</code></h3>
+<p>在工作区内搜索关键字或正则表达式（优先调用内置 <code>bin/rg.exe</code>，缺失时回退 Python；自动跳过二进制文件与忽略目录，每文件最多 3 条，结果自动脱敏）。</p>
+<ul><li><strong>参数</strong>：<code>query</code>, <code>path=&quot;.&quot;</code>, <code>glob=&quot;&quot;</code>, <code>case_sensitive=True</code>, <code>regex=False</code>, <code>max_results=25</code> (1–50)</li></ul>
+<h3 id="tools-h5">3. <code>win_outline</code></h3>
+<p>提取文件体积、行数/页数与结构大纲，支持 <code>.py</code> (AST 类/函数行号)、<code>.md</code> (标题)、<code>.ps1/.js/.ts/.jsx/.tsx</code> (函数/类)、<code>.json</code> (顶层键)、<code>.pdf</code> (每页首行)、<code>.docx</code> (标题段落)、<code>.xlsx</code> (工作表行列数)。</p>
+<ul><li><strong>参数</strong>：<code>path</code></li><li><strong>推荐用法</strong>：阅读超过 100 行的代码或长文档前，先调 <code>win_outline</code> 定位精确行号，再按需切片读取。</li></ul>
+<h3 id="tools-h6">4. <code>win_read</code></h3>
+<p>分页/切片读取文本、Office 文档、PDF 或 <code>.zip</code> 诊断包（单次输出受 <code>max_output_chars</code> 上限保护）。</p>
+<ul><li><strong>参数</strong>：<code>path</code>, <code>start_line=1</code>, <code>end_line=100</code> (单次最多 250 行), <code>page_start=1</code>, <code>page_end=3</code> (PDF 最多 10 页), <code>archive_entry=&quot;&quot;</code></li><li><strong><code>.zip</code> 专属能力</strong>：</li><li>不传 <code>archive_entry</code>：列出压缩包内最多 200 个文件清单及体积；</li><li>传入 <code>archive_entry=&quot;logs/app.log&quot;</code>：流式解压读取包内文本日志（带 10 MB 压缩炸弹防线），支持 <code>start_line</code>/<code>end_line</code>。</li></ul>
+<h3 id="tools-h7">5. <code>win_read_batch</code></h3>
+<p>一次调用批量读取最多 <strong>8 个文件片段</strong>，大幅减少往返 RTT（总输出预算 12,000 字符）。</p>
+<ul><li><strong>参数</strong>：<code>items=[{&quot;path&quot;: &quot;a.py&quot;, &quot;start_line&quot;: 1, &quot;end_line&quot;: 60}, ...]</code></li></ul>
+<h3 id="tools-h8">6. <code>win_read_image</code></h3>
+<p>读取工作区本地图片（<code>.png/.jpg/.jpeg/.webp/.bmp/.gif</code>），支持像素区域裁剪与高质量缩放压缩，直接返回多模态 <code>ImageContent</code>。</p>
+<ul><li><strong>参数</strong>：<code>path</code>, <code>max_width=1280</code> (200–1920), <code>quality=75</code> (40–92), <code>fmt=&quot;jpeg&quot;</code> (<code>&quot;jpeg&quot;</code> | <code>&quot;png&quot;</code>), <code>crop=&quot;&quot;</code> (<code>&quot;x1,y1,x2,y2&quot;</code>)</li><li><strong>推荐用法</strong>：先低分辨率看全图，需要辨认局部小字时再用 <code>crop=&quot;x1,y1,x2,y2&quot;</code> 放大局部细节。</li></ul>
+<h3 id="tools-h9">7. <code>win_create_transfer_url</code></h3>
+<p>为工作区文件生成带有效期的 <strong>HMAC-SHA256 签名下载 URL</strong>（供下载 PDF、大图、压缩包等二进制文件）。</p>
+<ul><li><strong>参数</strong>：<code>path</code>, <code>ttl_sec=300</code> (30–3600)</li><li><strong>返回</strong>：<code>url=&lt;public_url&gt;/transfer?token=...</code>、<code>expires_in</code>、<code>size</code></li></ul>
+<hr/>
+<h2 id="tools-h10">二、工作区写入与局部编辑（写入类 · L1 起直通，L0 需审批）</h2>
+<h3 id="tools-h11">8. <code>win_edit</code></h3>
+<p>精确文本替换，支持<strong>单处替换</strong>或<strong>原子多段替换（<code>edits</code>）</strong>；原子模式下若任一 hunk 匹配失败或有歧义，则 0 修改回滚，绝不破坏文件。</p>
+<ul><li><strong>参数</strong>：<code>path</code>, <code>target=&quot;&quot;</code>, <code>replacement=&quot;&quot;</code>, <code>replace_all=False</code>, <code>edits=[{&quot;target&quot;: &quot;...&quot;, &quot;replacement&quot;: &quot;...&quot;}]</code></li></ul>
+<h3 id="tools-h12">9. <code>win_write</code></h3>
+<p>创建、覆盖或追加 UTF-8 文件（已存在文件默认拒绝覆盖，需显式传 <code>overwrite=True</code> 或 <code>append=True</code>）。</p>
+<ul><li><strong>参数</strong>：<code>path</code>, <code>content</code>, <code>overwrite=False</code>, <code>append=False</code></li></ul>
+<hr/>
+<h2 id="tools-h13">三、命令、脚本与系统观测</h2>
+<h3 id="tools-h14">10. <code>win_exec</code></h3>
+<p>执行受控命令（强制 UTF-8 编码、清洗 ANSI 色彩与进度条 <code>\r</code> 噪音、自动密钥脱敏；超过同步等待时间自动转入后台任务）。</p>
+<ul><li><strong>参数</strong>：<code>command</code>, <code>cwd=&quot;.&quot;</code>, <code>timeout_sec=20</code> (1–<code>max_sync_timeout_sec</code>)</li><li><strong>权限</strong>：L1 自动放行纯只读白名单命令；L2 放行 <code>l2_allowlist</code> 安全命令；其余触发 30s 桌面审批；L3 直通（毁灭性命令始终拦截）。</li></ul>
+<h3 id="tools-h15">11. <code>win_run_python</code></h3>
+<p>执行多行 Python 3 脚本（自动写入 <code>.logs/_py_*.py</code> 执行并在结束后清理，彻底规避 PowerShell 引号转义地狱；超时自动转后台）。</p>
+<ul><li><strong>参数</strong>：<code>code</code>, <code>cwd=&quot;.&quot;</code>, <code>timeout_sec=20</code></li><li><strong>权限</strong>：L3 直通；L0/L1/L2 触发 30s 桌面审批。</li></ul>
+<h3 id="tools-h16">12. <code>win_task_status</code></h3>
+<p>管理由 <code>win_exec</code> / <code>win_run_python</code> 转入后台的异步任务。</p>
+<ul><li><strong>参数</strong>：<code>task_id=&quot;&quot;</code>, <code>action=&quot;list&quot;</code> (<code>&quot;list&quot;</code> | <code>&quot;status&quot;</code> | <code>&quot;kill&quot;</code>), <code>tail_lines=50</code> (5–200)</li><li><strong>权限</strong>：<code>list</code>/<code>status</code> 只读；<code>kill</code> 需 L2 及以上档位（会调用 <code>taskkill /PID &lt;pid&gt; /T /F</code> 终止整棵进程树）。</li></ul>
+<h3 id="tools-h17">13. <code>win_sysinfo</code></h3>
+<p>快速获取主机 CPU、内存、各磁盘剩余空间、按内存排序的 Top 进程（支持名称过滤）以及可选的监听 TCP 端口列表，同时回报当前权限档位、<code>rg</code> 与 <code>adb</code> 可用状态。</p>
+<ul><li><strong>参数</strong>：<code>include_ports=False</code>, <code>process_filter=&quot;&quot;</code></li></ul>
+<hr/>
+<h2 id="tools-h18">四、双轨桌面遥控（独立受 <code>ui_remote_mode</code> 控制）</h2>
+<h3 id="tools-h19">14. <code>win_ui_inspect</code></h3>
+<p>低 Token 首选桌面探测工具：枚举可见窗口列表，或抓取指定窗口的 UIAutomation (UIA) 控件树并分配短期元素 ID（<code>e1</code>, <code>e2</code>, ...）及支持的后台 Pattern（<code>invoke</code>/<code>toggle</code>/<code>value</code> 等）。</p>
+<ul><li><strong>参数</strong>：<code>mode=&quot;windows&quot;</code> (<code>&quot;windows&quot;</code> | <code>&quot;tree&quot;</code>), <code>hwnd=0</code>, <code>title_contains=&quot;&quot;</code>, <code>max_depth=3</code>, <code>limit=60</code></li><li><strong>权限</strong>：需 <code>Observe</code> 或 <code>Control</code>。</li></ul>
+<h3 id="tools-h20">15. <code>win_ui_screen</code></h3>
+<p>按需截取桌面或指定窗口图像（<code>auto</code> 模式下优先尝试后台 <code>PrintWindow</code>，若黑屏自动回退前台区域截图），返回坐标元信息 + <code>capture_id</code> + 压缩图像 <code>ImageContent</code>。</p>
+<ul><li><strong>参数</strong>：<code>hwnd=0</code>, <code>title_contains=&quot;&quot;</code>, <code>max_width=1280</code>, <code>quality=75</code>, <code>fmt=&quot;jpeg&quot;</code>, <code>save_path=&quot;&quot;</code>, <code>capture_mode=&quot;auto&quot;</code></li><li><strong>权限</strong>：需 <code>Observe</code> 或 <code>Control</code>。</li></ul>
+<h3 id="tools-h21">16. <code>win_ui_act</code></h3>
+<p>执行桌面 UI 动作。在 <code>mode=&quot;auto&quot;</code> 或 <code>&quot;background&quot;</code> 下优先通过 UIA Pattern 或 <code>PostMessageW</code> 静默操作目标窗口，<strong>不抢占用户鼠标与焦点</strong>；仅在必要时回退前台 <code>SendInput</code>。</p>
+<ul><li><strong>参数</strong>：</li><li><code>action</code>：<code>focus</code> | <code>click</code> | <code>double_click</code> | <code>right_click</code> | <code>move</code> | <code>scroll</code> | <code>type</code> | <code>set_value</code> | <code>uia_invoke</code> | <code>hotkey</code></li><li>定位：<code>hwnd</code>, <code>title_contains</code>, <code>element_id</code> (推荐), <code>uia_name</code>, 或坐标 <code>x</code>, <code>y</code> + <code>coord_space</code> (<code>&quot;screen&quot;</code> | <code>&quot;image&quot;</code> | <code>&quot;norm1000&quot;</code>) + <code>capture_id</code></li><li>行为：<code>mode=&quot;auto&quot;</code> (<code>&quot;auto&quot;</code> | <code>&quot;background&quot;</code> | <code>&quot;foreground&quot;</code>), <code>intent=&quot;&quot;</code> (审计意图说明), <code>text=&quot;&quot;</code>, <code>keys=&quot;&quot;</code>, <code>delta=0</code></li><li><strong>权限</strong>：<code>Observe</code> 每次触发 30s 审批弹窗；<code>Control</code> 租约期间直通；L0 强制禁止。</li></ul>
+<hr/>
+<h2 id="tools-h22">五、Android ADB 桥接</h2>
+<h3 id="tools-h23">17. <code>win_adb</code></h3>
+<p>安全封装的 Android 设备调试桥，分为<strong>只读动作</strong>与<strong>受控动作</strong>：</p>
+<ul><li><strong>只读动作（L0 起直通）</strong>：</li><li><code>devices</code>：列出已连接设备（<code>-l</code>）</li><li><code>logcat</code>：导出最近日志（自动强制 <code>-d</code>，禁止 <code>-c</code> 清空日志）</li><li><code>dumpsys</code> / <code>getprop</code>：读取系统服务状态与属性</li><li><code>ui_tree</code>：通过 <code>uiautomator dump</code> 提取精简 XML 控件树与中心坐标</li><li><code>screen</code>：截取手机屏幕并压缩返回 <code>ImageContent</code>（可选 <code>local_path</code> 落盘）</li><li><strong>受控动作（L0 禁止；L1 需审批；L2 需 <code>adb</code> 在白名单且拦截 <code>su</code>；L3 直通）</strong>：</li><li><code>tap</code>、<code>swipe</code>、<code>keyevent</code>、<code>text</code>：模拟触控与输入</li><li><code>pull</code> / <code>push</code> / <code>install</code>：在受控 <code>allowed_roots</code> 与设备间传输文件或安装 APK</li><li><code>shell</code>：执行受控设备命令（硬拦截 <code>rm -rf /</code>、<code>dd</code> 写分区、<code>reboot bootloader</code> 等毁灭命令）</li><li><strong>参数</strong>：<code>action</code>, <code>serial=&quot;&quot;</code>, <code>args=&quot;&quot;</code>, <code>local_path=&quot;&quot;</code>, <code>remote_path=&quot;&quot;</code>, <code>max_width=1080</code>, <code>quality=75</code>, <code>timeout_sec=20</code></li></ul>
+<hr/></article><article id="sec-ops" class="wiki-sec" data-sec="ops" data-title="06. 日常运维、日志与 FAQ"><h1 id="ops-h1">06. 日常运维、日志与排障 FAQ</h1>
+<hr/>
+<h2 id="ops-h2">1. 原生托盘控制台功能速览</h2>
+<p>双击 <code>WinControl MCP 控制台.lnk</code> 或托盘图标打开主窗口，界面包含顶部服务动作栏、实时状态条与 <strong>4 个核心页签</strong>：</p>
+<div class="tbl-wrap"><table><thead><tr><th>页签</th><th>核心能力</th></tr></thead><tbody><tr><td><strong>控制台与权限</strong></td><td>切换 <code>L0–L3</code> 权限档位、开启/急停「L3 临时 15分」、切换桌面遥控 <code>Off/Observe/Control</code> 与「遥控 15分」、开关 30s 桌面审批弹窗、一键复制通用 MCP URL 与打开工作区</td></tr><tr><td><strong>活跃连接</strong></td><td>实时监控所有已连接的 MCP 客户端状态与正在执行的工具/后台任务、生成专属命名 URL（<code>/s/&lt;token&gt;/c/&lt;label&gt;/mcp</code>）、清理离线记录</td></tr><tr><td><strong>连接与安全设置</strong></td><td>编辑 <code>public_url</code>、显隐/复制/轮换 <code>bearer_token</code>、配置 <code>cloudflare_tunnel_token</code>、可视化增删 <code>allowed_roots</code>、调整同步超时、勾选 L2 白名单工具与指定 <code>adb.exe</code> 路径（智能区分「热生效」与「需重启」项）</td></tr><tr><td><strong>实时日志</strong></td><td>一键切换查看 <strong>审计日志 (<code>audit.log</code>)</strong>、<strong>服务日志 (<code>.logs/server.log</code>)</strong> 与 <strong>隧道日志 (<code>.logs/cloudflared.log</code>)</strong>，采用 O(1) 尾部 64 KB 读取，永不卡顿界面</td></tr></tbody></table></div>
+<h3 id="ops-h3">系统托盘图标颜色语义</h3>
+<div class="tbl-wrap"><table><thead><tr><th>图标右下角圆点</th><th>含义</th></tr></thead><tbody><tr><td>红色 <code>#ef4444</code></td><td>本地 MCP 服务（8767）离线</td></tr><tr><td>琥珀 <code>#f59e0b</code></td><td>MCP 本地在线，但 <code>cloudflared</code> 公网隧道未连接</td></tr><tr><td>紫色 <code>#a855f7</code></td><td>桌面遥控处于 <code>Control</code> 激活租约中（高醒目提示）</td></tr><tr><td>天蓝 <code>#38bdf8</code></td><td>服务与隧道均正常，当前处于安全档位 <code>L0</code> 或 <code>L1</code></td></tr><tr><td>翠绿 <code>#22c55e</code></td><td>服务与隧道均正常，当前处于 <code>L2</code> 或 <code>L3</code> 高效模式</td></tr></tbody></table></div>
+<hr/>
+<h2 id="ops-h4">2. 日志体系与磁盘保护</h2>
+<div class="tbl-wrap"><table><thead><tr><th>日志文件</th><th>路径</th><th>轮转策略</th><th>说明</th></tr></thead><tbody><tr><td><strong>审计日志</strong></td><td><code>audit.log</code></td><td>自动按大小/会话维护</td><td>记录每次工具调用、客户端归因 <code>[client_id]</code>、审批请求/决策、速率封禁事件</td></tr><tr><td><strong>服务日志</strong></td><td><code>.logs/server.log</code></td><td><code>RotatingFileHandler</code> 单文件 <strong>5 MB</strong>，保留 1 份备份 (<code>.1</code>)</td><td>记录服务启动参数、HTTP 访问（自动过滤 <code>/health</code> 与 <code>/_internal/clients</code> 200 轮询噪音）、异常堆栈；<strong>强制经过 <code>_RedactingFormatter</code> 脱敏</strong></td></tr><tr><td><strong>隧道日志</strong></td><td><code>.logs/cloudflared.log</code></td><td>启动时超过 <strong>5 MB</strong> 自动归档为 <code>.1</code></td><td>记录 Cloudflare HTTP/2 边缘连接注册、断线重连信息（GUI 自动精简格式化 JSON 日志）</td></tr><tr><td><strong>后台任务日志</strong></td><td><code>.logs/t_*.log</code></td><td>服务启动时自动清理过期日志</td><td>保存 <code>win_exec</code> / <code>win_run_python</code> 异步任务的标准输出</td></tr></tbody></table></div>
+<hr/>
+<h2 id="ops-h5">3. 开机自启与隧道自愈机制</h2>
+<ul><li><strong>开机 DNS 就绪探测 (<code>start-all.ps1</code>)</strong>：Windows 刚登录桌面时网络与 DNS 往往尚未就绪，<code>start-all.ps1</code> 在拉起 <code>cloudflared.exe</code> 前会循环解析 <code>_v2-origintunneld._tcp.argotunnel.com</code> 的 SRV 记录（首轮最多等待 90 秒，支持 5 次指数退避重试），彻底消除开机冷启动断隧道问题。</li><li><strong>托盘 60 秒限频自愈 (<code>tray_app.py</code>)</strong>：若检测到本地 MCP 在线、已配置 <code>cloudflare_tunnel_token</code>、用户未手动点击「停止全部」而 <code>cloudflared.exe</code> 意外退出，托盘会自动调用 <code>start-all.ps1</code> 重新拉起隧道（每 60 秒最多触发一次）。</li><li><strong>Explorer 重启 / 休眠唤醒托盘自愈</strong>：后台监测 <code>explorer.exe</code> PID 变化与系统休眠时间跳跃，自动重建系统托盘图标防止托盘“隐身”。</li></ul>
+<hr/>
+<h2 id="ops-h6">4. 高频排障 FAQ</h2>
+<h3 id="ops-h7">Q1：点击“生成专属连接 URL”或“复制 Gemini MCP URL”后在 Gemini 连不上？</h3>
+<ol><li>检查 <code>status.ps1</code> 或控制台状态栏，确认 <strong>MCP (8767)</strong> 与 <strong>隧道</strong> 均为绿色在线。</li><li>确认 <code>config.json</code> 中的 <code>public_url</code> 填写正确（例如 <code>https://your-host.example.com</code>，不带尾部斜杠），且与 Cloudflare Zero Trust 中绑定的 Public Hostname 一致。</li><li>若刚刚修改或轮换了 <code>bearer_token</code>，必须点击 <strong>「保存并重启」</strong> 让 <code>server.py</code> 加载新密钥，并在 Gemini 侧同步更新 URL。</li></ol>
+<h3 id="ops-h8">Q2：用 Python 脚本测试公网 <code>/health</code> 返回 <code>403 Forbidden</code>，但浏览器能打开？</h3>
+<ul><li>这是 Cloudflare <strong>Bot Fight Mode</strong> 拦截了 Python <code>urllib</code> 默认的 <code>Python-urllib/3.x</code> User-Agent。为测试脚本加上常规 <code>User-Agent</code> Header 即可通过；Gemini Web 官方请求不受影响。</li></ul>
+<h3 id="ops-h9">Q3：为什么「活跃连接」页看不到已连接的 2 个 Gemini Task？</h3>
+<ul><li><code>WinControl_MCP</code> 采用无状态 HTTP，且追踪表驻留内存：</li><li>若刚刚重启过 <code>server.py</code>，需要等 Gemini Task 发起<strong>下一次</strong>工具调用或心跳后才会重新出现在面板中。</li><li>若两个 Task 恰好落在同一 Google <code>/24</code> 网段且共用通用 URL，它们会合并在一张卡片下；请为新 Task 生成 <strong>专属连接 URL</strong> 即可彻底拆分。</li></ul>
+<h3 id="ops-h10">Q4：服务日志页为空白或提示看不到日志？</h3>
+<ul><li>检查是否运行在 v0.2.10+ 版本（早期版本在 <code>pythonw.exe</code> 下存在无标准流导致日志静默的问题，已在 v0.2.10 修复）。点击「实时日志 → 打开目录」查看 <code>.logs/server.log</code> 是否存在及更新时间。</li></ul>
+<h3 id="ops-h11">Q5：Gemini 执行命令或点击桌面被 <code>Blocked</code>？</h3>
+<ul><li>查看返回的拦截提示：</li><li><code>Blocked (profile L0/L1/L2)</code>：当前权限档位不允许自动直通且审批未通过/已关闭，请在控制台临时开启 <strong>「L3 临时 15分」</strong> 或确认 30s 桌面审批弹窗。</li><li><code>Blocked: UI Remote is OFF</code>：桌面遥控默认关闭，请切至 <code>Observe</code> 或开启 <strong>「遥控 15分」</strong>。</li><li><code>Path outside allowed workspace roots</code>：目标路径不在 <code>allowed_roots</code> 白名单中，请在「连接与安全设置」点击 <strong>「+ 浏览添加」</strong> 并「保存并重启」。</li></ul>
+<h3 id="ops-h12">Q6：如何运行全链路自检验证？</h3>
+<p>在项目根目录执行 18 项端到端回归测试（测试会自动备份并还原你的 <code>config.json</code>）：</p>
+<div class="code-box"><div class="code-hdr"><span>POWERSHELL</span><button class="copy-btn" onclick="copyCode(this)">复制</button></div><pre><code>.\.venv\Scripts\python.exe .\test_mcp_smoke.py</code></pre></div>
+<p>看到全部 <code>[PASS]</code> 且退出码为 <code>0</code> 即表示所有核心工具、安全边界与多客户端追踪功能均健康可用。</p>
+<hr/></article>
+    <div class="footer-bar">
+      <span>WinControl_MCP 官方离线手册 · 零外链纯本地渲染</span>
+      <span>由 scripts/build_wiki_html.py 从 docs/*.md 自动构建</span>
+    </div>
+  </main>
+<script>
+  function openSec(secId, anchorId) {
+    document.querySelectorAll('.wiki-sec').forEach(el => el.classList.toggle('active', el.dataset.sec === secId));
+    document.querySelectorAll('.nav-btn').forEach(el => el.classList.toggle('active', el.dataset.sec === secId));
+    if (anchorId) {
+      setTimeout(() => {
+        const t = document.getElementById(anchorId);
+        if (t) t.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 30);
+    } else {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest('a[data-nav]');
+    if (a) {
+      e.preventDefault();
+      openSec(a.dataset.nav);
+    }
+  });
+  function copyCode(btn) {
+    const code = btn.closest('.code-box, .mermaid-box').querySelector('pre code').innerText;
+    navigator.clipboard.writeText(code).then(() => {
+      const old = btn.textContent;
+      btn.textContent = '已复制';
+      setTimeout(() => btn.textContent = old, 1200);
+    });
+  }
+  function runSearch(val) {
+    const box = document.getElementById('search-res');
+    const kw = (val || '').trim().toLowerCase();
+    if (!kw) {
+      box.classList.remove('show');
+      box.innerHTML = '';
+      return;
+    }
+    const hits = [];
+    document.querySelectorAll('.wiki-sec').forEach(sec => {
+      const secId = sec.dataset.sec;
+      const title = sec.dataset.title;
+      const nodes = sec.querySelectorAll('h2, h3, p, li, td');
+      for (const n of nodes) {
+        const txt = (n.innerText || '').trim();
+        if (txt.toLowerCase().includes(kw)) {
+          const snippet = txt.length > 110 ? txt.slice(0, 110) + '...' : txt;
+          hits.push({ secId, title, snippet, id: n.id || '' });
+          if (hits.filter(h => h.secId === secId).length >= 3) break;
+        }
+      }
+    });
+    if (!hits.length) {
+      box.innerHTML = '未找到匹配 <strong>' + kw.replace(/</g, '&lt;') + '</strong> 的内容。';
+    } else {
+      box.innerHTML = '<div style="margin-bottom:6px;color:#94a3b8;">找到 ' + hits.length + ' 条匹配结果：</div>' +
+        hits.map(h => `<a class="hit-item" href="#sec-${h.secId}" onclick="openSec('${h.secId}', '${h.id}'); return false;">[${h.title}] ${h.snippet.replace(/</g, '&lt;')}</a>`).join('');
+    }
+    box.classList.add('show');
+  }
+</script>
+</body>
+</html>

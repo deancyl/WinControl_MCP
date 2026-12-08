@@ -12,6 +12,6 @@ try {
 }
 
 Get-CimInstance Win32_Process | Where-Object {
-    ($_.Name -match "python" -and $_.CommandLine -like "*WinControl_MCP*server.py*") -or
+    ($_.Name -match "python" -and $_.CommandLine -like "*WinControl_MCP*" -and $_.CommandLine -match "(server|tray_app)\.py") -or
     ($_.Name -eq "cloudflared.exe" -and $_.CommandLine -like "*WinControl_MCP*")
 } | Select-Object ProcessId, Name, CommandLine | Format-Table -AutoSize

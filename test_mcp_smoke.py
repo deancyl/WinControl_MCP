@@ -495,7 +495,7 @@ def main() -> int:
                         "jsonrpc": "2.0",
                         "id": 103,
                         "method": "tools/call",
-                        "params": {"name": "win_run_python", "arguments": {"code": "import time; time.sleep(1.2); print('done')", "wait_sec": 5}},
+                        "params": {"name": "win_run_python", "arguments": {"code": "import time; time.sleep(1.2); print('done')", "timeout_sec": 5}},
                     },
                 )
             except Exception as ex:
@@ -523,13 +523,21 @@ def main() -> int:
         cids = {c["client_id"] for c in snap2["clients"]}
         assert "named:gemini-alpha" in cids and "named:gemini-beta" in cids, cids
         alpha2 = next(c for c in snap2["clients"] if c["client_id"] == "named:gemini-alpha")
-        assert alpha2["status"] == "active" and alpha2["last_tool"] == "win_run_python" and alpha2["tool_calls"] >= 1, alpha2
+        assert alpha2["status"] == "active" and alpha2["last_tool"] == "win_run_python" and alpha2["tool_calls"] >= 1 and alpha2["last_ok"] is True, alpha2
+
+        # 18d. Verify tool-level Blocked/Error sets last_ok=False even on HTTP 200
+        _post_named("gemini-beta", {"jsonrpc": "2.0", "id": 104, "method": "tools/call", "params": {"name": "win_read", "arguments": {"path": "C:/Windows/win.ini"}}})
+        req_i3 = urllib.request.Request(f"{URL}/_internal/clients", headers={"Authorization": f"Bearer {TOKEN}"}, method="GET")
+        with OPENER.open(req_i3, timeout=5) as r:
+            snap3 = json.loads(r.read().decode("utf-8"))
+        beta3 = next(c for c in snap3["clients"] if c["client_id"] == "named:gemini-beta")
+        assert beta3["last_tool"] == "win_read" and beta3["last_ok"] is False, beta3
 
         req_clr = urllib.request.Request(f"{URL}/_internal/clients/clear", data=b"", headers={"Authorization": f"Bearer {TOKEN}"}, method="POST")
         with OPENER.open(req_clr, timeout=5) as r:
             clr_res = json.loads(r.read().decode("utf-8"))
         assert clr_res.get("ok") is True, clr_res
-        print(f"[PASS] v0.2.11 multi-client tracker, named URLs, /_internal/clients 403/401 & executing state verified (clients={len(snap2['clients'])})")
+        print(f"[PASS] v0.2.12 multi-client tracker, named URLs, /_internal/clients 403/401, executing & error-ok detection verified (clients={len(snap3['clients'])})")
     finally:
         CFG["security_profile"] = orig_prof4
         CFG["read_only_mode"] = orig_ro4
