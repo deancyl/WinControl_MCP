@@ -34,27 +34,16 @@ AUDIT_LOG = BASE_DIR / "audit.log"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 APPROVAL_DIR.mkdir(parents=True, exist_ok=True)
 
-# Redirect None stdout/stderr under pythonw.exe BEFORE importing mcp/uvicorn so StreamHandler never binds None
+# Redirect None stdout/stderr under pythonw.exe BEFORE importing mcp/uvicorn so StreamHandler never binds None.
+# Use os.devnull so we never hold a second open Windows handle on server.log that blocks RotatingFileHandler rollover.
 if sys.stdout is None or sys.stderr is None:
-    _srv_log = (LOG_DIR / "server.log").open("a", encoding="utf-8", buffering=1)
+    _null_stream = open(os.devnull, "w", encoding="utf-8")
     if sys.stdout is None:
-        sys.stdout = _srv_log
+        sys.stdout = _null_stream
     if sys.stderr is None:
-        sys.stderr = _srv_log
+        sys.stderr = _null_stream
 
-logging.basicConfig(
-    level=logging.WARNING,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        RotatingFileHandler(
-            LOG_DIR / "server.log",
-            maxBytes=5 * 1024 * 1024,
-            backupCount=1,
-            encoding="utf-8",
-        )
-    ],
-    force=True,
-)
+logger = logging.getLogger("wincontrol")
 
 import psutil
 import uvicorn
@@ -342,6 +331,75 @@ def _scrub_secrets(text: str) -> str:
     for pat in SECRET_PATTERNS:
         out = pat.sub("[REDACTED]", out)
     return out
+
+
+_PATH_SECRET_RE = re.compile(r"(/s/)[^/\s\"']+(/)")
+_QUERY_TOKEN_RE = re.compile(r"([?&]token=)[^&\s\"']+")
+
+
+def _redact_log_text(text: str) -> str:
+    """Scrub tokens, path-secret segments, and transfer query tokens from service logs."""
+    out = _scrub_secrets(text)
+    out = _PATH_SECRET_RE.sub(r"\1[REDACTED]\2", out)
+    out = _QUERY_TOKEN_RE.sub(r"\1[REDACTED]", out)
+    return out
+
+
+class _RedactingFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return _redact_log_text(super().format(record))
+
+
+class _AccessLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            args = record.args
+            if isinstance(args, tuple) and len(args) >= 5:
+                if str(args[2]) == "/health" and int(args[4]) == 200:
+                    return False
+        except Exception:
+            pass
+        return True
+
+
+class _McpNoiseFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno < logging.WARNING and record.getMessage() == "Terminating session: None":
+            return False
+        return True
+
+
+def _configure_server_logging() -> None:
+    handler = RotatingFileHandler(
+        LOG_DIR / "server.log",
+        maxBytes=5 * 1024 * 1024,
+        backupCount=1,
+        encoding="utf-8",
+    )
+    handler.setFormatter(_RedactingFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    logging.getLogger("uvicorn.access").addFilter(_AccessLogFilter())
+    logging.getLogger("mcp.server.streamable_http").addFilter(_McpNoiseFilter())
+    for noisy in ("httpx", "httpcore", "watchfiles"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+    def _log_unhandled(exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_val, exc_tb)
+            return
+        logger.critical("Unhandled exception", exc_info=(exc_type, exc_val, exc_tb))
+
+    def _log_thread_unhandled(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
+        logger.critical(
+            "Unhandled exception in thread %s",
+            getattr(args.thread, "name", "?"),
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    sys.excepthook = _log_unhandled
+    threading.excepthook = _log_thread_unhandled
 
 
 def _l2_unsafe_arg_reason(exe: str, args: list[str]) -> str | None:
@@ -1816,6 +1874,7 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 resp = FileResponse(str(fp), filename=fp.name)
                 await resp(scope, receive, send)
             except Exception as exc:
+                logger.warning("Transfer rejected (%s): %s", type(exc).__name__, exc)
                 resp = JSONResponse({"error": str(exc)}, status_code=403)
                 await resp(scope, receive, send)
             return
@@ -1829,6 +1888,7 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 _prune_rate_tables_locked(now)
                 ban_until = _AUTH_BANS.get(ip, 0.0)
                 if ban_until > now:
+                    logger.warning("Rate-limited %s from banned ip=%s", _redact_log_text(path), ip)
                     resp = JSONResponse({"error": "Too Many Requests"}, status_code=429)
                     await resp(scope, receive, send)
                     return
@@ -1858,6 +1918,8 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                     if len(hist) >= 10:
                         _AUTH_BANS[ip] = now + 600.0
                         _audit("auth_rate_limit", f"banned ip={ip} for 600s")
+                        logger.warning("Auth rate-limit banned ip=%s for 600s", ip)
+                logger.warning("Unauthorized %s %s from ip=%s", scope.get("method", "?"), _redact_log_text(path), ip)
                 resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
                 await resp(scope, receive, send)
                 return
@@ -1866,5 +1928,15 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
 
 
 if __name__ == "__main__":
+    _configure_server_logging()
     _prune_old_logs()
-    uvicorn.run(app, host=BIND_HOST, port=BIND_PORT, log_level="warning", log_config=None)
+    _prof, _ = _get_security_state()
+    logger.info(
+        "WinControl_MCP starting on http://%s:%d (profile=%s, ui_remote=%s, roots=%d)",
+        BIND_HOST,
+        BIND_PORT,
+        _prof,
+        _get_ui_remote_state(),
+        len(ALLOWED_ROOTS),
+    )
+    uvicorn.run(app, host=BIND_HOST, port=BIND_PORT, log_level="info", log_config=None)

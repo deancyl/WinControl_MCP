@@ -295,7 +295,7 @@ class WinControlDesktopApp:
         self.btn_auto.pack(side="left")
 
         # 3. Three-Tab Workspace
-        self.tabs = ctk.CTkTabview(self.root, corner_radius=10)
+        self.tabs = ctk.CTkTabview(self.root, corner_radius=10, command=self._on_tab_changed)
         self.tabs.grid(row=2, column=0, padx=14, pady=(0, 12), sticky="nsew")
         tab_ctrl = self.tabs.add("控制台与权限")
         tab_cfg = self.tabs.add("连接与安全设置")
@@ -860,6 +860,11 @@ class WinControlDesktopApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _on_tab_changed(self) -> None:
+        if self.tabs.get() == "实时日志":
+            self._log_sig = None
+            self._refresh_logs()
+
     def _switch_log(self, src: str) -> None:
         self._log_src = src
         self._log_sig = None  # Force refresh on tab switch
@@ -902,26 +907,33 @@ class WinControlDesktopApp:
             "server": LOG_DIR / "server.log",
         }
         target = p_map.get(self._log_src, AUDIT_LOG)
-        if not target.is_file():
-            sig = (self._log_src, -1, 0)
-            if sig == self._log_sig:
-                return
-            self._log_sig = sig
-            self.lbl_log_meta.configure(text="0 B")
-            content = "(暂无日志)"
-        else:
-            st = target.stat()
-            sig = (self._log_src, int(st.st_size), int(st.st_mtime_ns))
-            if sig == self._log_sig:
-                return
-            self._log_sig = sig
-            kb = st.st_size / 1024.0
-            sz_txt = f"{kb / 1024.0:.2f} MB" if kb >= 1024.0 else f"{kb:.1f} KB"
-            self.lbl_log_meta.configure(text=f"{sz_txt} · 末尾 120 行")
-            lines = self._read_log_tail(target)
-            if self._log_src == "cloudflared":
-                lines = [self._format_cf_line(ln) for ln in lines]
-            content = "\n".join(lines)
+        try:
+            if not target.is_file():
+                sig = (self._log_src, -1, 0)
+                if sig == self._log_sig:
+                    return
+                self._log_sig = sig
+                self.lbl_log_meta.configure(text="0 B")
+                content = "(暂无日志)"
+            else:
+                st = target.stat()
+                sig = (self._log_src, int(st.st_size), int(st.st_mtime_ns))
+                if sig == self._log_sig:
+                    return
+                self._log_sig = sig
+                if st.st_size == 0:
+                    self.lbl_log_meta.configure(text="0 B")
+                    content = "(暂无日志)"
+                else:
+                    kb = st.st_size / 1024.0
+                    sz_txt = f"{kb / 1024.0:.2f} MB" if kb >= 1024.0 else f"{kb:.1f} KB"
+                    self.lbl_log_meta.configure(text=f"{sz_txt} · 末尾 120 行")
+                    lines = self._read_log_tail(target)
+                    if self._log_src == "cloudflared":
+                        lines = [self._format_cf_line(ln) for ln in lines]
+                    content = "\n".join(lines) or "(暂无日志)"
+        except OSError:
+            return
 
         self.txt_logs.delete("1.0", "end")
         self.txt_logs.insert("1.0", content)
