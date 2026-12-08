@@ -1,10 +1,23 @@
 # WinControl_MCP 完整 Wiki 文档
 
-欢迎来到 **WinControl_MCP (v0.2.13)** 官方 Wiki。本套文档既可在 GitHub 仓库 `docs/` 下直接在线浏览，也可通过桌面客户端点击 **「使用 Wiki」** 打开离线单页版 [`wiki.html`](wiki.html) 阅读。
+欢迎来到 **WinControl_MCP (v0.2.14)** 官方文档中心。本站分为面向普通用户的 **「操作手册」**（内置于桌面端「操作手册」按钮，对应离线 [`manual.html`](manual.html)）与面向开发者的 **「技术 Wiki」**（对应离线 [`wiki.html`](wiki.html)）。
 
 ---
 
-## 文档目录
+## 一、用户操作手册（新手从这里开始）
+
+| 章节 | 说明 |
+| :--- | :--- |
+| **[一、认识界面与 3 分钟上手](manual/01-quick-start.md)** | 启动、托盘颜色、界面布局 |
+| **[二、打通公网 (Cloudflare / Tailscale Funnel)](manual/02-tunnel-cloudflare-tailscale.md)** | 两种免费公网通道注册、Token/域名获取与配置保姆教程 |
+| **[三、接入 Gemini 账号（单/多账号）](manual/03-connect-gemini.md)** | 专属账号 URL、Gemini 网页配置、老连接绑定账号 |
+| **[四、安全开关与桌面遥控](manual/04-safety-and-controls.md)** | 权限选择、15 分钟租约、30s 弹窗审批与急停 |
+| **[五、高频玩法与提示词模板](manual/05-daily-scenarios.md)** | 文档整理、脚本运行、ADB 手机调试与查账 |
+| **[六、常见问题 10 秒排障](manual/06-faq.md)** | 一眼解决常见报错与状态灯异常 |
+
+---
+
+## 二、开发者技术 Wiki 目录
 
 | 编号 | 章节 | 适用读者 |
 | :---: | :--- | :--- |
@@ -37,6 +50,7 @@
 
 | 版本 | 核心变更 |
 | :--- | :--- |
+| **v0.2.14** | 修复 Windows 10/11 任务栏图标回退为 Python 默认图标的问题（显式 `AppUserModelID` + Win32 `WM_SETICON` `ICON_BIG`/`ICON_SMALL` + 顶部标题栏品牌 Logo）；将程序内置文档重构为面向普通用户的保姆级 **「操作手册」**（`docs/manual.html`，含 Cloudflare Tunnel 与 Tailscale Funnel 零域名免费注册配置全教程） |
 | **v0.2.13** | 活跃连接全面重构为 **按 Gemini Web 账号分组** 视图：新增 `/s/<token>/a/<账号>/[t/<用途>/]mcp` 路由、老连接本地持久化「绑定账号」、全中文服务/动作大白话翻译、每个账号保留最近命令流水、默认隐藏本机测试连接且自检自动清理 |
 | **v0.2.12** | 全链路回检加固：修复专属 URL 域名配置读取缺陷、为审计日志与 30s 审批弹窗补全来源客户端归因、增强 JSON-RPC/工具错误状态精确判定、优化后台轮询线程安全与隧道启动超时、新增内置离线 Wiki 与完整 `docs/` 文档体系 |
 | **v0.2.11** | 多客户端 MCP 连接追踪器、本机隔离端点 `/_internal/clients`、原生 GUI **「活跃连接」** 监控面板、专属命名 URL `/s/<token>/c/<label>/mcp` 生成器与并发状态测试 |

@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.13: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.14: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 

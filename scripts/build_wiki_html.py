@@ -1,29 +1,49 @@
-"""Build a self-contained, zero-CDN offline HTML Wiki (docs/wiki.html) from docs/*.md."""
+"""Build self-contained, zero-CDN offline HTML docs:
+- docs/manual.html (User Operation Manual, opened by desktop app '操作手册')
+- docs/wiki.html   (Developer Technical Wiki)
+"""
 
 from __future__ import annotations
 
+import base64
 import html
 import re
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DOCS_DIR = BASE_DIR / "docs"
-OUT_HTML = DOCS_DIR / "wiki.html"
+MANUAL_DIR = DOCS_DIR / "manual"
+ICON_PNG = BASE_DIR / "assets" / "wincontrol.png"
+VERSION = "v0.2.14"
 
-CHAPTERS: list[tuple[str, str, str]] = [
-    ("overview", "总览与导航", "README.md"),
-    ("architecture", "01. 系统架构与数据流", "architecture.md"),
-    ("setup", "02. 安装部署与 Gemini 接入", "setup-and-gemini.md"),
-    ("security", "03. 安全模型与纵深防御", "security-model.md"),
-    ("monitor", "04. 多客户端连接监控", "multi-client-monitor.md"),
-    ("tools", "05. MCP 工具参考手册", "tools-reference.md"),
-    ("ops", "06. 日常运维、日志与 FAQ", "operations-and-troubleshooting.md"),
+MANUAL_CHAPTERS: list[tuple[str, str, Path]] = [
+    ("start", "一、认识界面与 3 分钟上手", MANUAL_DIR / "01-quick-start.md"),
+    ("tunnel", "二、打通公网 (Cloudflare / Tailscale)", MANUAL_DIR / "02-tunnel-cloudflare-tailscale.md"),
+    ("gemini", "三、接入 Gemini 账号（单/多账号）", MANUAL_DIR / "03-connect-gemini.md"),
+    ("safety", "四、安全开关与桌面遥控", MANUAL_DIR / "04-safety-and-controls.md"),
+    ("scenarios", "五、高频玩法与提示词模板", MANUAL_DIR / "05-daily-scenarios.md"),
+    ("faq", "六、常见问题 10 秒排障", MANUAL_DIR / "06-faq.md"),
 ]
 
-FILE_TO_SEC = {fname: sec_id for sec_id, _, fname in CHAPTERS}
+WIKI_CHAPTERS: list[tuple[str, str, Path]] = [
+    ("overview", "总览与导航", DOCS_DIR / "README.md"),
+    ("architecture", "01. 系统架构与数据流", DOCS_DIR / "architecture.md"),
+    ("setup", "02. 安装部署与 Gemini 接入", DOCS_DIR / "setup-and-gemini.md"),
+    ("security", "03. 安全模型与纵深防御", DOCS_DIR / "security-model.md"),
+    ("monitor", "04. 多客户端连接监控", DOCS_DIR / "multi-client-monitor.md"),
+    ("tools", "05. MCP 工具参考手册", DOCS_DIR / "tools-reference.md"),
+    ("ops", "06. 日常运维、日志与 FAQ", DOCS_DIR / "operations-and-troubleshooting.md"),
+]
 
 
-def _inline_md(text: str) -> str:
+def _load_logo_data_uri() -> str:
+    if ICON_PNG.is_file():
+        b64 = base64.b64encode(ICON_PNG.read_bytes()).decode("ascii")
+        return f"data:image/png;base64,{b64}"
+    return ""
+
+
+def _inline_md(text: str, file_to_sec: dict[str, str]) -> str:
     # Protect inline code first
     code_tokens: list[str] = []
 
@@ -39,10 +59,10 @@ def _inline_md(text: str) -> str:
     def _repl_link(m: re.Match[str]) -> str:
         label = m.group(1)
         href = m.group(2).strip()
-        if href in FILE_TO_SEC:
-            return f'<a href="#sec-{FILE_TO_SEC[href]}" data-nav="{FILE_TO_SEC[href]}">{label}</a>'
-        if href == "wiki.html":
-            return f'<a href="#sec-overview" data-nav="overview">{label}</a>'
+        if href in file_to_sec:
+            return f'<a href="#sec-{file_to_sec[href]}" data-nav="{file_to_sec[href]}">{label}</a>'
+        if href in ("wiki.html", "manual.html"):
+            return f'<a href="{href}">{label}</a>'
         if href.startswith(("http://", "https://")):
             return f'<a href="{href}" target="_blank" rel="noopener noreferrer">{label}</a>'
         return f"<code>{label}</code>"
@@ -56,7 +76,7 @@ def _inline_md(text: str) -> str:
     return work
 
 
-def _render_md(md_text: str, sec_id: str) -> tuple[str, list[tuple[str, str]]]:
+def _render_md(md_text: str, sec_id: str, file_to_sec: dict[str, str]) -> tuple[str, list[tuple[str, str]]]:
     lines = md_text.replace("\r\n", "\n").splitlines()
     out: list[str] = []
     sub_toc: list[tuple[str, str]] = []
@@ -76,18 +96,15 @@ def _render_md(md_text: str, sec_id: str) -> tuple[str, list[tuple[str, str]]]:
             i += 1
             continue
 
-        # Skip breadcrumb navigation lines (we have sidebar)
         if stripped.startswith("> [←") or stripped.startswith("> [返回"):
             i += 1
             continue
 
-        # Horizontal rule
         if re.fullmatch(r"-{3,}|\*{3,}", stripped):
             out.append("<hr/>")
             i += 1
             continue
 
-        # Fenced code block
         if stripped.startswith("```"):
             lang = stripped[3:].strip().lower()
             i += 1
@@ -106,7 +123,7 @@ def _render_md(md_text: str, sec_id: str) -> tuple[str, list[tuple[str, str]]]:
                     f"<pre><code>{code_body}</code></pre></div>"
                 )
             else:
-                tag = lang.upper() if lang else "TEXT"
+                tag = lang.upper() if lang else "命令 / 示例"
                 out.append(
                     '<div class="code-box">'
                     f'<div class="code-hdr"><span>{html.escape(tag)}</span>'
@@ -115,7 +132,6 @@ def _render_md(md_text: str, sec_id: str) -> tuple[str, list[tuple[str, str]]]:
                 )
             continue
 
-        # Headings
         hm = re.match(r"^(#{1,4})\s+(.*)$", stripped)
         if hm:
             lvl = len(hm.group(1))
@@ -124,20 +140,18 @@ def _render_md(md_text: str, sec_id: str) -> tuple[str, list[tuple[str, str]]]:
             hid = f"{sec_id}-h{h_idx}"
             if lvl == 2:
                 sub_toc.append((hid, title_raw))
-            out.append(f'<h{lvl} id="{hid}">{_inline_md(title_raw)}</h{lvl}>')
+            out.append(f'<h{lvl} id="{hid}">{_inline_md(title_raw, file_to_sec)}</h{lvl}>')
             i += 1
             continue
 
-        # Blockquote
         if stripped.startswith(">"):
             q_lines: list[str] = []
             while i < n and lines[i].strip().startswith(">"):
                 q_lines.append(lines[i].strip()[1:].strip())
                 i += 1
-            out.append(f'<blockquote>{"<br/>".join(_inline_md(x) for x in q_lines if x)}</blockquote>')
+            out.append(f'<blockquote>{"<br/>".join(_inline_md(x, file_to_sec) for x in q_lines if x)}</blockquote>')
             continue
 
-        # Markdown Table
         if "|" in stripped and i + 1 < n and _is_table_sep(lines[i + 1]):
             headers = [c.strip() for c in stripped.strip("|").split("|")]
             i += 2
@@ -147,19 +161,18 @@ def _render_md(md_text: str, sec_id: str) -> tuple[str, list[tuple[str, str]]]:
                 i += 1
             tbl = ['<div class="tbl-wrap"><table><thead><tr>']
             for h in headers:
-                tbl.append(f"<th>{_inline_md(h)}</th>")
+                tbl.append(f"<th>{_inline_md(h, file_to_sec)}</th>")
             tbl.append("</tr></thead><tbody>")
             for row in rows:
                 tbl.append("<tr>")
                 for col_idx in range(len(headers)):
                     cell = row[col_idx] if col_idx < len(row) else ""
-                    tbl.append(f"<td>{_inline_md(cell)}</td>")
+                    tbl.append(f"<td>{_inline_md(cell, file_to_sec)}</td>")
                 tbl.append("</tr>")
             tbl.append("</tbody></table></div>")
             out.append("".join(tbl))
             continue
 
-        # Unordered / Ordered Lists
         if re.match(r"^[-*]\s+", stripped) or re.match(r"^\d+\.\s+", stripped):
             is_ol = bool(re.match(r"^\d+\.\s+", stripped))
             tag = "ol" if is_ol else "ul"
@@ -171,19 +184,18 @@ def _render_md(md_text: str, sec_id: str) -> tuple[str, list[tuple[str, str]]]:
                 m_ul = re.match(r"^[-*]\s+(.*)$", cur)
                 m_ol = re.match(r"^\d+\.\s+(.*)$", cur)
                 if is_ol and m_ol:
-                    items.append(f"<li>{_inline_md(m_ol.group(1))}</li>")
+                    items.append(f"<li>{_inline_md(m_ol.group(1), file_to_sec)}</li>")
                 elif (not is_ol) and m_ul:
-                    items.append(f"<li>{_inline_md(m_ul.group(1))}</li>")
+                    items.append(f"<li>{_inline_md(m_ul.group(1), file_to_sec)}</li>")
                 elif lines[i].startswith(("  ", "\t")) and items:
                     sub_txt = re.sub(r"^[-*]\s+", "• ", cur)
-                    items[-1] = items[-1][:-5] + f"<div class='sub-li'>{_inline_md(sub_txt)}</div></li>"
+                    items[-1] = items[-1][:-5] + f"<div class='sub-li'>{_inline_md(sub_txt, file_to_sec)}</div></li>"
                 else:
                     break
                 i += 1
             out.append(f"<{tag}>" + "".join(items) + f"</{tag}>")
             continue
 
-        # Paragraph
         p_lines: list[str] = []
         while i < n:
             cur = lines[i].strip()
@@ -193,19 +205,29 @@ def _render_md(md_text: str, sec_id: str) -> tuple[str, list[tuple[str, str]]]:
                 break
             p_lines.append(cur)
             i += 1
-        out.append(f"<p>{_inline_md(' '.join(p_lines))}</p>")
+        out.append(f"<p>{_inline_md(' '.join(p_lines), file_to_sec)}</p>")
 
     return "\n".join(out), sub_toc
 
 
-def build() -> None:
+def _build_single(
+    out_path: Path,
+    page_title: str,
+    brand_title: str,
+    badge_text: str,
+    search_placeholder: str,
+    footer_left: str,
+    switch_link_html: str,
+    chapters: list[tuple[str, str, Path]],
+    logo_uri: str,
+) -> None:
+    file_to_sec = {p.name: sec_id for sec_id, _, p in chapters}
     nav_parts: list[str] = []
     sec_parts: list[str] = []
 
-    for idx, (sec_id, nav_title, fname) in enumerate(CHAPTERS):
-        md_path = DOCS_DIR / fname
+    for idx, (sec_id, nav_title, md_path) in enumerate(chapters):
         md_text = md_path.read_text(encoding="utf-8")
-        body_html, sub_toc = _render_md(md_text, sec_id)
+        body_html, sub_toc = _render_md(md_text, sec_id, file_to_sec)
         active_cls = " active" if idx == 0 else ""
 
         sub_links = "".join(
@@ -218,18 +240,33 @@ def build() -> None:
             f'<div class="sub-nav">{sub_links}</div>'
             f"</div>"
         )
+        prev_btn = (
+            f'<button class="pager-btn" onclick="openSec(\'{chapters[idx - 1][0]}\')">← 上一章：{html.escape(chapters[idx - 1][1])}</button>'
+            if idx > 0
+            else "<span></span>"
+        )
+        next_btn = (
+            f'<button class="pager-btn primary" onclick="openSec(\'{chapters[idx + 1][0]}\')">下一章：{html.escape(chapters[idx + 1][1])} →</button>'
+            if idx + 1 < len(chapters)
+            else "<span></span>"
+        )
         sec_parts.append(
             f'<article id="sec-{sec_id}" class="wiki-sec{active_cls}" data-sec="{sec_id}" data-title="{html.escape(nav_title)}">'
             f"{body_html}"
+            f'<div class="pager">{prev_btn}{next_btn}</div>'
             f"</article>"
         )
+
+    favicon_tag = f'<link rel="icon" type="image/png" href="{logo_uri}" />' if logo_uri else ""
+    logo_img = f'<img class="brand-logo" src="{logo_uri}" alt="WinControl Logo" />' if logo_uri else ""
 
     page = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>WinControl_MCP 完整使用 Wiki (v0.2.13)</title>
+<title>{html.escape(page_title)}</title>
+{favicon_tag}
 <style>
   :root {{
     --bg: #0b1120;
@@ -251,10 +288,10 @@ def build() -> None:
     color: var(--text);
     display: flex;
     min-height: 100vh;
-    line-height: 1.65;
+    line-height: 1.7;
   }}
   aside {{
-    width: 280px;
+    width: 295px;
     flex-shrink: 0;
     background: var(--panel);
     border-right: 1px solid var(--border);
@@ -265,20 +302,31 @@ def build() -> None:
     overflow-y: auto;
   }}
   .brand {{
-    padding: 4px 8px 14px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 6px 14px;
     border-bottom: 1px solid var(--border);
     margin-bottom: 12px;
   }}
+  .brand-logo {{
+    width: 38px;
+    height: 38px;
+    border-radius: 8px;
+    flex-shrink: 0;
+  }}
   .brand h1 {{
     margin: 0;
-    font-size: 18px;
+    font-size: 16.5px;
     color: #f8fafc;
-    letter-spacing: 0.3px;
+    letter-spacing: 0.2px;
+    border: none;
+    padding: 0;
   }}
   .brand .ver {{
     display: inline-block;
-    margin-top: 6px;
-    padding: 2px 8px;
+    margin-top: 4px;
+    padding: 1px 8px;
     border-radius: 999px;
     font-size: 11px;
     font-weight: 600;
@@ -308,7 +356,7 @@ def build() -> None:
     padding: 8px 10px;
     border-radius: 8px;
     cursor: pointer;
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 600;
     transition: background 0.15s, border-color 0.15s;
   }}
@@ -332,9 +380,16 @@ def build() -> None:
     border-radius: 4px;
   }}
   .sub-link:hover {{ color: var(--accent); background: rgba(56, 189, 248, 0.06); }}
+  .side-footer {{
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+  }}
   main {{
     flex: 1;
-    max-width: 980px;
+    max-width: 960px;
     margin: 0 auto;
     padding: 28px 36px 64px;
   }}
@@ -357,7 +412,7 @@ def build() -> None:
     padding: 4px 0;
   }}
   .hit-item:hover {{ text-decoration: underline; }}
-  h1 {{ font-size: 28px; margin: 0 0 14px; color: #f8fafc; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
+  h1 {{ font-size: 27px; margin: 0 0 14px; color: #f8fafc; border-bottom: 1px solid var(--border); padding-bottom: 10px; }}
   h2 {{ font-size: 20px; margin: 28px 0 12px; color: #f1f5f9; border-left: 3px solid var(--accent); padding-left: 10px; }}
   h3 {{ font-size: 16px; margin: 20px 0 8px; color: #bae6fd; }}
   h4 {{ font-size: 14px; margin: 14px 0 6px; color: #cbd5e1; }}
@@ -366,11 +421,11 @@ def build() -> None:
   a:hover {{ text-decoration: underline; }}
   hr {{ border: 0; border-top: 1px solid var(--border); margin: 22px 0; }}
   ul, ol {{ padding-left: 22px; margin: 10px 0; color: #cbd5e1; }}
-  li {{ margin: 5px 0; }}
+  li {{ margin: 6px 0; }}
   .sub-li {{ margin-top: 4px; color: var(--muted); font-size: 13.5px; }}
   blockquote {{
     margin: 14px 0;
-    padding: 10px 14px;
+    padding: 12px 16px;
     background: var(--card);
     border-left: 3px solid var(--accent);
     border-radius: 0 8px 8px 0;
@@ -445,14 +500,36 @@ def build() -> None:
   }}
   th {{ background: #162033; color: #f8fafc; font-weight: 600; }}
   tr:hover td {{ background: rgba(56, 189, 248, 0.04); }}
+  .pager {{
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 28px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+  }}
+  .pager-btn {{
+    background: var(--card);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 13px;
+    cursor: pointer;
+  }}
+  .pager-btn:hover {{ border-color: var(--accent); color: var(--accent); }}
+  .pager-btn.primary {{ background: #0c4a6e; border-color: #0284c7; color: #e0f2fe; }}
+  .pager-btn.primary:hover {{ background: #0369a1; }}
   .footer-bar {{
-    margin-top: 36px;
+    margin-top: 28px;
     padding-top: 14px;
     border-top: 1px solid var(--border);
     font-size: 12px;
     color: var(--muted);
     display: flex;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
   }}
   @media (max-width: 820px) {{
     body {{ flex-direction: column; }}
@@ -464,20 +541,26 @@ def build() -> None:
 <body>
   <aside>
     <div class="brand">
-      <h1>WinControl_MCP Wiki</h1>
-      <span class="ver">v0.2.13 · 本地离线版</span>
+      {logo_img}
+      <div>
+        <h1>{html.escape(brand_title)}</h1>
+        <span class="ver">{html.escape(badge_text)}</span>
+      </div>
     </div>
-    <input id="q" class="search-box" type="search" placeholder="搜索章节、工具名、报错关键词..." oninput="runSearch(this.value)" />
+    <input id="q" class="search-box" type="search" placeholder="{html.escape(search_placeholder)}" oninput="runSearch(this.value)" />
     <nav id="nav-list">
       {"".join(nav_parts)}
     </nav>
+    <div class="side-footer">
+      {switch_link_html}
+    </div>
   </aside>
   <main>
     <div id="search-res" class="search-banner"></div>
     {"".join(sec_parts)}
     <div class="footer-bar">
-      <span>WinControl_MCP 官方离线手册 · 零外链纯本地渲染</span>
-      <span>由 scripts/build_wiki_html.py 从 docs/*.md 自动构建</span>
+      <span>{html.escape(footer_left)}</span>
+      <span>WinControl_MCP {VERSION} · 纯本地离线阅读</span>
     </div>
   </main>
 <script>
@@ -542,8 +625,34 @@ def build() -> None:
 </body>
 </html>
 """
-    OUT_HTML.write_text(page, encoding="utf-8", newline="\n")
-    print(f"[OK] Generated {OUT_HTML} ({len(page):,} bytes, {len(CHAPTERS)} chapters)")
+    out_path.write_text(page, encoding="utf-8", newline="\n")
+    print(f"[OK] Generated {out_path} ({len(page):,} bytes, {len(chapters)} chapters)")
+
+
+def build() -> None:
+    logo_uri = _load_logo_data_uri()
+    _build_single(
+        out_path=DOCS_DIR / "manual.html",
+        page_title=f"WinControl_MCP 操作手册 ({VERSION})",
+        brand_title="WinControl 操作手册",
+        badge_text=f"{VERSION} · 上手指南",
+        search_placeholder="搜索：Cloudflare、Tailscale、账号、报错...",
+        footer_left="WinControl_MCP 用户操作手册（手把手图文教程）",
+        switch_link_html='需要查看架构原理与 17 个工具参数？<br/><a href="wiki.html">→ 打开开发者技术 Wiki</a>',
+        chapters=MANUAL_CHAPTERS,
+        logo_uri=logo_uri,
+    )
+    _build_single(
+        out_path=DOCS_DIR / "wiki.html",
+        page_title=f"WinControl_MCP 技术 Wiki ({VERSION})",
+        brand_title="WinControl 技术 Wiki",
+        badge_text=f"{VERSION} · 开发者文档",
+        search_placeholder="搜索架构、工具名、安全规则...",
+        footer_left="WinControl_MCP 开发者技术 Wiki",
+        switch_link_html='刚上手需要保姆级配置步骤？<br/><a href="manual.html">→ 返回用户操作手册</a>',
+        chapters=WIKI_CHAPTERS,
+        logo_uri=logo_uri,
+    )
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
-"""WinControl_MCP v0.2.11 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.2.14 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as _wintypes
 import datetime
 import json
 import os
@@ -22,7 +23,7 @@ from typing import Any
 import customtkinter as ctk
 import psutil
 import pystray
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -61,6 +62,72 @@ UI_MODES = {
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _TRAY_ICON_CACHE: dict[tuple[bool, bool, str, str], Image.Image] = {}
 _BASE_TRAY_IMG: Image.Image | None = None
+_WIN_HICON_BIG: int | None = None
+_WIN_HICON_SMALL: int | None = None
+
+_APP_USER_MODEL_ID = "WinControl.MCP.Desktop.v0.2"
+
+
+def _set_windows_app_id() -> None:
+    """Assign explicit AppUserModelID so Windows taskbar uses WinControl logo instead of Python icon."""
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(_APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+
+def _load_win32_icons() -> tuple[int, int]:
+    global _WIN_HICON_BIG, _WIN_HICON_SMALL
+    if _WIN_HICON_BIG is not None and _WIN_HICON_SMALL is not None:
+        return _WIN_HICON_BIG, _WIN_HICON_SMALL
+    if not ICON_ICO.is_file():
+        return 0, 0
+    try:
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.argtypes = [
+            _wintypes.HINSTANCE,
+            _wintypes.LPCWSTR,
+            _wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            _wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = ctypes.c_void_p
+        ico_str = str(ICON_ICO)
+        h_big = int(user32.LoadImageW(None, ico_str, 1, 48, 48, 0x00000010) or 0)
+        h_small = int(user32.LoadImageW(None, ico_str, 1, 16, 16, 0x00000010) or 0)
+        _WIN_HICON_BIG = h_big
+        _WIN_HICON_SMALL = h_small
+        return h_big, h_small
+    except Exception:
+        return 0, 0
+
+
+def _apply_win32_window_icon(win: Any) -> None:
+    """Set both Tk iconbitmap and Win32 WM_SETICON (ICON_BIG + ICON_SMALL) on the outer window frame."""
+    try:
+        if ICON_ICO.is_file():
+            win.iconbitmap(str(ICON_ICO))
+    except Exception:
+        pass
+    try:
+        h_big, h_small = _load_win32_icons()
+        if not (h_big or h_small):
+            return
+        win.update_idletasks()
+        user32 = ctypes.windll.user32
+        user32.GetParent.argtypes = [ctypes.c_void_p]
+        user32.GetParent.restype = ctypes.c_void_p
+        user32.SendMessageW.argtypes = [ctypes.c_void_p, _wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+        wid = int(win.winfo_id())
+        hwnd = int(user32.GetParent(wid) or wid)
+        if h_big:
+            user32.SendMessageW(hwnd, 0x0080, 1, h_big)  # WM_SETICON, ICON_BIG
+        if h_small:
+            user32.SendMessageW(hwnd, 0x0080, 0, h_small)  # WM_SETICON, ICON_SMALL
+    except Exception:
+        pass
 
 
 def _acquire_singleton() -> bool:
@@ -221,18 +288,25 @@ def _run_ps(script_name: str, timeout: int = 30) -> tuple[int, str]:
 
 class WinControlDesktopApp:
     def __init__(self, start_minimized: bool = False) -> None:
+        _set_windows_app_id()
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.13")
+        self.root.title("WinControl MCP 控制台 v0.2.14")
         self.root.geometry("940x690")
         self.root.minsize(860, 620)
-        if ICON_ICO.is_file():
+        self._tk_icon_photo: Any = None
+        if ICON_PNG.is_file():
             try:
-                self.root.iconbitmap(str(ICON_ICO))
+                _img_ico = Image.open(ICON_PNG).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+                self._tk_icon_photo = ImageTk.PhotoImage(_img_ico)
+                self.root.iconphoto(True, self._tk_icon_photo)
             except Exception:
                 pass
+        _apply_win32_window_icon(self.root)
+        # Re-apply after 260ms to override CustomTkinter's internal 200ms default icon reset
+        self.root.after(260, lambda: _apply_win32_window_icon(self.root))
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
 
         self._show_bearer = False
@@ -285,10 +359,22 @@ class WinControlDesktopApp:
 
         title_box = ctk.CTkFrame(hdr, fg_color="transparent")
         title_box.grid(row=0, column=0, padx=14, pady=10, sticky="w")
-        ctk.CTkLabel(title_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
+        if ICON_PNG.is_file():
+            try:
+                self._header_logo = ctk.CTkImage(
+                    light_image=Image.open(ICON_PNG).convert("RGBA"),
+                    dark_image=Image.open(ICON_PNG).convert("RGBA"),
+                    size=(36, 36),
+                )
+                ctk.CTkLabel(title_box, image=self._header_logo, text="").pack(side="left", padx=(0, 10))
+            except Exception:
+                pass
+        title_txt_box = ctk.CTkFrame(title_box, fg_color="transparent")
+        title_txt_box.pack(side="left")
+        ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
-            title_box,
-            text="双轨混合桌面引擎 v0.2.13 · 低耗常驻托盘 + 按 Gemini 账号实时监控",
+            title_txt_box,
+            text="双轨混合桌面引擎 v0.2.14 · 低耗常驻托盘 + 按 Gemini 账号实时监控",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -296,7 +382,7 @@ class WinControlDesktopApp:
 
         btn_box = ctk.CTkFrame(hdr, fg_color="transparent")
         btn_box.grid(row=0, column=1, padx=14, pady=10, sticky="e")
-        ctk.CTkButton(btn_box, text="使用 Wiki", width=82, fg_color="#1e293b", hover_color="#334155", command=self._open_wiki).pack(side="left", padx=4)
+        ctk.CTkButton(btn_box, text="操作手册", width=82, fg_color="#1e293b", hover_color="#334155", command=self._open_wiki).pack(side="left", padx=4)
         ctk.CTkButton(btn_box, text="启动全部", width=82, command=lambda: self._bg_action("start")).pack(side="left", padx=4)
         ctk.CTkButton(btn_box, text="重启服务", width=82, fg_color="#334155", command=lambda: self._bg_action("restart")).pack(side="left", padx=4)
         ctk.CTkButton(btn_box, text="停止全部", width=82, fg_color="#991b1b", hover_color="#b91c1c", command=lambda: self._bg_action("stop")).pack(side="left", padx=4)
@@ -831,11 +917,8 @@ class WinControlDesktopApp:
         dlg = ctk.CTkToplevel(self.root)
         dlg.withdraw()
         dlg.title("WinControl MCP 安全审批请求")
-        if ICON_ICO.is_file():
-            try:
-                dlg.iconbitmap(str(ICON_ICO))
-            except Exception:
-                pass
+        _apply_win32_window_icon(dlg)
+        dlg.after(260, lambda: _apply_win32_window_icon(dlg))
 
         ctk.CTkLabel(dlg, text=f"远程客户端请求执行提权操作: {tool}", font=ctk.CTkFont(size=15, weight="bold"), text_color="#fbbf24").pack(anchor="w", padx=16, pady=(14, 2))
         if client_lbl:
@@ -936,12 +1019,12 @@ class WinControlDesktopApp:
         os.startfile(str(LOG_DIR))
 
     def _open_wiki(self) -> None:
-        for candidate in (BASE_DIR / "docs" / "wiki.html", BASE_DIR / "docs" / "README.md", BASE_DIR / "README.md"):
+        for candidate in (BASE_DIR / "docs" / "manual.html", BASE_DIR / "docs" / "wiki.html", BASE_DIR / "README.md"):
             if candidate.is_file():
                 os.startfile(str(candidate))
-                self.lbl_sub.configure(text=f"已打开本地文档: {candidate.name}")
+                self.lbl_sub.configure(text=f"已打开操作手册: {candidate.name}")
                 return
-        self.lbl_sub.configure(text="未找到本地 Wiki 文档")
+        self.lbl_sub.configure(text="未找到本地操作手册")
 
     def _toggle_autostart(self) -> None:
         act = "disable_autostart" if self._autostart_cached else "enable_autostart"
@@ -1019,11 +1102,8 @@ class WinControlDesktopApp:
         dlg = ctk.CTkToplevel(self.root)
         dlg.title("生成 Gemini 账号专属 MCP URL")
         dlg.resizable(False, False)
-        if ICON_ICO.is_file():
-            try:
-                dlg.iconbitmap(str(ICON_ICO))
-            except Exception:
-                pass
+        _apply_win32_window_icon(dlg)
+        dlg.after(260, lambda: _apply_win32_window_icon(dlg))
 
         ctk.CTkLabel(
             dlg,
@@ -1081,11 +1161,8 @@ class WinControlDesktopApp:
         dlg = ctk.CTkToplevel(self.root)
         dlg.title("绑定 / 修改 Gemini 账号名")
         dlg.resizable(False, False)
-        if ICON_ICO.is_file():
-            try:
-                dlg.iconbitmap(str(ICON_ICO))
-            except Exception:
-                pass
+        _apply_win32_window_icon(dlg)
+        dlg.after(260, lambda: _apply_win32_window_icon(dlg))
 
         ctk.CTkLabel(
             dlg,
@@ -1747,6 +1824,8 @@ class WinControlDesktopApp:
             self._refresh_logs()
         self._refresh_once()
         self.root.deiconify()
+        _apply_win32_window_icon(self.root)
+        self.root.after(260, lambda: _apply_win32_window_icon(self.root))
         self.root.lift()
         self.root.focus_force()
 
@@ -1769,7 +1848,7 @@ class WinControlDesktopApp:
 
         menu = pystray.Menu(
             pystray.MenuItem("打开控制面板", lambda icon, item: self.show_window(), default=True),
-            pystray.MenuItem("打开使用 Wiki", lambda icon, item: self.root.after(0, self._open_wiki)),
+            pystray.MenuItem("打开操作手册", lambda icon, item: self.root.after(0, self._open_wiki)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "桌面遥控 (Remote)",

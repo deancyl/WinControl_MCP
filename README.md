@@ -1,12 +1,12 @@
 # WinControl_MCP
 
-[![Version](https://img.shields.io/badge/version-v0.2.13-0284c7.svg)](docs/README.md)
+[![Version](https://img.shields.io/badge/version-v0.2.14-0284c7.svg)](docs/README.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0f172a.svg)](docs/setup-and-gemini.md)
 [![Protocol](https://img.shields.io/badge/MCP-Streamable%20HTTP-22c55e.svg)](docs/architecture.md)
 
 面向 **Gemini Web Task** 与标准 MCP 客户端的轻量级、高安全 **Windows 原生 MCP Server**。通过 `cloudflared` 加密隧道安全暴露为公网 HTTPS Streamable HTTP 端点，配套原生低耗桌面托盘控制台（CustomTkinter），支持远程工作区文件治理、精确局部编辑、异步命令/Python 执行、双轨桌面遥控（UIA 后台优先 + 按需视觉截图）、Android ADB 调试桥接以及**多客户端实时连接监控**。
 
-> **本地离线阅读**：在 WinControl 原生控制台右上角或系统托盘右键菜单点击 **「使用 Wiki」**，即可离线打开内置交互式帮助手册 [`docs/wiki.html`](docs/wiki.html)。
+> **本地离线阅读**：在 WinControl 原生控制台右上角或系统托盘右键菜单点击 **「操作手册」**，即可离线打开面向新手的保姆级中文交互手册 [`docs/manual.html`](docs/manual.html)（含 Cloudflare Tunnel / Tailscale Funnel 注册与接入全流程）；开发者技术文档见 [`docs/README.md`](docs/README.md)。
 
 ---
 
@@ -54,7 +54,20 @@ flowchart LR
 
 ---
 
-## 完整 Wiki 导航
+## 文档导航：操作手册 vs 技术 Wiki
+
+### 面向所有用户（保姆级操作手册 · 内置于桌面客户端「操作手册」按钮）
+
+| 章节 | 内容简介 |
+| :--- | :--- |
+| **[一、认识界面与 3 分钟上手](docs/manual/01-quick-start.md)** | 启动方式、托盘圆点颜色含义、4 个页签速览 |
+| **[二、打通公网 (Cloudflare / Tailscale Funnel)](docs/manual/02-tunnel-cloudflare-tailscale.md)** | 有域名用 Cloudflare、零域名用 Tailscale Funnel 免费注册与配置全步骤 |
+| **[三、接入 Gemini 账号（单/多账号）](docs/manual/03-connect-gemini.md)** | 生成账号专属 URL、Gemini 网页填写步骤、老连接「绑定账号」 |
+| **[四、安全开关与桌面遥控](docs/manual/04-safety-and-controls.md)** | 日常黄金权限组合、30 秒审批弹窗怎么看、遥控急停与密钥轮换 |
+| **[五、高频玩法与提示词模板](docs/manual/05-daily-scenarios.md)** | 读长文档/ZIP、跑脚本、ADB 调手机、桌面遥控直接抄作业 |
+| **[六、常见问题 10 秒排障](docs/manual/06-faq.md)** | 红黄灯、连不上、Blocked 拦截与退出自启速查 |
+
+### 面向开发者（技术 Wiki）
 
 | 章节 | 内容简介 |
 | :--- | :--- |
