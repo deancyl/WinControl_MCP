@@ -439,6 +439,103 @@ def main() -> int:
         CFG["interactive_approval"] = orig_ia3
         CFG["l3_lease_until"] = orig_l3_3
         CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    # 18. v0.2.11 Multi-client session tracker, named URLs, /_internal/clients security & executing state
+    def _post_named(label: str, payload: dict) -> tuple[int, dict]:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{URL}/s/{TOKEN}/c/{label}/mcp",
+            data=data,
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            method="POST",
+        )
+        with OPENER.open(req, timeout=15) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+
+    # 18a. Security gates on /_internal/clients
+    try:
+        OPENER.open(urllib.request.Request(f"{URL}/_internal/clients", method="GET"), timeout=5)
+        raise AssertionError("/_internal/clients should reject missing Bearer")
+    except urllib.error.HTTPError as e:
+        assert e.code == 401, e.code
+    try:
+        OPENER.open(
+            urllib.request.Request(
+                f"{URL}/_internal/clients",
+                headers={"Authorization": f"Bearer {TOKEN}", "CF-Connecting-IP": "1.2.3.4"},
+                method="GET",
+            ),
+            timeout=5,
+        )
+        raise AssertionError("/_internal/clients should reject proxied CF-Connecting-IP")
+    except urllib.error.HTTPError as e:
+        assert e.code == 403, e.code
+
+    # 18b. Two distinct named clients + initialize clientInfo
+    c_a, _ = _post_named("gemini-alpha", {"jsonrpc": "2.0", "id": 101, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "GeminiTask", "version": "1.0"}}})
+    c_b, _ = _post_named("gemini-beta", {"jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": {"name": "win_sysinfo", "arguments": {}}})
+    assert c_a == 200 and c_b == 200, (c_a, c_b)
+
+    # 18c. Concurrent executing state detection
+    orig_prof4 = CFG.get("security_profile", "L1")
+    orig_ro4 = bool(CFG.get("read_only_mode", False))
+    orig_ia4 = bool(CFG.get("interactive_approval", True))
+    orig_l3_4 = float(CFG.get("l3_lease_until", 0) or 0)
+    exec_err: list[Exception] = []
+    try:
+        CFG.update({"security_profile": "L3", "read_only_mode": False, "interactive_approval": False})
+        CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        time.sleep(0.05)
+
+        def _slow_call() -> None:
+            try:
+                _post_named(
+                    "gemini-alpha",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 103,
+                        "method": "tools/call",
+                        "params": {"name": "win_run_python", "arguments": {"code": "import time; time.sleep(1.2); print('done')", "wait_sec": 5}},
+                    },
+                )
+            except Exception as ex:
+                exec_err.append(ex)
+
+        th = threading.Thread(target=_slow_call, daemon=True)
+        th.start()
+        saw_executing = False
+        for _ in range(15):
+            time.sleep(0.1)
+            req_i = urllib.request.Request(f"{URL}/_internal/clients", headers={"Authorization": f"Bearer {TOKEN}"}, method="GET")
+            with OPENER.open(req_i, timeout=5) as r:
+                snap = json.loads(r.read().decode("utf-8"))
+            alpha = next((c for c in snap["clients"] if c["client_id"] == "named:gemini-alpha"), None)
+            if alpha and alpha["status"] == "executing" and any(cc["tool"] == "win_run_python" for cc in alpha["current_calls"]):
+                saw_executing = True
+                break
+        th.join(timeout=10)
+        assert not exec_err, exec_err
+        assert saw_executing, "Expected named:gemini-alpha to enter executing state during win_run_python"
+
+        req_i2 = urllib.request.Request(f"{URL}/_internal/clients", headers={"Authorization": f"Bearer {TOKEN}"}, method="GET")
+        with OPENER.open(req_i2, timeout=5) as r:
+            snap2 = json.loads(r.read().decode("utf-8"))
+        cids = {c["client_id"] for c in snap2["clients"]}
+        assert "named:gemini-alpha" in cids and "named:gemini-beta" in cids, cids
+        alpha2 = next(c for c in snap2["clients"] if c["client_id"] == "named:gemini-alpha")
+        assert alpha2["status"] == "active" and alpha2["last_tool"] == "win_run_python" and alpha2["tool_calls"] >= 1, alpha2
+
+        req_clr = urllib.request.Request(f"{URL}/_internal/clients/clear", data=b"", headers={"Authorization": f"Bearer {TOKEN}"}, method="POST")
+        with OPENER.open(req_clr, timeout=5) as r:
+            clr_res = json.loads(r.read().decode("utf-8"))
+        assert clr_res.get("ok") is True, clr_res
+        print(f"[PASS] v0.2.11 multi-client tracker, named URLs, /_internal/clients 403/401 & executing state verified (clients={len(snap2['clients'])})")
+    finally:
+        CFG["security_profile"] = orig_prof4
+        CFG["read_only_mode"] = orig_ro4
+        CFG["interactive_approval"] = orig_ia4
+        CFG["l3_lease_until"] = orig_l3_4
+        CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return 0
 
 

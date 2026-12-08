@@ -1,15 +1,18 @@
-"""WinControl_MCP v0.2.5 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.2.11 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
 import ctypes
+import datetime
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import winsound
 from pathlib import Path
@@ -115,12 +118,29 @@ def _probe_runtime(cfg: dict[str, Any], autostart_cached: bool) -> dict[str, Any
     """Low-overhead runtime probe (no schtasks spawn, no global cmdline scan)."""
     host = str(cfg.get("bind_host", "127.0.0.1"))
     port = int(cfg.get("bind_port", 8767))
+    token = str(cfg.get("bearer_token", "")).strip()
     mcp_ok = False
     try:
         with _NO_PROXY_OPENER.open(f"http://{host}:{port}/health", timeout=1.0) as r:
             mcp_ok = json.loads(r.read().decode("utf-8")).get("status") == "ok"
     except Exception:
         pass
+
+    clients_snap: dict[str, Any] = {
+        "summary": {"total": 0, "executing": 0, "active": 0, "idle": 0, "offline": 0, "bg_tasks_running": 0},
+        "clients": [],
+        "running_tasks": [],
+    }
+    if mcp_ok:
+        try:
+            hdrs = {"Authorization": f"Bearer {token}"} if token else {}
+            req = urllib.request.Request(f"http://{host}:{port}/_internal/clients", headers=hdrs, method="GET")
+            with _NO_PROXY_OPENER.open(req, timeout=0.8) as r:
+                data = json.loads(r.read().decode("utf-8"))
+                if isinstance(data, dict) and "clients" in data:
+                    clients_snap = data
+        except Exception:
+            pass
 
     cf_pids: list[int] = []
     base_low = str(BASE_DIR).lower()
@@ -140,6 +160,7 @@ def _probe_runtime(cfg: dict[str, Any], autostart_cached: bool) -> dict[str, Any
         "autostart": autostart_cached,
         "profile": _get_profile(cfg),
         "ui_mode": _get_ui_mode(cfg),
+        "clients_snap": clients_snap,
     }
 
 
@@ -204,9 +225,9 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.10")
-        self.root.geometry("900x660")
-        self.root.minsize(820, 600)
+        self.root.title("WinControl MCP 控制台 v0.2.11")
+        self.root.geometry("920x670")
+        self.root.minsize(840, 600)
         if ICON_ICO.is_file():
             try:
                 self.root.iconbitmap(str(ICON_ICO))
@@ -221,8 +242,10 @@ class WinControlDesktopApp:
         self._stop_event = threading.Event()
         self._tray: pystray.Icon | None = None
         self._tray_lock = threading.Lock()
-        self._last_tray_sig: tuple[bool, bool, str, str] | None = None
+        self._last_tray_sig: tuple[Any, ...] | None = None
         self._last_state: dict[str, Any] = {}
+        self._last_clients_sig: str = ""
+        self._current_tab: str = "控制台与权限"
         self._autostart_cached: bool = False
         self._active_approvals: set[str] = set()
         self._explorer_pids: set[int] = set()
@@ -264,7 +287,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_box,
-            text="双轨混合桌面引擎 v0.2.10 · 低耗常驻托盘 + 实时安全隔离",
+            text="双轨混合桌面引擎 v0.2.11 · 低耗常驻托盘 + 多客户端实时监控",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -279,29 +302,44 @@ class WinControlDesktopApp:
         # 2. Live Status Strip
         bar = ctk.CTkFrame(self.root, corner_radius=10)
         bar.grid(row=1, column=0, padx=14, pady=(0, 6), sticky="ew")
-        bar.grid_columnconfigure((0, 1, 2), weight=1)
+        bar.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
         self.lbl_mcp = ctk.CTkLabel(bar, text="MCP (8767): 检测中...", font=ctk.CTkFont(size=13, weight="bold"))
-        self.lbl_mcp.grid(row=0, column=0, padx=14, pady=10, sticky="w")
+        self.lbl_mcp.grid(row=0, column=0, padx=(14, 6), pady=10, sticky="w")
 
-        self.lbl_cf = ctk.CTkLabel(bar, text="隧道 (cloudflared): 检测中...", font=ctk.CTkFont(size=13, weight="bold"))
-        self.lbl_cf.grid(row=0, column=1, padx=14, pady=10, sticky="w")
+        self.lbl_cf = ctk.CTkLabel(bar, text="隧道: 检测中...", font=ctk.CTkFont(size=13, weight="bold"))
+        self.lbl_cf.grid(row=0, column=1, padx=6, pady=10, sticky="w")
+
+        self.btn_clients_pill = ctk.CTkButton(
+            bar,
+            text="连接: 0 活跃",
+            height=28,
+            width=140,
+            fg_color="#1e293b",
+            hover_color="#334155",
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._jump_to_clients_tab,
+        )
+        self.btn_clients_pill.grid(row=0, column=2, padx=6, pady=8, sticky="w")
 
         right_st = ctk.CTkFrame(bar, fg_color="transparent")
-        right_st.grid(row=0, column=2, padx=14, pady=8, sticky="e")
+        right_st.grid(row=0, column=3, padx=(6, 14), pady=8, sticky="e")
         self.lbl_badge = ctk.CTkLabel(right_st, text="L1 | Remote: OFF", text_color="#38bdf8", font=ctk.CTkFont(size=12, weight="bold"))
         self.lbl_badge.pack(side="left", padx=(0, 10))
         self.btn_auto = ctk.CTkButton(right_st, text="开机自启: ...", width=124, fg_color="#334155", command=self._toggle_autostart)
         self.btn_auto.pack(side="left")
 
-        # 3. Three-Tab Workspace
+        # 3. Four-Tab Workspace
         self.tabs = ctk.CTkTabview(self.root, corner_radius=10, command=self._on_tab_changed)
         self.tabs.grid(row=2, column=0, padx=14, pady=(0, 12), sticky="nsew")
         tab_ctrl = self.tabs.add("控制台与权限")
+        tab_clients = self.tabs.add("活跃连接")
         tab_cfg = self.tabs.add("连接与安全设置")
         tab_logs = self.tabs.add("实时日志")
 
         self._build_control_tab(tab_ctrl)
+        self._build_clients_tab(tab_clients)
         self._build_settings_tab(tab_cfg)
         self._build_logs_tab(tab_logs)
 
@@ -376,6 +414,60 @@ class WinControlDesktopApp:
             fg_color="#334155",
             command=self._open_default_workspace,
         ).pack(side="right", padx=6)
+
+    def _build_clients_tab(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
+
+        top = ctk.CTkFrame(parent, corner_radius=8)
+        top.grid(row=0, column=0, padx=8, pady=(8, 6), sticky="ew")
+        top.grid_columnconfigure(0, weight=1)
+
+        self.lbl_clients_summary = ctk.CTkLabel(
+            top,
+            text="执行中: 0 · 活跃: 0 · 空闲: 0 · 离线: 0 · 后台任务: 0",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            anchor="w",
+        )
+        self.lbl_clients_summary.grid(row=0, column=0, padx=12, pady=10, sticky="w")
+
+        btns = ctk.CTkFrame(top, fg_color="transparent")
+        btns.grid(row=0, column=1, padx=10, pady=8, sticky="e")
+        ctk.CTkButton(
+            btns,
+            text="生成专属连接 URL",
+            width=136,
+            fg_color="#0284c7",
+            hover_color="#0369a1",
+            command=self._copy_named_endpoint,
+        ).pack(side="left", padx=4)
+        ctk.CTkButton(
+            btns,
+            text="刷新",
+            width=62,
+            fg_color="#334155",
+            command=lambda: threading.Thread(target=self._refresh_once, daemon=True).start(),
+        ).pack(side="left", padx=4)
+        ctk.CTkButton(
+            btns,
+            text="清理离线",
+            width=76,
+            fg_color="#475569",
+            command=self._clear_offline_clients,
+        ).pack(side="left", padx=(4, 0))
+
+        self.clients_scroll = ctk.CTkScrollableFrame(parent, corner_radius=8, fg_color="transparent")
+        self.clients_scroll.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="nsew")
+        self.clients_scroll.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            self.clients_scroll,
+            text="等待客户端连接中...\n现有 Gemini Task 无需修改 URL 即可按网段/会话自动识别；新增 Task 可点右上角「生成专属连接 URL」精准命名区分。",
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=12),
+            justify="left",
+            anchor="w",
+        ).grid(row=0, column=0, padx=12, pady=18, sticky="w")
 
     def _build_settings_tab(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
@@ -861,9 +953,248 @@ class WinControlDesktopApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_tab_changed(self) -> None:
-        if self.tabs.get() == "实时日志":
+        tab = self.tabs.get()
+        self._current_tab = tab
+        if tab == "实时日志":
             self._log_sig = None
             self._refresh_logs()
+        elif tab == "活跃连接":
+            self._last_clients_sig = ""
+            threading.Thread(target=self._refresh_once, daemon=True).start()
+
+    def _jump_to_clients_tab(self) -> None:
+        self.tabs.set("活跃连接")
+        self._on_tab_changed()
+
+    def _copy_named_endpoint(self) -> None:
+        dlg = ctk.CTkInputDialog(
+            text="输入该 MCP 客户端的专属名称（如 gemini-1、研究助手、android调试）：",
+            title="生成专属 MCP 连接 URL",
+        )
+        raw = dlg.get_input()
+        if not raw or not raw.strip():
+            return
+        label = re.sub(r"[\x00-\x1f\x7f/\\]+", "", raw.strip())[:32]
+        if not label:
+            return
+        cfg = _read_cfg()
+        domain = str(cfg.get("public_domain", "thinkbook.299868.xyz")).strip() or "thinkbook.299868.xyz"
+        token = str(cfg.get("bearer_token", "")).strip()
+        encoded = urllib.parse.quote(label, safe="")
+        url = f"https://{domain}/s/{token}/c/{encoded}/mcp"
+        self.root.clipboard_clear()
+        self.root.clipboard_append(url)
+        self.lbl_sub.configure(text=f"已复制专属连接 URL [{label}] 到剪贴板")
+
+    def _clear_offline_clients(self) -> None:
+        def worker() -> None:
+            cfg = _read_cfg()
+            host = str(cfg.get("bind_host", "127.0.0.1"))
+            port = int(cfg.get("bind_port", 8767))
+            token = str(cfg.get("bearer_token", "")).strip()
+            try:
+                hdrs = {"Authorization": f"Bearer {token}"} if token else {}
+                req = urllib.request.Request(
+                    f"http://{host}:{port}/_internal/clients/clear",
+                    data=b"",
+                    headers=hdrs,
+                    method="POST",
+                )
+                with _NO_PROXY_OPENER.open(req, timeout=1.5) as r:
+                    res = json.loads(r.read().decode("utf-8"))
+                    n = int(res.get("removed", 0))
+                    self.root.after(0, lambda: self.lbl_sub.configure(text=f"已清理 {n} 条离线客户端记录"))
+            except Exception as exc:
+                self.root.after(0, lambda: self.lbl_sub.configure(text=f"清理失败: {exc}"))
+            self._last_clients_sig = ""
+            self._refresh_once()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _fmt_ago(sec: float) -> str:
+        s = max(0, int(sec))
+        if s < 5:
+            return "刚刚"
+        if s < 60:
+            return f"{s}秒前"
+        m, rem = divmod(s, 60)
+        if m < 60:
+            return f"{m}分{rem}秒前" if rem else f"{m}分钟前"
+        h, m2 = divmod(m, 60)
+        return f"{h}小时{m2}分前"
+
+    def _render_clients(self, snap: dict[str, Any], mcp_ok: bool) -> None:
+        summary = snap.get("summary") or {}
+        clients = snap.get("clients") or []
+        running_tasks = snap.get("running_tasks") or []
+
+        n_exec = int(summary.get("executing", 0))
+        n_act = int(summary.get("active", 0))
+        n_idle = int(summary.get("idle", 0))
+        n_off = int(summary.get("offline", 0))
+        n_bg = int(summary.get("bg_tasks_running", 0))
+
+        self.lbl_clients_summary.configure(
+            text=f"执行中: {n_exec} · 活跃: {n_act} · 空闲: {n_idle} · 离线: {n_off} · 后台任务: {n_bg}"
+        )
+
+        # Build lightweight signature to avoid redundant widget rebuilds when idle
+        sig_payload = (
+            mcp_ok,
+            n_exec,
+            n_act,
+            n_idle,
+            n_off,
+            n_bg,
+            [
+                (
+                    c.get("client_id"),
+                    c.get("label"),
+                    c.get("status"),
+                    c.get("total_requests"),
+                    c.get("tool_calls"),
+                    c.get("last_tool"),
+                    int(float(c.get("ago_sec", 0)) // 5),
+                    c.get("current_calls"),
+                    c.get("bg_tasks"),
+                )
+                for c in clients
+            ],
+            running_tasks,
+        )
+        sig = json.dumps(sig_payload, ensure_ascii=False, sort_keys=True)
+        if sig == self._last_clients_sig:
+            return
+        self._last_clients_sig = sig
+
+        for child in self.clients_scroll.winfo_children():
+            child.destroy()
+
+        if not mcp_ok:
+            ctk.CTkLabel(
+                self.clients_scroll,
+                text="MCP 服务当前离线，请点击右上角「启动全部」后查看活跃连接。",
+                text_color="#ef4444",
+                font=ctk.CTkFont(size=13),
+            ).grid(row=0, column=0, padx=12, pady=18, sticky="w")
+            return
+
+        if not clients:
+            ctk.CTkLabel(
+                self.clients_scroll,
+                text="暂无已记录的 MCP 客户端连接。\n\n• 现有 Gemini Task 发起任意一次工具调用或心跳后，将自动按网段/会话在此显示；\n• 未来接入更多 Task 时，建议点击右上角「生成专属连接 URL」为每个 Task 分配独立名称。",
+                text_color="#94a3b8",
+                font=ctk.CTkFont(size=12),
+                justify="left",
+                anchor="w",
+            ).grid(row=0, column=0, padx=12, pady=18, sticky="w")
+            return
+
+        st_meta = {
+            "executing": ("● 执行中", "#38bdf8", "#0c4a6e"),
+            "active": ("● 活跃", "#22c55e", "#14532d"),
+            "idle": ("● 空闲", "#f59e0b", "#451a03"),
+            "offline": ("○ 离线", "#64748b", "#1e293b"),
+        }
+
+        for idx, c in enumerate(clients):
+            st_key = str(c.get("status", "offline"))
+            st_text, st_color, badge_bg = st_meta.get(st_key, st_meta["offline"])
+            border_c = "#0284c7" if st_key == "executing" else ("#166534" if st_key == "active" else "#334155")
+
+            card = ctk.CTkFrame(self.clients_scroll, corner_radius=10, border_width=1, border_color=border_c)
+            card.grid(row=idx, column=0, padx=4, pady=5, sticky="ew")
+            card.grid_columnconfigure(0, weight=1)
+
+            # Row 0: Name + Named tag + Status badge + Relative time
+            r0 = ctk.CTkFrame(card, fg_color="transparent")
+            r0.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="ew")
+            name_txt = str(c.get("label", c.get("client_id", "unknown")))
+            if c.get("is_named"):
+                name_txt = f"[专属] {name_txt}"
+            ctk.CTkLabel(r0, text=name_txt, font=ctk.CTkFont(size=14, weight="bold")).pack(side="left")
+
+            badge = ctk.CTkLabel(
+                r0,
+                text=f" {st_text} ",
+                text_color=st_color,
+                fg_color=badge_bg,
+                corner_radius=6,
+                font=ctk.CTkFont(size=11, weight="bold"),
+            )
+            badge.pack(side="left", padx=10)
+
+            sse_cnt = int(c.get("active_sse", 0))
+            if sse_cnt > 0:
+                ctk.CTkLabel(
+                    r0,
+                    text=f"SSE×{sse_cnt}",
+                    text_color="#a78bfa",
+                    font=ctk.CTkFont(size=11, weight="bold"),
+                ).pack(side="left", padx=(0, 8))
+
+            ago_txt = self._fmt_ago(float(c.get("ago_sec", 0)))
+            ctk.CTkLabel(r0, text=f"最近活动: {ago_txt}", text_color="#94a3b8", font=ctk.CTkFont(size=11)).pack(side="right")
+
+            # Row 1: Current executing calls / background tasks OR last tool summary
+            cur_calls = c.get("current_calls") or []
+            bg_tasks = c.get("bg_tasks") or []
+            if cur_calls or bg_tasks:
+                lines: list[str] = []
+                for call in cur_calls:
+                    s_part = f"({call['summary']})" if call.get("summary") else ""
+                    lines.append(f"▶ 正在执行: {call.get('tool', '?')}{s_part} · {call.get('elapsed_sec', 0)}s")
+                for bt in bg_tasks:
+                    lines.append(
+                        f"⚙ 后台任务 {bt.get('task_id')} (PID {bt.get('pid')}): {bt.get('command', '')} · {bt.get('elapsed_sec', 0)}s"
+                    )
+                act_box = ctk.CTkFrame(card, fg_color="#0f172a", corner_radius=6)
+                act_box.grid(row=1, column=0, padx=12, pady=(2, 4), sticky="ew")
+                ctk.CTkLabel(
+                    act_box,
+                    text="\n".join(lines),
+                    text_color="#7dd3fc",
+                    font=ctk.CTkFont(family="Consolas", size=12),
+                    justify="left",
+                    anchor="w",
+                ).pack(fill="x", padx=10, pady=6)
+            else:
+                last_tool = str(c.get("last_tool", "") or "")
+                last_method = str(c.get("last_method", "") or "")
+                if last_tool:
+                    ok_mark = "✓" if c.get("last_ok", True) else "✗"
+                    s_part = f"({c['last_summary']})" if c.get("last_summary") else ""
+                    detail = f"最近调用: {ok_mark} {last_tool}{s_part} · {c.get('last_duration_ms', 0)}ms"
+                elif last_method:
+                    detail = f"最近协议交互: {last_method}"
+                else:
+                    detail = "已握手，等待工具调用"
+                ctk.CTkLabel(
+                    card,
+                    text=detail,
+                    text_color="#cbd5e1",
+                    font=ctk.CTkFont(family="Consolas", size=11),
+                    anchor="w",
+                ).grid(row=1, column=0, padx=12, pady=(2, 4), sticky="ew")
+
+            # Row 2: Metadata footer
+            first_ts = float(c.get("first_seen", 0) or 0)
+            first_str = datetime.datetime.fromtimestamp(first_ts).strftime("%H:%M:%S") if first_ts > 0 else "-"
+            meta_parts = [
+                f"来源: {c.get('ip_group', '?')} (最近 {c.get('last_ip', '?')})",
+                f"工具调用: {c.get('tool_calls', 0)} / 请求: {c.get('total_requests', 0)}",
+                f"首次连接: {first_str}",
+            ]
+            if c.get("client_info"):
+                meta_parts.insert(1, f"标识: {c['client_info']}")
+            ctk.CTkLabel(
+                card,
+                text="  |  ".join(meta_parts),
+                text_color="#64748b",
+                font=ctk.CTkFont(size=11),
+                anchor="w",
+            ).grid(row=2, column=0, padx=12, pady=(0, 10), sticky="ew")
 
     def _switch_log(self, src: str) -> None:
         self._log_src = src
@@ -971,13 +1302,17 @@ class WinControlDesktopApp:
 
             threading.Thread(target=_heal_tunnel, daemon=True).start()
 
-        tray_sig = (bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")))
+        c_sum = (st.get("clients_snap") or {}).get("summary") or {}
+        n_exec = int(c_sum.get("executing", 0))
+        n_live = n_exec + int(c_sum.get("active", 0))
+        tray_sig = (bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")), n_live, n_exec)
         if self._tray is not None and tray_sig != self._last_tray_sig:
             self._last_tray_sig = tray_sig
-            self._tray.icon = _make_tray_icon(*tray_sig)
+            self._tray.icon = _make_tray_icon(bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")))
+            c_txt = f" | 连接:{n_live}({n_exec}执行中)" if n_exec > 0 else f" | 连接:{n_live}"
             self._tray.title = (
                 f"WinControl MCP [{PROFILES[st['profile']]} | Remote:{st.get('ui_mode', 'off').upper()}] | "
-                f"MCP:{'ON' if st['mcp_ok'] else 'OFF'} | 隧道:{'ON' if st['cf_ok'] else 'OFF'}"
+                f"MCP:{'ON' if st['mcp_ok'] else 'OFF'} | 隧道:{'ON' if st['cf_ok'] else 'OFF'}{c_txt}"
             )
             self._tray.update_menu()
 
@@ -987,6 +1322,22 @@ class WinControlDesktopApp:
 
         cf_txt = f"隧道: ● 已连接 (PID {','.join(map(str, st['cf_pids']))})" if st["cf_ok"] else "隧道: ● 未连接"
         self.lbl_cf.configure(text=cf_txt, text_color="#22c55e" if st["cf_ok"] else "#f59e0b")
+
+        snap = st.get("clients_snap") or {}
+        c_sum = snap.get("summary") or {}
+        n_exec = int(c_sum.get("executing", 0))
+        n_live = n_exec + int(c_sum.get("active", 0))
+        n_idle = int(c_sum.get("idle", 0))
+        if not st["mcp_ok"]:
+            self.btn_clients_pill.configure(text="连接: 离线", fg_color="#1e293b", text_color="#64748b")
+        elif n_exec > 0:
+            self.btn_clients_pill.configure(text=f"连接: {n_live} 活跃 · {n_exec} 执行中", fg_color="#0c4a6e", text_color="#38bdf8")
+        elif n_live > 0:
+            self.btn_clients_pill.configure(text=f"连接: {n_live} 活跃", fg_color="#14532d", text_color="#4ade80")
+        elif n_idle > 0:
+            self.btn_clients_pill.configure(text=f"连接: {n_idle} 空闲", fg_color="#451a03", text_color="#fbbf24")
+        else:
+            self.btn_clients_pill.configure(text="连接: 0 活跃", fg_color="#1e293b", text_color="#94a3b8")
 
         self.btn_auto.configure(text="开机自启: 已开启" if st["autostart"] else "开机自启: 未开启")
 
@@ -1013,8 +1364,12 @@ class WinControlDesktopApp:
             self.btn_ui_lease.configure(text="遥控 15分", fg_color="#7e22ce", hover_color="#6b21a8", command=lambda: self._grant_ui_lease(15))
             self.lbl_badge.configure(text=f"{prof} | Remote: {ui_mode.upper()}", text_color="#38bdf8" if ui_mode == "off" else "#fbbf24")
 
-        if self.root.state() != "withdrawn" and self.tabs.get() == "实时日志":
-            self._refresh_logs()
+        if self.root.state() != "withdrawn":
+            cur_tab = self.tabs.get()
+            if cur_tab == "实时日志":
+                self._refresh_logs()
+            elif cur_tab == "活跃连接":
+                self._render_clients(snap, bool(st["mcp_ok"]))
 
     def _recreate_tray(self) -> None:
         """Rebuild tray icon after explorer.exe restart or sleep/wake resume."""
@@ -1050,7 +1405,12 @@ class WinControlDesktopApp:
                     self.show_window()
 
                 is_hidden = self.root.state() == "withdrawn"
-                probe_interval = 12.0 if is_hidden else 4.0
+                if is_hidden:
+                    probe_interval = 12.0
+                elif self._current_tab == "活跃连接":
+                    probe_interval = 1.5
+                else:
+                    probe_interval = 4.0
                 if now - last_probe >= probe_interval:
                     last_probe = now
                     self._refresh_once()

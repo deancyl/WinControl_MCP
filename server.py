@@ -1,9 +1,10 @@
-"""WinControl_MCP v0.2.10: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.11: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
 import ast
 import base64
+import contextvars
 import datetime
 import fnmatch
 import hashlib
@@ -355,7 +356,7 @@ class _AccessLogFilter(logging.Filter):
         try:
             args = record.args
             if isinstance(args, tuple) and len(args) >= 5:
-                if str(args[2]) == "/health" and int(args[4]) == 200:
+                if str(args[2]) in ("/health", "/_internal/clients") and int(args[4]) == 200:
                     return False
         except Exception:
             pass
@@ -644,6 +645,7 @@ class TaskRecord:
     started_at: float
     proc: subprocess.Popen[bytes]
     cleanup_file: Path | None = None
+    client_id: str = ""
     exit_code: int | None = None
     finished_at: float | None = None
     done_event: threading.Event = field(default_factory=threading.Event)
@@ -771,6 +773,7 @@ def _launch_managed_process(
         started_at=time.time(),
         proc=proc,
         cleanup_file=cleanup_file,
+        client_id=_CURRENT_CLIENT_ID.get(),
     )
     with _TASKS_LOCK:
         _TASKS[task_id] = rec
@@ -1833,6 +1836,380 @@ _AUTH_BANS: dict[str, float] = {}
 _LAST_RATE_PRUNE: float = 0.0
 _RATE_LOCK = threading.Lock()
 
+# ---------------------------------------------------------------------------
+# Multi-Client Session & In-Flight Execution Tracker
+# ---------------------------------------------------------------------------
+CLIENT_ACTIVE_SEC = 120.0
+CLIENT_IDLE_SEC = 900.0
+MAX_TRACKED_CLIENTS = 50
+MAX_INSPECT_BODY_BYTES = 4 * 1024 * 1024
+
+_CURRENT_CLIENT_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_CURRENT_CLIENT_ID", default="")
+
+
+@dataclass
+class InFlightCall:
+    call_id: str
+    tool: str
+    summary: str
+    started_at: float
+
+
+@dataclass
+class ClientSessionInfo:
+    client_id: str
+    label: str
+    is_named: bool
+    ip_group: str
+    last_ip: str
+    client_info: str = ""
+    user_agent: str = ""
+    first_seen: float = 0.0
+    last_seen: float = 0.0
+    total_requests: int = 0
+    tool_calls: int = 0
+    last_method: str = ""
+    last_tool: str = ""
+    last_summary: str = ""
+    last_duration_ms: int = 0
+    last_ok: bool = True
+    active_sse: int = 0
+    in_flight: dict[str, InFlightCall] = field(default_factory=dict)
+
+
+_CLIENTS: dict[str, ClientSessionInfo] = {}
+_CLIENTS_LOCK = threading.Lock()
+
+
+def _sanitize_client_label(raw: str) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f/\\]+", "", raw.strip())
+    return cleaned[:32]
+
+
+def _ip_group_for(ip: str) -> str:
+    ip_s = ip.strip()
+    if ip_s in ("127.0.0.1", "::1", "localhost", ""):
+        return "localhost"
+    if "." in ip_s:
+        parts = ip_s.split(".")
+        if len(parts) == 4:
+            return f"{parts[0]}.{parts[1]}.{parts[2]}.*"
+    if ":" in ip_s:
+        parts = [p for p in ip_s.split(":") if p]
+        if len(parts) >= 4:
+            return ":".join(parts[:4]) + "::/64"
+    return ip_s[:32]
+
+
+def _short_ua(ua: str) -> str:
+    s = ua.strip()
+    if not s:
+        return ""
+    first = s.split()[0]
+    return first[:36]
+
+
+def _summarize_tool_args(tool_name: str, arguments: Any) -> str:
+    if not isinstance(arguments, dict) or not arguments:
+        return ""
+    preferred_keys = (
+        "command",
+        "path",
+        "paths",
+        "action",
+        "pattern",
+        "query",
+        "mode",
+        "task_id",
+        "element_id",
+        "title",
+        "code",
+    )
+    parts: list[str] = []
+    for k in preferred_keys:
+        if k in arguments and arguments[k] not in (None, "", []):
+            val = arguments[k]
+            if isinstance(val, list):
+                txt = f"[{len(val)} items]"
+            else:
+                txt = str(val).replace("\r", " ").replace("\n", " ").strip()
+                if len(txt) > 42:
+                    txt = txt[:39] + "..."
+            parts.append(f"{k}={txt}")
+            if len(parts) >= 2:
+                break
+    summary = ", ".join(parts)
+    if not summary:
+        first_k = next(iter(arguments.keys()))
+        val = str(arguments[first_k]).replace("\r", " ").replace("\n", " ").strip()
+        summary = f"{first_k}={val[:36]}"
+    return _redact_log_text(summary)[:72]
+
+
+def _resolve_client_identity(
+    explicit_label: str,
+    mcp_session_id: str,
+    ip: str,
+    user_agent: str,
+) -> tuple[str, str, bool, str]:
+    ip_grp = _ip_group_for(ip)
+    if explicit_label:
+        return f"named:{explicit_label}", explicit_label, True, ip_grp
+    if mcp_session_id:
+        short_sid = re.sub(r"[^A-Za-z0-9_-]", "", mcp_session_id)[:12] or "sess"
+        return f"sess:{short_sid}", f"Session {short_sid[:8]} ({ip_grp})", False, ip_grp
+    ua_tag = _short_ua(user_agent)
+    default_label = f"MCP ({ip_grp})" if not ua_tag else f"{ua_tag} ({ip_grp})"
+    return f"net:{ip_grp}", default_label, False, ip_grp
+
+
+def _extract_rpc_meta(body_bytes: bytes) -> tuple[str, str, str, str]:
+    """Return (rpc_method, client_info, tool_name, tool_summary) from JSON-RPC payload."""
+    if not body_bytes:
+        return "", "", "", ""
+    try:
+        payload = json.loads(body_bytes.decode("utf-8"))
+    except Exception:
+        return "", "", "", ""
+    items = payload if isinstance(payload, list) else [payload]
+    rpc_method = ""
+    client_info = ""
+    tool_name = ""
+    tool_summary = ""
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        m = str(item.get("method", "") or "")
+        if m and not rpc_method:
+            rpc_method = m
+        params = item.get("params")
+        if not isinstance(params, dict):
+            continue
+        if m == "initialize":
+            ci = params.get("clientInfo")
+            if isinstance(ci, dict):
+                cname = str(ci.get("name", "") or "").strip()
+                cver = str(ci.get("version", "") or "").strip()
+                client_info = f"{cname} {cver}".strip()[:48] if cname else ""
+        elif m == "tools/call":
+            tname = str(params.get("name", "") or "").strip()
+            if tname:
+                rpc_method = "tools/call"
+                tool_name = tname
+                tool_summary = _summarize_tool_args(tname, params.get("arguments"))
+                break
+    return rpc_method, client_info, tool_name, tool_summary
+
+
+def _prune_clients_locked() -> None:
+    if len(_CLIENTS) <= MAX_TRACKED_CLIENTS:
+        return
+    removable = sorted(
+        (c for c in _CLIENTS.values() if not c.in_flight and c.active_sse <= 0),
+        key=lambda c: c.last_seen,
+    )
+    for c in removable[: max(0, len(_CLIENTS) - MAX_TRACKED_CLIENTS)]:
+        _CLIENTS.pop(c.client_id, None)
+
+
+def _client_track_begin(
+    client_id: str,
+    default_label: str,
+    is_named: bool,
+    ip_grp: str,
+    ip: str,
+    user_agent: str,
+    rpc_method: str,
+    client_info: str,
+    tool_name: str,
+    tool_summary: str,
+    is_sse: bool,
+) -> str:
+    now = time.time()
+    call_id = ""
+    with _CLIENTS_LOCK:
+        rec = _CLIENTS.get(client_id)
+        if rec is None:
+            rec = ClientSessionInfo(
+                client_id=client_id,
+                label=default_label,
+                is_named=is_named,
+                ip_group=ip_grp,
+                last_ip=ip,
+                first_seen=now,
+                last_seen=now,
+            )
+            _CLIENTS[client_id] = rec
+            _prune_clients_locked()
+        rec.last_seen = now
+        rec.last_ip = ip
+        rec.ip_group = ip_grp
+        if user_agent:
+            rec.user_agent = _short_ua(user_agent)
+        if client_info:
+            rec.client_info = client_info
+            if not rec.is_named:
+                rec.label = f"{client_info} ({ip_grp})"
+        rec.total_requests += 1
+        if rpc_method:
+            rec.last_method = rpc_method
+        if is_sse:
+            rec.active_sse += 1
+        if tool_name:
+            rec.tool_calls += 1
+            call_id = uuid.uuid4().hex[:10]
+            rec.in_flight[call_id] = InFlightCall(
+                call_id=call_id,
+                tool=tool_name,
+                summary=tool_summary,
+                started_at=now,
+            )
+    return call_id
+
+
+def _client_track_end(
+    client_id: str,
+    call_id: str,
+    tool_name: str,
+    tool_summary: str,
+    started_at: float,
+    ok: bool,
+    is_sse: bool,
+) -> None:
+    now = time.time()
+    dur_ms = max(0, int((now - started_at) * 1000))
+    with _CLIENTS_LOCK:
+        rec = _CLIENTS.get(client_id)
+        if rec is None:
+            return
+        rec.last_seen = now
+        if is_sse:
+            rec.active_sse = max(0, rec.active_sse - 1)
+        if call_id:
+            rec.in_flight.pop(call_id, None)
+        if tool_name:
+            rec.last_tool = tool_name
+            rec.last_summary = tool_summary
+            rec.last_duration_ms = dur_ms
+            rec.last_ok = ok
+
+
+def _compute_client_status(rec: ClientSessionInfo, bg_count: int, now: float) -> str:
+    if rec.in_flight or bg_count > 0:
+        return "executing"
+    if rec.active_sse > 0 or (now - rec.last_seen) <= CLIENT_ACTIVE_SEC:
+        return "active"
+    if (now - rec.last_seen) <= CLIENT_IDLE_SEC:
+        return "idle"
+    return "offline"
+
+
+def _build_clients_snapshot() -> dict[str, Any]:
+    now = time.time()
+    running_tasks: list[dict[str, Any]] = []
+    bg_by_client: dict[str, list[dict[str, Any]]] = {}
+    with _TASKS_LOCK:
+        for t in _TASKS.values():
+            if t.exit_code is None:
+                item = {
+                    "task_id": t.task_id,
+                    "pid": t.pid,
+                    "command": _redact_log_text(t.command)[:80],
+                    "elapsed_sec": round(max(0.0, now - t.started_at), 1),
+                    "client_id": t.client_id,
+                }
+                running_tasks.append(item)
+                if t.client_id:
+                    bg_by_client.setdefault(t.client_id, []).append(item)
+
+    status_rank = {"executing": 0, "active": 1, "idle": 2, "offline": 3}
+    counts = {"executing": 0, "active": 0, "idle": 0, "offline": 0}
+    client_rows: list[dict[str, Any]] = []
+
+    with _CLIENTS_LOCK:
+        for rec in _CLIENTS.values():
+            bg_list = bg_by_client.get(rec.client_id, [])
+            st = _compute_client_status(rec, len(bg_list), now)
+            counts[st] += 1
+            cur_calls = [
+                {
+                    "tool": c.tool,
+                    "summary": c.summary,
+                    "elapsed_sec": round(max(0.0, now - c.started_at), 1),
+                }
+                for c in sorted(rec.in_flight.values(), key=lambda x: x.started_at)
+            ]
+            client_rows.append(
+                {
+                    "client_id": rec.client_id,
+                    "label": rec.label,
+                    "is_named": rec.is_named,
+                    "status": st,
+                    "ip_group": rec.ip_group,
+                    "last_ip": rec.last_ip,
+                    "client_info": rec.client_info or rec.user_agent,
+                    "first_seen": rec.first_seen,
+                    "last_seen": rec.last_seen,
+                    "ago_sec": round(max(0.0, now - rec.last_seen), 1),
+                    "total_requests": rec.total_requests,
+                    "tool_calls": rec.tool_calls,
+                    "last_method": rec.last_method,
+                    "last_tool": rec.last_tool,
+                    "last_summary": rec.last_summary,
+                    "last_duration_ms": rec.last_duration_ms,
+                    "last_ok": rec.last_ok,
+                    "active_sse": rec.active_sse,
+                    "current_calls": cur_calls,
+                    "bg_tasks": bg_list,
+                }
+            )
+
+    client_rows.sort(key=lambda r: (status_rank.get(r["status"], 9), -float(r["last_seen"])))
+    return {
+        "now": now,
+        "summary": {
+            "total": len(client_rows),
+            "executing": counts["executing"],
+            "active": counts["active"],
+            "idle": counts["idle"],
+            "offline": counts["offline"],
+            "bg_tasks_running": len(running_tasks),
+        },
+        "clients": client_rows,
+        "running_tasks": running_tasks,
+    }
+
+
+def _clear_offline_clients() -> int:
+    now = time.time()
+    bg_ids: set[str] = set()
+    with _TASKS_LOCK:
+        for t in _TASKS.values():
+            if t.exit_code is None and t.client_id:
+                bg_ids.add(t.client_id)
+    removed = 0
+    with _CLIENTS_LOCK:
+        to_del = [
+            cid
+            for cid, rec in _CLIENTS.items()
+            if _compute_client_status(rec, 1 if cid in bg_ids else 0, now) == "offline"
+        ]
+        for cid in to_del:
+            del _CLIENTS[cid]
+            removed += 1
+    return removed
+
+
+def _is_strict_local_request(scope: dict[str, Any], headers: dict[bytes, bytes]) -> bool:
+    client = scope.get("client")
+    peer = str(client[0]) if client else ""
+    if peer not in ("127.0.0.1", "::1"):
+        return False
+    for proxy_hdr in (b"cf-connecting-ip", b"cf-ray", b"x-forwarded-for", b"x-real-ip"):
+        if proxy_hdr in headers:
+            return False
+    return True
+
 
 def _prune_rate_tables_locked(now: float) -> None:
     global _LAST_RATE_PRUNE
@@ -1879,9 +2256,32 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 await resp(scope, receive, send)
             return
 
-        if BEARER_TOKEN:
+        if path == "/_internal/clients" or path == "/_internal/clients/clear":
             headers = dict(scope.get("headers", []))
-            ip = _client_ip(scope, headers)
+            if not _is_strict_local_request(scope, headers):
+                resp = JSONResponse({"error": "Forbidden"}, status_code=403)
+                await resp(scope, receive, send)
+                return
+            if BEARER_TOKEN:
+                auth_val = headers.get(b"authorization", b"").decode("latin-1")
+                if not hmac.compare_digest(auth_val, f"Bearer {BEARER_TOKEN}"):
+                    resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
+                    await resp(scope, receive, send)
+                    return
+            if path == "/_internal/clients/clear" and scope.get("method", "GET") == "POST":
+                removed = _clear_offline_clients()
+                resp = JSONResponse({"ok": True, "removed": removed})
+                await resp(scope, receive, send)
+                return
+            resp = JSONResponse(_build_clients_snapshot())
+            await resp(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        ip = _client_ip(scope, headers)
+        explicit_label = ""
+
+        if BEARER_TOKEN:
             now = time.time()
 
             with _RATE_LOCK:
@@ -1899,7 +2299,13 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 parts = rest.split("/", 1)
                 if len(parts) == 2 and hmac.compare_digest(parts[0], BEARER_TOKEN):
                     authed = True
-                    new_path = "/" + parts[1]
+                    tail = parts[1]
+                    if tail.startswith("c/"):
+                        c_parts = tail[2:].split("/", 1)
+                        if len(c_parts) == 2 and c_parts[0]:
+                            explicit_label = _sanitize_client_label(urllib.parse.unquote(c_parts[0]))
+                            tail = c_parts[1]
+                    new_path = "/" + tail
                     scope = dict(scope)
                     scope["path"] = new_path
                     scope["raw_path"] = new_path.encode("utf-8")
@@ -1923,6 +2329,109 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
                 await resp(scope, receive, send)
                 return
+
+        if not explicit_label and scope.get("query_string"):
+            qs = urllib.parse.parse_qs(scope["query_string"].decode("utf-8", errors="ignore"))
+            q_client = (qs.get("client") or [""])[0]
+            if q_client:
+                explicit_label = _sanitize_client_label(q_client)
+
+        effective_path = scope.get("path", "")
+        if effective_path == "/mcp":
+            method = str(scope.get("method", "GET")).upper()
+            ua = headers.get(b"user-agent", b"").decode("latin-1", errors="ignore")
+            mcp_sid = headers.get(b"mcp-session-id", b"").decode("latin-1", errors="ignore").strip()
+            client_id, default_label, is_named, ip_grp = _resolve_client_identity(
+                explicit_label, mcp_sid, ip, ua
+            )
+
+            rpc_method = ""
+            client_info = ""
+            tool_name = ""
+            tool_summary = ""
+            forward_receive = receive
+
+            if method == "POST":
+                cl_raw = headers.get(b"content-length", b"").decode("latin-1", errors="ignore").strip()
+                can_inspect = True
+                if cl_raw.isdigit() and int(cl_raw) > MAX_INSPECT_BODY_BYTES:
+                    can_inspect = False
+                if can_inspect:
+                    chunks: list[bytes] = []
+                    total_len = 0
+                    overflowed = False
+                    while True:
+                        msg = await receive()
+                        if msg.get("type") != "http.request":
+                            break
+                        chunk = msg.get("body", b"")
+                        if chunk:
+                            chunks.append(chunk)
+                            total_len += len(chunk)
+                            if total_len > MAX_INSPECT_BODY_BYTES:
+                                overflowed = True
+                                break
+                        if not msg.get("more_body", False):
+                            break
+                    buffered = b"".join(chunks)
+                    if not overflowed:
+                        rpc_method, client_info, tool_name, tool_summary = _extract_rpc_meta(buffered)
+
+                    sent_buf = False
+
+                    async def _replay_receive() -> dict[str, Any]:
+                        nonlocal sent_buf
+                        if not sent_buf:
+                            sent_buf = True
+                            return {"type": "http.request", "body": buffered, "more_body": overflowed}
+                        return await receive()
+
+                    forward_receive = _replay_receive
+
+            is_sse = method == "GET"
+            started_at = time.time()
+            call_id = _client_track_begin(
+                client_id=client_id,
+                default_label=default_label,
+                is_named=is_named,
+                ip_grp=ip_grp,
+                ip=ip,
+                user_agent=ua,
+                rpc_method=rpc_method or method,
+                client_info=client_info,
+                tool_name=tool_name,
+                tool_summary=tool_summary,
+                is_sse=is_sse,
+            )
+
+            status_code = 200
+
+            async def _tracking_send(message: dict[str, Any]) -> None:
+                nonlocal status_code
+                if message.get("type") == "http.response.start":
+                    status_code = int(message.get("status", 200))
+                await send(message)
+
+            ctx_tok = _CURRENT_CLIENT_ID.set(client_id)
+            ok = True
+            try:
+                await _mcp_app(scope, forward_receive, _tracking_send)
+                ok = 200 <= status_code < 400
+            except Exception:
+                ok = False
+                raise
+            finally:
+                _CURRENT_CLIENT_ID.reset(ctx_tok)
+                _client_track_end(
+                    client_id=client_id,
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    tool_summary=tool_summary,
+                    started_at=started_at,
+                    ok=ok,
+                    is_sse=is_sse,
+                )
+            return
 
     await _mcp_app(scope, receive, send)
 
