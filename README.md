@@ -1,6 +1,6 @@
 # WinControl_MCP
 
-[![Version](https://img.shields.io/badge/version-v0.2.12-0284c7.svg)](docs/README.md)
+[![Version](https://img.shields.io/badge/version-v0.2.13-0284c7.svg)](docs/README.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0f172a.svg)](docs/setup-and-gemini.md)
 [![Protocol](https://img.shields.io/badge/MCP-Streamable%20HTTP-22c55e.svg)](docs/architecture.md)
 
@@ -19,7 +19,7 @@
 | **双轨桌面遥控 (Remote)** | 默认关闭；`Observe` 只读、`Control` 租约连贯操作；**UIA 后台模式优先不抢鼠标焦点**，支持 `PrintWindow` 截图与 `norm1000` 坐标映射 | `win_ui_inspect`, `win_ui_screen`, `win_ui_act` |
 | **图像与安全传档** | 任意工作区图片按区域裁剪与压缩读取；生成带有效期的 HMAC 签名临时下载链接 | `win_read_image`, `win_create_transfer_url` |
 | **Android ADB 桥接** | 只读态直接查看设备/`logcat`/`dumpsys`/UI 树/截屏；写入/控制操作受 L0–L3 与 `su` 防护门禁约束 | `win_adb` |
-| **多客户端实时监控** | 实时展示所有已连接的 Gemini Task 状态（执行中/活跃/空闲/离线）、正在调用的工具与后台任务，支持一键生成专属命名 URL | 原生控制台 **「活跃连接」** 页签 |
+| **按账号实时监控** | 按 **Gemini Web 账号**分组展示在线状态、已使用的中文服务模块（手机调试/文件读写/命令脚本/桌面遥控）、正在执行的动作与最近命令流水；老连接支持一键「绑定账号」，新账号支持生成专属 URL | 原生控制台 **「活跃连接」** 页签 |
 
 ---
 
@@ -78,7 +78,7 @@ flowchart LR
 2. **静默启动**：双击 [`launch-silent.vbs`](launch-silent.vbs)（无黑框同时启动 MCP 服务、隧道与常驻托盘），或双击 [`WinControl MCP 控制台.lnk`](WinControl%20MCP%20%E6%8E%A7%E5%88%B6%E5%8F%B0.lnk) 打开控制台。
 3. **接入 Gemini Web Task**：
    - 单个接入：在「控制台与权限」点击 **复制 Gemini MCP URL**（格式 `https://<域名>/s/<token>/mcp`）。
-   - 多个 Task 并行接入（**推荐**）：在 **「活跃连接」** 页签点击 **生成专属连接 URL**，为每个 Task 分配易读名称（格式 `https://<域名>/s/<token>/c/<任务名>/mcp`）。
+   - 多账号/多 Task 接入（**推荐**）：在 **「活跃连接」** 页签点击 **+ 生成账号专属 URL**，输入 Gemini 账号名与可选用途（格式 `https://<域名>/s/<token>/a/<账号名>/mcp` 或 `.../a/<账号名>/t/<用途>/mcp`），同一账号下的多个任务会自动归类在同一账号卡片内。
    - 在 Gemini Web 中添加 MCP 连接时，直接粘贴该 URL（认证方式选无额外 Header，密钥已安全嵌入 HTTPS 路径并全链路日志脱敏）。
 4. **验证运行**：运行 `.\status.ps1` 检查健康状态与进程，或运行 `.\.venv\Scripts\python.exe .\test_mcp_smoke.py` 执行 18 项端到端回归测试。
 

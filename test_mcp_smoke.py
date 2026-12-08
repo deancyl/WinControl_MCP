@@ -527,18 +527,51 @@ def main() -> int:
 
         # 18d. Verify tool-level Blocked/Error sets last_ok=False even on HTTP 200
         _post_named("gemini-beta", {"jsonrpc": "2.0", "id": 104, "method": "tools/call", "params": {"name": "win_read", "arguments": {"path": "C:/Windows/win.ini"}}})
+
+        # 18e. v0.2.13 Account + Task URL (/s/<token>/a/<account>/t/<task>/mcp) grouping & Chinese action history
+        def _post_acct(acc: str, task: str, payload: dict) -> int:
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                f"{URL}/s/{TOKEN}/a/{acc}/t/{task}/mcp",
+                data=data,
+                headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+                method="POST",
+            )
+            with OPENER.open(req, timeout=15) as r:
+                _ = r.read()
+                return r.status
+
+        assert _post_acct("smoke-acc", "adb-task", {"jsonrpc": "2.0", "id": 105, "method": "tools/call", "params": {"name": "win_adb", "arguments": {"action": "devices"}}}) == 200
+        assert _post_acct("smoke-acc", "doc-task", {"jsonrpc": "2.0", "id": 106, "method": "tools/call", "params": {"name": "win_list", "arguments": {"depth": 1}}}) == 200
+
         req_i3 = urllib.request.Request(f"{URL}/_internal/clients", headers={"Authorization": f"Bearer {TOKEN}"}, method="GET")
         with OPENER.open(req_i3, timeout=5) as r:
             snap3 = json.loads(r.read().decode("utf-8"))
         beta3 = next(c for c in snap3["clients"] if c["client_id"] == "named:gemini-beta")
         assert beta3["last_tool"] == "win_read" and beta3["last_ok"] is False, beta3
+        acc_grp = next((a for a in snap3.get("accounts", []) if a.get("raw_account") == "smoke-acc"), None)
+        assert acc_grp is not None and len(acc_grp["client_ids"]) == 2, acc_grp
+        assert "手机调试 (ADB)" in acc_grp["used_services"] and "文件读写" in acc_grp["used_services"], acc_grp
+        assert len(acc_grp["recent_actions"]) >= 2, acc_grp
 
         req_clr = urllib.request.Request(f"{URL}/_internal/clients/clear", data=b"", headers={"Authorization": f"Bearer {TOKEN}"}, method="POST")
         with OPENER.open(req_clr, timeout=5) as r:
             clr_res = json.loads(r.read().decode("utf-8"))
         assert clr_res.get("ok") is True, clr_res
-        print(f"[PASS] v0.2.12 multi-client tracker, named URLs, /_internal/clients 403/401, executing & error-ok detection verified (clients={len(snap3['clients'])})")
+        print(f"[PASS] v0.2.13 account-grouped monitor, /a/<acc>/t/<task>, Chinese actions & error-ok detection verified (accounts={len(snap3.get('accounts', []))})")
     finally:
+        # Clean up all localhost smoke-test client records so live GUI stays clean
+        try:
+            req_rm = urllib.request.Request(
+                f"{URL}/_internal/clients/remove",
+                data=json.dumps({"local_only": True}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with OPENER.open(req_rm, timeout=5) as r:
+                _ = r.read()
+        except Exception:
+            pass
         CFG["security_profile"] = orig_prof4
         CFG["read_only_mode"] = orig_ro4
         CFG["interactive_approval"] = orig_ia4

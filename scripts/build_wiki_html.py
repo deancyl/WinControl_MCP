@@ -229,7 +229,7 @@ def build() -> None:
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>WinControl_MCP 完整使用 Wiki (v0.2.12)</title>
+<title>WinControl_MCP 完整使用 Wiki (v0.2.13)</title>
 <style>
   :root {{
     --bg: #0b1120;
@@ -465,7 +465,7 @@ def build() -> None:
   <aside>
     <div class="brand">
       <h1>WinControl_MCP Wiki</h1>
-      <span class="ver">v0.2.12 · 本地离线版</span>
+      <span class="ver">v0.2.13 · 本地离线版</span>
     </div>
     <input id="q" class="search-box" type="search" placeholder="搜索章节、工具名、报错关键词..." oninput="runSearch(this.value)" />
     <nav id="nav-list">

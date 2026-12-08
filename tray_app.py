@@ -225,9 +225,9 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.12")
-        self.root.geometry("920x670")
-        self.root.minsize(840, 600)
+        self.root.title("WinControl MCP 控制台 v0.2.13")
+        self.root.geometry("940x690")
+        self.root.minsize(860, 620)
         if ICON_ICO.is_file():
             try:
                 self.root.iconbitmap(str(ICON_ICO))
@@ -288,7 +288,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_box,
-            text="双轨混合桌面引擎 v0.2.12 · 低耗常驻托盘 + 多客户端实时监控",
+            text="双轨混合桌面引擎 v0.2.13 · 低耗常驻托盘 + 按 Gemini 账号实时监控",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -314,9 +314,9 @@ class WinControlDesktopApp:
 
         self.btn_clients_pill = ctk.CTkButton(
             bar,
-            text="连接: 0 活跃",
+            text="账号: 0 在线",
             height=28,
-            width=140,
+            width=156,
             fg_color="#1e293b",
             hover_color="#334155",
             text_color="#94a3b8",
@@ -427,7 +427,7 @@ class WinControlDesktopApp:
 
         self.lbl_clients_summary = ctk.CTkLabel(
             top,
-            text="执行中: 0 · 活跃: 0 · 空闲: 0 · 离线: 0 · 后台任务: 0",
+            text="正在执行: 0 · 在线待命: 0 · 空闲: 0 · 离线: 0",
             font=ctk.CTkFont(size=13, weight="bold"),
             anchor="w",
         )
@@ -435,25 +435,36 @@ class WinControlDesktopApp:
 
         btns = ctk.CTkFrame(top, fg_color="transparent")
         btns.grid(row=0, column=1, padx=10, pady=8, sticky="e")
+        self.var_show_local = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            btns,
+            text="显示本机",
+            variable=self.var_show_local,
+            width=76,
+            checkbox_width=16,
+            checkbox_height=16,
+            font=ctk.CTkFont(size=12),
+            command=self._on_toggle_show_local,
+        ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
             btns,
-            text="生成专属连接 URL",
-            width=136,
+            text="+ 生成账号专属 URL",
+            width=142,
             fg_color="#0284c7",
             hover_color="#0369a1",
-            command=self._copy_named_endpoint,
+            command=lambda: self._open_account_url_dialog(""),
         ).pack(side="left", padx=4)
         ctk.CTkButton(
             btns,
             text="刷新",
-            width=62,
+            width=56,
             fg_color="#334155",
             command=lambda: threading.Thread(target=self._refresh_once, daemon=True).start(),
         ).pack(side="left", padx=4)
         ctk.CTkButton(
             btns,
             text="清理离线",
-            width=76,
+            width=72,
             fg_color="#475569",
             command=self._clear_offline_clients,
         ).pack(side="left", padx=(4, 0))
@@ -464,7 +475,7 @@ class WinControlDesktopApp:
 
         ctk.CTkLabel(
             self.clients_scroll,
-            text="等待客户端连接中...\n现有 Gemini Task 无需修改 URL 即可按网段/会话自动识别；新增 Task 可点右上角「生成专属连接 URL」精准命名区分。",
+            text="等待 Gemini Web 账号接入中...\n\n• 已有连接无需改 URL：连上后点卡片右侧「绑定账号」即可永久备注成对应 Gemini 账号名；\n• 新增账号或任务：点右上角「+ 生成账号专属 URL」，同一个账号下可自动归类所有正在使用的服务与命令。",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
             justify="left",
@@ -979,29 +990,202 @@ class WinControlDesktopApp:
         self.tabs.set("活跃连接")
         self._on_tab_changed()
 
-    def _copy_named_endpoint(self) -> None:
-        dlg = ctk.CTkInputDialog(
-            text="输入该 MCP 客户端的专属名称（如 gemini-1、研究助手、android调试）：",
-            title="生成专属 MCP 连接 URL",
-        )
-        raw = dlg.get_input()
-        if not raw or not raw.strip():
-            return
-        label = re.sub(r"[\x00-\x1f\x7f/\\]+", "", raw.strip())[:32]
-        if not label:
-            return
+    def _on_toggle_show_local(self) -> None:
+        self._last_clients_sig = ""
+        st = self._last_state
+        if st:
+            self._render_clients(st.get("clients_snap") or {}, bool(st.get("mcp_ok")))
+
+    def _build_account_url(self, account: str, task: str = "") -> tuple[str, bool]:
         cfg = _read_cfg()
         pub = str(cfg.get("public_url", "")).strip().rstrip("/")
         host = str(cfg.get("bind_host", "127.0.0.1")).strip() or "127.0.0.1"
         port = int(cfg.get("bind_port", 8767))
         token = str(cfg.get("bearer_token", "")).strip()
-        encoded = urllib.parse.quote(label, safe="")
+        enc_acc = urllib.parse.quote(account, safe="")
+        enc_task = urllib.parse.quote(task, safe="") if task else ""
         base = pub if pub else f"http://{host}:{port}"
-        url = f"{base}/s/{token}/c/{encoded}/mcp" if token else f"{base}/mcp?client={encoded}"
-        self.root.clipboard_clear()
-        self.root.clipboard_append(url)
-        suffix = "" if pub else "（未配置 public_url，已生成本地地址）"
-        self.lbl_sub.configure(text=f"已复制专属连接 URL [{label}] 到剪贴板{suffix}")
+        if token:
+            if enc_task:
+                url = f"{base}/s/{token}/a/{enc_acc}/t/{enc_task}/mcp"
+            else:
+                url = f"{base}/s/{token}/a/{enc_acc}/mcp"
+        else:
+            q = f"account={enc_acc}" + (f"&task={enc_task}" if enc_task else "")
+            url = f"{base}/mcp?{q}"
+        return url, bool(pub)
+
+    def _open_account_url_dialog(self, prefill_account: str = "") -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title("生成 Gemini 账号专属 MCP URL")
+        dlg.resizable(False, False)
+        if ICON_ICO.is_file():
+            try:
+                dlg.iconbitmap(str(ICON_ICO))
+            except Exception:
+                pass
+
+        ctk.CTkLabel(
+            dlg,
+            text="按 Gemini Web 账号生成专属接入地址",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).pack(anchor="w", padx=18, pady=(14, 4))
+        ctk.CTkLabel(
+            dlg,
+            text="同一账号下新建多个 Task 时，填写相同的“账号名”+不同“用途”，控制台会自动归类在同一账号卡片下。",
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=11),
+            wraplength=420,
+            justify="left",
+        ).pack(anchor="w", padx=18, pady=(0, 10))
+
+        ctk.CTkLabel(dlg, text="Gemini 账号名称（必填，如 主号 / 工作号 / alice@gmail）：", font=ctk.CTkFont(size=12)).pack(anchor="w", padx=18)
+        ent_acc = ctk.CTkEntry(dlg, width=420, placeholder_text="例如：主号")
+        ent_acc.pack(padx=18, pady=(4, 10))
+        if prefill_account:
+            ent_acc.insert(0, prefill_account)
+
+        ctk.CTkLabel(dlg, text="任务 / 用途备注（可选，如 手机调试 / 代码助手）：", font=ctk.CTkFont(size=12)).pack(anchor="w", padx=18)
+        ent_task = ctk.CTkEntry(dlg, width=420, placeholder_text="留空则直接作为该账号通用入口")
+        ent_task.pack(padx=18, pady=(4, 14))
+
+        def do_copy() -> None:
+            acc = re.sub(r"[\x00-\x1f\x7f/\\]+", "", ent_acc.get().strip())[:32]
+            tsk = re.sub(r"[\x00-\x1f\x7f/\\]+", "", ent_task.get().strip())[:32]
+            if not acc:
+                ent_acc.focus_set()
+                return
+            url, has_pub = self._build_account_url(acc, tsk)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(url)
+            tag = f"{acc} / {tsk}" if tsk else acc
+            suffix = "" if has_pub else "（未配置 public_url，已生成本地地址）"
+            self.lbl_sub.configure(text=f"已复制账号专属 URL [{tag}] 到剪贴板{suffix}")
+            dlg.destroy()
+
+        btns = ctk.CTkFrame(dlg, fg_color="transparent")
+        btns.pack(fill="x", padx=18, pady=(0, 14))
+        ctk.CTkButton(btns, text="生成并复制 URL", width=140, fg_color="#0284c7", command=do_copy).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(btns, text="取消", width=76, fg_color="#334155", command=dlg.destroy).pack(side="right")
+
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.update_idletasks()
+        w, h = 460, 265
+        x = max(0, (dlg.winfo_screenwidth() - w) // 2)
+        y = max(0, (dlg.winfo_screenheight() - h) // 2)
+        dlg.geometry(f"{w}x{h}+{x}+{y}")
+        (ent_task if prefill_account else ent_acc).focus_set()
+
+    def _open_bind_account_dialog(self, client_ids: list[str], cur_account: str = "", cur_task: str = "") -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title("绑定 / 修改 Gemini 账号名")
+        dlg.resizable(False, False)
+        if ICON_ICO.is_file():
+            try:
+                dlg.iconbitmap(str(ICON_ICO))
+            except Exception:
+                pass
+
+        ctk.CTkLabel(
+            dlg,
+            text="为当前连接绑定 Gemini 账号备注（本地持久化，重启不丢失）",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).pack(anchor="w", padx=18, pady=(14, 6))
+        ctk.CTkLabel(
+            dlg,
+            text="老连接无需去网页改 URL；若多个连接绑定同一账号名，它们会自动合并展示在同一个账号分组下。",
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=11),
+            wraplength=420,
+            justify="left",
+        ).pack(anchor="w", padx=18, pady=(0, 10))
+
+        ctk.CTkLabel(dlg, text="Gemini 账号名（如 主号 / 副号 / 工作号）：", font=ctk.CTkFont(size=12)).pack(anchor="w", padx=18)
+        ent_acc = ctk.CTkEntry(dlg, width=420, placeholder_text="输入账号名称（留空则取消绑定）")
+        ent_acc.pack(padx=18, pady=(4, 10))
+        if cur_account:
+            ent_acc.insert(0, cur_account)
+
+        ctk.CTkLabel(dlg, text="任务 / 用途备注（可选，如 手机调试 / 日常问答）：", font=ctk.CTkFont(size=12)).pack(anchor="w", padx=18)
+        ent_task = ctk.CTkEntry(dlg, width=420, placeholder_text="可选备注")
+        ent_task.pack(padx=18, pady=(4, 14))
+        if cur_task:
+            ent_task.insert(0, cur_task)
+
+        def do_save() -> None:
+            acc = re.sub(r"[\x00-\x1f\x7f/\\]+", "", ent_acc.get().strip())[:32]
+            tsk = re.sub(r"[\x00-\x1f\x7f/\\]+", "", ent_task.get().strip())[:32]
+            dlg.destroy()
+
+            def worker() -> None:
+                cfg = _read_cfg()
+                host = str(cfg.get("bind_host", "127.0.0.1"))
+                port = int(cfg.get("bind_port", 8767))
+                token = str(cfg.get("bearer_token", "")).strip()
+                try:
+                    hdrs = {"Content-Type": "application/json"}
+                    if token:
+                        hdrs["Authorization"] = f"Bearer {token}"
+                    payload = json.dumps({"client_ids": client_ids, "account": acc, "task": tsk}).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"http://{host}:{port}/_internal/clients/alias",
+                        data=payload,
+                        headers=hdrs,
+                        method="POST",
+                    )
+                    with _NO_PROXY_OPENER.open(req, timeout=2.0) as r:
+                        _ = r.read()
+                    msg = f"已绑定账号名: {acc}" if acc else "已取消账号绑定"
+                    self.root.after(0, lambda: self.lbl_sub.configure(text=msg))
+                except Exception as exc:
+                    self.root.after(0, lambda: self.lbl_sub.configure(text=f"绑定失败: {exc}"))
+                self._last_clients_sig = ""
+                self._refresh_once()
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        btns = ctk.CTkFrame(dlg, fg_color="transparent")
+        btns.pack(fill="x", padx=18, pady=(0, 14))
+        ctk.CTkButton(btns, text="保存绑定", width=110, fg_color="#0284c7", command=do_save).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(btns, text="取消", width=76, fg_color="#334155", command=dlg.destroy).pack(side="right")
+
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.update_idletasks()
+        w, h = 460, 265
+        x = max(0, (dlg.winfo_screenwidth() - w) // 2)
+        y = max(0, (dlg.winfo_screenheight() - h) // 2)
+        dlg.geometry(f"{w}x{h}+{x}+{y}")
+        ent_acc.focus_set()
+
+    def _remove_account_group(self, client_ids: list[str], display_name: str) -> None:
+        def worker() -> None:
+            cfg = _read_cfg()
+            host = str(cfg.get("bind_host", "127.0.0.1"))
+            port = int(cfg.get("bind_port", 8767))
+            token = str(cfg.get("bearer_token", "")).strip()
+            try:
+                hdrs = {"Content-Type": "application/json"}
+                if token:
+                    hdrs["Authorization"] = f"Bearer {token}"
+                payload = json.dumps({"client_ids": client_ids}).encode("utf-8")
+                req = urllib.request.Request(
+                    f"http://{host}:{port}/_internal/clients/remove",
+                    data=payload,
+                    headers=hdrs,
+                    method="POST",
+                )
+                with _NO_PROXY_OPENER.open(req, timeout=2.0) as r:
+                    res = json.loads(r.read().decode("utf-8"))
+                    n = int(res.get("removed", 0))
+                    self.root.after(0, lambda: self.lbl_sub.configure(text=f"已移除 [{display_name}] ({n} 条记录)"))
+            except Exception as exc:
+                self.root.after(0, lambda: self.lbl_sub.configure(text=f"移除失败: {exc}"))
+            self._last_clients_sig = ""
+            self._refresh_once()
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _clear_offline_clients(self) -> None:
         def worker() -> None:
@@ -1020,7 +1204,7 @@ class WinControlDesktopApp:
                 with _NO_PROXY_OPENER.open(req, timeout=1.5) as r:
                     res = json.loads(r.read().decode("utf-8"))
                     n = int(res.get("removed", 0))
-                    self.root.after(0, lambda: self.lbl_sub.configure(text=f"已清理 {n} 条离线客户端记录"))
+                    self.root.after(0, lambda: self.lbl_sub.configure(text=f"已清理 {n} 条离线记录"))
             except Exception as exc:
                 self.root.after(0, lambda: self.lbl_sub.configure(text=f"清理失败: {exc}"))
             self._last_clients_sig = ""
@@ -1042,43 +1226,46 @@ class WinControlDesktopApp:
         return f"{h}小时{m2}分前"
 
     def _render_clients(self, snap: dict[str, Any], mcp_ok: bool) -> None:
-        summary = snap.get("summary") or {}
-        clients = snap.get("clients") or []
+        show_local = bool(self.var_show_local.get())
+        all_accounts = snap.get("accounts") or []
+        accounts = [a for a in all_accounts if (show_local or not a.get("is_local"))]
+        hidden_local = sum(1 for a in all_accounts if a.get("is_local")) if not show_local else 0
         running_tasks = snap.get("running_tasks") or []
 
-        n_exec = int(summary.get("executing", 0))
-        n_act = int(summary.get("active", 0))
-        n_idle = int(summary.get("idle", 0))
-        n_off = int(summary.get("offline", 0))
-        n_bg = int(summary.get("bg_tasks_running", 0))
+        n_exec = sum(1 for a in accounts if a.get("status") == "executing")
+        n_act = sum(1 for a in accounts if a.get("status") == "active")
+        n_idle = sum(1 for a in accounts if a.get("status") == "idle")
+        n_off = sum(1 for a in accounts if a.get("status") == "offline")
+        n_bg = len(running_tasks)
 
-        self.lbl_clients_summary.configure(
-            text=f"执行中: {n_exec} · 活跃: {n_act} · 空闲: {n_idle} · 离线: {n_off} · 后台任务: {n_bg}"
-        )
+        sum_txt = f"正在执行: {n_exec} · 在线待命: {n_act} · 空闲: {n_idle} · 离线: {n_off}"
+        if n_bg > 0:
+            sum_txt += f" · 后台任务: {n_bg}"
+        if hidden_local > 0:
+            sum_txt += f"  (已隐藏 {hidden_local} 条本机连接)"
+        self.lbl_clients_summary.configure(text=sum_txt)
 
-        # Build lightweight signature to avoid redundant widget rebuilds when idle
+        # Build lightweight signature to avoid redundant widget rebuilds
         sig_payload = (
             mcp_ok,
-            n_exec,
-            n_act,
-            n_idle,
-            n_off,
-            n_bg,
+            show_local,
+            hidden_local,
             [
                 (
-                    c.get("client_id"),
-                    c.get("label"),
-                    c.get("status"),
-                    c.get("total_requests"),
-                    c.get("tool_calls"),
-                    c.get("last_tool"),
-                    int(float(c.get("ago_sec", 0)) // 5),
-                    c.get("current_calls"),
-                    c.get("bg_tasks"),
+                    a.get("group_key"),
+                    a.get("account_name"),
+                    a.get("status"),
+                    a.get("task_names"),
+                    a.get("total_requests"),
+                    a.get("tool_calls"),
+                    int(float(a.get("ago_sec", 0)) // 5),
+                    a.get("used_services_sorted"),
+                    a.get("current_calls"),
+                    a.get("bg_tasks"),
+                    [(r.get("ts"), r.get("ok"), r.get("action_zh")) for r in (a.get("recent_actions") or [])[:6]],
                 )
-                for c in clients
+                for a in accounts
             ],
-            running_tasks,
         )
         sig = json.dumps(sig_payload, ensure_ascii=False, sort_keys=True)
         if sig == self._last_clients_sig:
@@ -1091,16 +1278,23 @@ class WinControlDesktopApp:
         if not mcp_ok:
             ctk.CTkLabel(
                 self.clients_scroll,
-                text="MCP 服务当前离线，请点击右上角「启动全部」后查看活跃连接。",
+                text="MCP 服务当前离线，请点击右上角「启动全部」后查看活跃账号。",
                 text_color="#ef4444",
                 font=ctk.CTkFont(size=13),
             ).grid(row=0, column=0, padx=12, pady=18, sticky="w")
             return
 
-        if not clients:
+        if not accounts:
+            hint = (
+                "当前暂无已连接的远程 Gemini Web 账号。\n\n"
+                "• 已有连接发起一次对话或工具调用后，会自动出现在这里，点击卡片右侧「绑定账号」即可起个清晰名字；\n"
+                "• 新增账号或任务，请点击右上角「+ 生成账号专属 URL」，同一个账号下会自动归类所有正在使用的服务与命令。"
+            )
+            if hidden_local > 0:
+                hint += f"\n\n（当前有 {hidden_local} 条本机调试/自检连接已默认隐藏，勾选右上角「显示本机」可查看）"
             ctk.CTkLabel(
                 self.clients_scroll,
-                text="暂无已记录的 MCP 客户端连接。\n\n• 现有 Gemini Task 发起任意一次工具调用或心跳后，将自动按网段/会话在此显示；\n• 未来接入更多 Task 时，建议点击右上角「生成专属连接 URL」为每个 Task 分配独立名称。",
+                text=hint,
                 text_color="#94a3b8",
                 font=ctk.CTkFont(size=12),
                 justify="left",
@@ -1109,109 +1303,206 @@ class WinControlDesktopApp:
             return
 
         st_meta = {
-            "executing": ("● 执行中", "#38bdf8", "#0c4a6e"),
-            "active": ("● 活跃", "#22c55e", "#14532d"),
+            "executing": ("● 正在执行", "#38bdf8", "#0c4a6e"),
+            "active": ("● 在线待命", "#22c55e", "#14532d"),
             "idle": ("● 空闲", "#f59e0b", "#451a03"),
             "offline": ("○ 离线", "#64748b", "#1e293b"),
         }
 
-        for idx, c in enumerate(clients):
-            st_key = str(c.get("status", "offline"))
+        for idx, acc in enumerate(accounts):
+            st_key = str(acc.get("status", "offline"))
             st_text, st_color, badge_bg = st_meta.get(st_key, st_meta["offline"])
+            is_assigned = bool(acc.get("is_assigned"))
+            is_local = bool(acc.get("is_local"))
             border_c = "#0284c7" if st_key == "executing" else ("#166534" if st_key == "active" else "#334155")
 
             card = ctk.CTkFrame(self.clients_scroll, corner_radius=10, border_width=1, border_color=border_c)
-            card.grid(row=idx, column=0, padx=4, pady=5, sticky="ew")
+            card.grid(row=idx, column=0, padx=4, pady=6, sticky="ew")
             card.grid_columnconfigure(0, weight=1)
 
-            # Row 0: Name + Named tag + Status badge + Relative time
+            acc_name = str(acc.get("account_name", "未命名账号"))
+            raw_acc = str(acc.get("raw_account", "") or "")
+            cids = list(acc.get("client_ids") or [])
+            tasks = list(acc.get("task_names") or [])
+            first_task = tasks[0] if tasks else ""
+
+            # Row 0: Account Header + Status Badge + Quick Actions
             r0 = ctk.CTkFrame(card, fg_color="transparent")
             r0.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="ew")
-            name_txt = str(c.get("label", c.get("client_id", "unknown")))
-            if c.get("is_named"):
-                name_txt = f"[专属] {name_txt}"
-            ctk.CTkLabel(r0, text=name_txt, font=ctk.CTkFont(size=14, weight="bold")).pack(side="left")
 
-            badge = ctk.CTkLabel(
+            prefix_icon = "🖥" if is_local else "👤"
+            title_color = "#f8fafc" if is_assigned else "#fbbf24"
+            ctk.CTkLabel(
+                r0,
+                text=f"{prefix_icon} {acc_name}",
+                text_color=title_color,
+                font=ctk.CTkFont(size=15, weight="bold"),
+            ).pack(side="left")
+
+            ctk.CTkLabel(
                 r0,
                 text=f" {st_text} ",
                 text_color=st_color,
                 fg_color=badge_bg,
                 corner_radius=6,
                 font=ctk.CTkFont(size=11, weight="bold"),
-            )
-            badge.pack(side="left", padx=10)
+            ).pack(side="left", padx=(10, 6))
 
-            sse_cnt = int(c.get("active_sse", 0))
-            if sse_cnt > 0:
+            if tasks:
                 ctk.CTkLabel(
                     r0,
-                    text=f"SSE×{sse_cnt}",
-                    text_color="#a78bfa",
+                    text=f"用途: {', '.join(tasks[:3])}",
+                    text_color="#93c5fd",
+                    fg_color="#1e293b",
+                    corner_radius=6,
+                    font=ctk.CTkFont(size=11),
+                ).pack(side="left", padx=4)
+
+            # Right action buttons on card
+            ctk.CTkButton(
+                r0,
+                text="移除",
+                width=46,
+                height=24,
+                fg_color="#334155",
+                hover_color="#991b1b",
+                font=ctk.CTkFont(size=11),
+                command=lambda ids=cids, nm=acc_name: self._remove_account_group(ids, nm),
+            ).pack(side="right", padx=(4, 0))
+
+            if raw_acc and not is_local:
+                ctk.CTkButton(
+                    r0,
+                    text="生成URL",
+                    width=64,
+                    height=24,
+                    fg_color="#1e293b",
+                    hover_color="#0284c7",
+                    font=ctk.CTkFont(size=11),
+                    command=lambda a=raw_acc: self._open_account_url_dialog(a),
+                ).pack(side="right", padx=4)
+
+            if not is_local:
+                bind_txt = "改账号名" if is_assigned else "绑定账号"
+                bind_fg = "#334155" if is_assigned else "#0284c7"
+                ctk.CTkButton(
+                    r0,
+                    text=bind_txt,
+                    width=68,
+                    height=24,
+                    fg_color=bind_fg,
+                    hover_color="#0369a1",
                     font=ctk.CTkFont(size=11, weight="bold"),
-                ).pack(side="left", padx=(0, 8))
+                    command=lambda ids=cids, a=raw_acc, t=first_task: self._open_bind_account_dialog(ids, a, t),
+                ).pack(side="right", padx=4)
 
-            ago_txt = self._fmt_ago(float(c.get("ago_sec", 0)))
-            ctk.CTkLabel(r0, text=f"最近活动: {ago_txt}", text_color="#94a3b8", font=ctk.CTkFont(size=11)).pack(side="right")
+            next_row = 1
 
-            # Row 1: Current executing calls / background tasks OR last tool summary
-            cur_calls = c.get("current_calls") or []
-            bg_tasks = c.get("bg_tasks") or []
+            # Row 1: Used Services Pills (what services this account is using)
+            used_svcs = acc.get("used_services_sorted") or []
+            if used_svcs:
+                svc_bar = ctk.CTkFrame(card, fg_color="transparent")
+                svc_bar.grid(row=next_row, column=0, padx=12, pady=(2, 4), sticky="ew")
+                ctk.CTkLabel(
+                    svc_bar,
+                    text="已用服务:",
+                    text_color="#94a3b8",
+                    font=ctk.CTkFont(size=11, weight="bold"),
+                ).pack(side="left", padx=(0, 6))
+                for sv in used_svcs[:6]:
+                    ctk.CTkLabel(
+                        svc_bar,
+                        text=f" {sv['service']} ×{sv['count']} ",
+                        text_color="#bae6fd",
+                        fg_color="#0f172a",
+                        corner_radius=6,
+                        font=ctk.CTkFont(size=11),
+                    ).pack(side="left", padx=3)
+                next_row += 1
+
+            # Row 2: Active In-Flight Actions / Running Background Tasks
+            cur_calls = acc.get("current_calls") or []
+            bg_tasks = acc.get("bg_tasks") or []
             if cur_calls or bg_tasks:
                 lines: list[str] = []
                 for call in cur_calls:
-                    s_part = f"({call['summary']})" if call.get("summary") else ""
-                    lines.append(f"▶ 正在执行: {call.get('tool', '?')}{s_part} · {call.get('elapsed_sec', 0)}s")
+                    t_tag = f"[{call['task_name']}] " if call.get("task_name") else ""
+                    s_lbl = call.get("service_label") or "工具"
+                    a_zh = call.get("action_zh") or call.get("tool", "?")
+                    s_part = f" · {call['summary']}" if call.get("summary") else ""
+                    lines.append(f"▶ 正在执行: {t_tag}[{s_lbl}] {a_zh}{s_part}  ({call.get('elapsed_sec', 0)}s)")
                 for bt in bg_tasks:
                     lines.append(
-                        f"⚙ 后台任务 {bt.get('task_id')} (PID {bt.get('pid')}): {bt.get('command', '')} · {bt.get('elapsed_sec', 0)}s"
+                        f"⚙ 后台任务 {bt.get('task_id')} (PID {bt.get('pid')}): {bt.get('command', '')}  ({bt.get('elapsed_sec', 0)}s)"
                     )
-                act_box = ctk.CTkFrame(card, fg_color="#0f172a", corner_radius=6)
-                act_box.grid(row=1, column=0, padx=12, pady=(2, 4), sticky="ew")
+                act_box = ctk.CTkFrame(card, fg_color="#0c2540", corner_radius=6)
+                act_box.grid(row=next_row, column=0, padx=12, pady=(2, 4), sticky="ew")
                 ctk.CTkLabel(
                     act_box,
                     text="\n".join(lines),
                     text_color="#7dd3fc",
-                    font=ctk.CTkFont(family="Consolas", size=12),
+                    font=ctk.CTkFont(family="Microsoft YaHei UI", size=12, weight="bold"),
                     justify="left",
                     anchor="w",
                 ).pack(fill="x", padx=10, pady=6)
-            else:
-                last_tool = str(c.get("last_tool", "") or "")
-                last_method = str(c.get("last_method", "") or "")
-                if last_tool:
-                    ok_mark = "✓" if c.get("last_ok", True) else "✗"
-                    s_part = f"({c['last_summary']})" if c.get("last_summary") else ""
-                    detail = f"最近调用: {ok_mark} {last_tool}{s_part} · {c.get('last_duration_ms', 0)}ms"
-                elif last_method:
-                    detail = f"最近协议交互: {last_method}"
-                else:
-                    detail = "已握手，等待工具调用"
-                ctk.CTkLabel(
-                    card,
-                    text=detail,
-                    text_color="#cbd5e1",
-                    font=ctk.CTkFont(family="Consolas", size=11),
-                    anchor="w",
-                ).grid(row=1, column=0, padx=12, pady=(2, 4), sticky="ew")
+                next_row += 1
 
-            # Row 2: Metadata footer
-            first_ts = float(c.get("first_seen", 0) or 0)
+            # Row 3: Recent Services & Commands List (up to 6 clear rows)
+            recent = (acc.get("recent_actions") or [])[:6]
+            hist_box = ctk.CTkFrame(card, fg_color="#0f172a", corner_radius=6)
+            hist_box.grid(row=next_row, column=0, padx=12, pady=(2, 6), sticky="ew")
+            hist_box.grid_columnconfigure(0, weight=1)
+            if recent:
+                ctk.CTkLabel(
+                    hist_box,
+                    text="最近使用的功能与命令：",
+                    text_color="#94a3b8",
+                    font=ctk.CTkFont(size=11, weight="bold"),
+                    anchor="w",
+                ).grid(row=0, column=0, padx=10, pady=(6, 2), sticky="w")
+                for r_i, act in enumerate(recent, start=1):
+                    ago_s = self._fmt_ago(float(act.get("ago_sec", 0)))
+                    ok_flag = bool(act.get("ok", True))
+                    mark = "✓" if ok_flag else "✗"
+                    t_tag = f"({act['task_name']}) " if act.get("task_name") else ""
+                    svc_l = act.get("service_label") or "服务"
+                    act_zh = act.get("action_zh") or act.get("tool", "")
+                    summ = f" — {act['summary']}" if act.get("summary") else ""
+                    dur = f" · {act.get('duration_ms', 0)}ms" if act.get("tool") not in ("initialize", "tools/list") else ""
+                    line_txt = f"{ago_s:<7} {mark}  {t_tag}[{svc_l}] {act_zh}{summ}{dur}"
+                    ctk.CTkLabel(
+                        hist_box,
+                        text=line_txt,
+                        text_color="#cbd5e1" if ok_flag else "#fca5a5",
+                        font=ctk.CTkFont(family="Consolas", size=11),
+                        anchor="w",
+                    ).grid(row=r_i, column=0, padx=10, pady=(1, 5 if r_i == len(recent) else 1), sticky="ew")
+            else:
+                ctk.CTkLabel(
+                    hist_box,
+                    text="已建立连接，等待该账号下达功能指令...",
+                    text_color="#94a3b8",
+                    font=ctk.CTkFont(size=11),
+                    anchor="w",
+                ).grid(row=0, column=0, padx=10, pady=6, sticky="w")
+            next_row += 1
+
+            # Row 4: Compact subtle metadata footer
+            first_ts = float(acc.get("first_seen", 0) or 0)
             first_str = datetime.datetime.fromtimestamp(first_ts).strftime("%H:%M:%S") if first_ts > 0 else "-"
-            meta_parts = [
-                f"来源: {c.get('ip_group', '?')} (最近 {c.get('last_ip', '?')})",
-                f"工具调用: {c.get('tool_calls', 0)} / 请求: {c.get('total_requests', 0)}",
-                f"首次连接: {first_str}",
-            ]
-            if c.get("client_info"):
-                meta_parts.insert(1, f"标识: {c['client_info']}")
+            ago_txt = self._fmt_ago(float(acc.get("ago_sec", 0)))
+            ips = ", ".join(acc.get("ip_groups") or [])
+            meta_txt = (
+                f"最近活动: {ago_txt}  |  功能调用: {acc.get('tool_calls', 0)} 次  |  "
+                f"网段: {ips or '?'}  |  首次连接: {first_str}"
+            )
             ctk.CTkLabel(
                 card,
-                text="  |  ".join(meta_parts),
+                text=meta_txt,
                 text_color="#64748b",
                 font=ctk.CTkFont(size=11),
                 anchor="w",
-            ).grid(row=2, column=0, padx=12, pady=(0, 10), sticky="ew")
+            ).grid(row=next_row, column=0, padx=12, pady=(0, 8), sticky="ew")
 
     def _switch_log(self, src: str) -> None:
         self._log_src = src
@@ -1319,14 +1610,15 @@ class WinControlDesktopApp:
 
             threading.Thread(target=_heal_tunnel, daemon=True).start()
 
-        c_sum = (st.get("clients_snap") or {}).get("summary") or {}
+        snap_obj = st.get("clients_snap") or {}
+        c_sum = snap_obj.get("remote_summary") or snap_obj.get("summary") or {}
         n_exec = int(c_sum.get("executing", 0))
         n_live = n_exec + int(c_sum.get("active", 0))
         tray_sig = (bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")), n_live, n_exec)
         if self._tray is not None and tray_sig != self._last_tray_sig:
             self._last_tray_sig = tray_sig
             self._tray.icon = _make_tray_icon(bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")))
-            c_txt = f" | 连接:{n_live}({n_exec}执行中)" if n_exec > 0 else f" | 连接:{n_live}"
+            c_txt = f" | 账号:{n_live}在线({n_exec}执行中)" if n_exec > 0 else f" | 账号:{n_live}在线"
             self._tray.title = (
                 f"WinControl MCP [{PROFILES[st['profile']]} | Remote:{st.get('ui_mode', 'off').upper()}] | "
                 f"MCP:{'ON' if st['mcp_ok'] else 'OFF'} | 隧道:{'ON' if st['cf_ok'] else 'OFF'}{c_txt}"
@@ -1341,20 +1633,20 @@ class WinControlDesktopApp:
         self.lbl_cf.configure(text=cf_txt, text_color="#22c55e" if st["cf_ok"] else "#f59e0b")
 
         snap = st.get("clients_snap") or {}
-        c_sum = snap.get("summary") or {}
+        c_sum = snap.get("remote_summary") or snap.get("summary") or {}
         n_exec = int(c_sum.get("executing", 0))
         n_live = n_exec + int(c_sum.get("active", 0))
         n_idle = int(c_sum.get("idle", 0))
         if not st["mcp_ok"]:
-            self.btn_clients_pill.configure(text="连接: 离线", fg_color="#1e293b", text_color="#64748b")
+            self.btn_clients_pill.configure(text="账号: 离线", fg_color="#1e293b", text_color="#64748b")
         elif n_exec > 0:
-            self.btn_clients_pill.configure(text=f"连接: {n_live} 活跃 · {n_exec} 执行中", fg_color="#0c4a6e", text_color="#38bdf8")
+            self.btn_clients_pill.configure(text=f"账号: {n_live} 在线 · {n_exec} 执行中", fg_color="#0c4a6e", text_color="#38bdf8")
         elif n_live > 0:
-            self.btn_clients_pill.configure(text=f"连接: {n_live} 活跃", fg_color="#14532d", text_color="#4ade80")
+            self.btn_clients_pill.configure(text=f"账号: {n_live} 在线", fg_color="#14532d", text_color="#4ade80")
         elif n_idle > 0:
-            self.btn_clients_pill.configure(text=f"连接: {n_idle} 空闲", fg_color="#451a03", text_color="#fbbf24")
+            self.btn_clients_pill.configure(text=f"账号: {n_idle} 空闲", fg_color="#451a03", text_color="#fbbf24")
         else:
-            self.btn_clients_pill.configure(text="连接: 0 活跃", fg_color="#1e293b", text_color="#94a3b8")
+            self.btn_clients_pill.configure(text="账号: 0 在线", fg_color="#1e293b", text_color="#94a3b8")
 
         self.btn_auto.configure(text="开机自启: 已开启" if st["autostart"] else "开机自启: 未开启")
 

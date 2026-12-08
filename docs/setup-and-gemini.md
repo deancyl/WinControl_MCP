@@ -102,17 +102,20 @@ Copy-Item config.example.json config.json
 
 由于 Gemini Web Task 配置远程 MCP 时通常只需要一个 HTTPS URL（不方便或不支持配置自定义 `Authorization` Header），`WinControl_MCP` 专门提供了**路径密钥鉴权**与**专属客户端命名路径**两种接入 URL：
 
-### 方式 A：专属命名 URL（多 Task 强烈推荐）
+### 方式 A：按 Gemini 账号生成专属 URL（多账号 / 多 Task 强烈推荐）
 
 1. 打开 WinControl 原生控制台，切换到 **「活跃连接」** 页签。
-2. 点击右上角 **「生成专属连接 URL」**。
-3. 输入该 Gemini Task 的易读名称（例如 `工作助手`、`代码研究`、`android调试`，最多 32 字符，支持中英文、数字、`-`、`_`）。
+2. 点击右上角 **「+ 生成账号专属 URL」**。
+3. 填写 **Gemini 账号名称**（例如 `主号`、`工作号`、`alice@gmail`）和可选的 **任务/用途备注**（例如 `手机调试`、`代码助手`）。
 4. 程序会自动生成并复制如下格式的 URL 到剪贴板：
    ```text
-   https://<你的域名>/s/<bearer_token>/c/<编码后的任务名>/mcp
+   https://<你的域名>/s/<bearer_token>/a/<账号名>/mcp
+   或（带任务区分）：
+   https://<你的域名>/s/<bearer_token>/a/<账号名>/t/<用途>/mcp
    ```
-5. 在 Gemini Web Task 的 MCP / 工具配置界面中新建远程 MCP 连接，粘贴该 URL，认证选择无额外 Header（或 None），保存并测试连接。
-6. 连接握手成功后，WinControl 控制台的 **「活跃连接」** 页签会立即出现带有 `[专属] <任务名>` 标识的独立卡片！
+5. 在 Gemini Web 的 MCP 配置界面粘贴该 URL 保存即可。同一账号下配置多个不同用途的 URL，控制台会自动合并展示在同一个 **👤 账号大卡片** 下面，并在卡片内列出该账号正在使用的服务和最近命令！
+
+> **老连接免改 URL 技巧**：如果现有 Gemini 已经用通用 URL 连上了，不需要立刻去网页修改——直接在「活跃连接」卡片右上角点 **「绑定账号」**，填写对应 Gemini 账号名即可永久记住（保存在本地 `config.json` 的 `client_aliases` 中，重启不丢失）。
 
 ### 方式 B：通用 URL（单客户端或快速临时接入）
 

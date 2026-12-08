@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.12: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.13: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -221,6 +221,9 @@ def _current_client_label() -> str:
     with _CLIENTS_LOCK:
         rec = _CLIENTS.get(cid)
         if rec is not None:
+            acc, task, assigned = _effective_account_for(rec)
+            if assigned:
+                return f"{acc} / {task}" if task else acc
             return f"[专属] {rec.label}" if rec.is_named else rec.label
     return cid
 
@@ -1852,14 +1855,152 @@ _LAST_RATE_PRUNE: float = 0.0
 _RATE_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
-# Multi-Client Session & In-Flight Execution Tracker
+# Multi-Client Session & In-Flight Execution Tracker (v0.2.13 Account-Grouped)
 # ---------------------------------------------------------------------------
 CLIENT_ACTIVE_SEC = 120.0
 CLIENT_IDLE_SEC = 900.0
 MAX_TRACKED_CLIENTS = 50
+MAX_RECENT_ACTIONS = 12
 MAX_INSPECT_BODY_BYTES = 4 * 1024 * 1024
 
 _CURRENT_CLIENT_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_CURRENT_CLIENT_ID", default="")
+_ALIASES_CACHE: dict[str, Any] = {"mtime": 0.0, "data": {}}
+
+_TOOL_META: dict[str, tuple[str, str, str]] = {
+    "win_list": ("files", "文件读写", "浏览目录"),
+    "win_search": ("files", "文件读写", "搜索文件内容"),
+    "win_outline": ("files", "文件读写", "查看文件大纲"),
+    "win_read": ("files", "文件读写", "读取文件"),
+    "win_read_batch": ("files", "文件读写", "批量读取文件"),
+    "win_read_image": ("files", "文件读写", "查看本地图片"),
+    "win_create_transfer_url": ("files", "文件读写", "生成临时下载链接"),
+    "win_edit": ("files", "文件读写", "局部编辑文件"),
+    "win_write": ("files", "文件读写", "写入/创建文件"),
+    "win_exec": ("exec", "命令与脚本", "执行系统命令"),
+    "win_run_python": ("exec", "命令与脚本", "运行 Python 脚本"),
+    "win_task_status": ("exec", "命令与脚本", "查看/管理后台任务"),
+    "win_sysinfo": ("sys", "系统观测", "查看电脑性能与进程"),
+    "win_ui_inspect": ("ui", "桌面遥控", "探测桌面窗口与控件"),
+    "win_ui_screen": ("ui", "桌面遥控", "截取桌面/窗口画面"),
+    "win_ui_act": ("ui", "桌面遥控", "操作桌面界面"),
+    "win_adb": ("adb", "手机调试 (ADB)", "执行手机 ADB 操作"),
+}
+
+_ADB_ACTION_ZH: dict[str, str] = {
+    "devices": "查看已连接手机",
+    "logcat": "读取手机系统日志",
+    "dumpsys": "读取手机服务状态",
+    "getprop": "读取手机系统属性",
+    "ui_tree": "读取手机界面控件树",
+    "screen": "截取手机屏幕画面",
+    "tap": "模拟点击手机屏幕",
+    "swipe": "模拟滑动手机屏幕",
+    "keyevent": "发送手机按键事件",
+    "text": "向手机输入文本",
+    "pull": "从手机拉取文件",
+    "push": "向手机推送文件",
+    "install": "安装手机 APK",
+    "shell": "执行手机 Shell 命令",
+}
+
+_UI_ACTION_ZH: dict[str, str] = {
+    "focus": "切换窗口焦点",
+    "click": "点击桌面控件",
+    "double_click": "双击桌面控件",
+    "right_click": "右键桌面控件",
+    "move": "移动鼠标指针",
+    "scroll": "滚动窗口画面",
+    "type": "输入文本内容",
+    "set_value": "设置输入框内容",
+    "uia_invoke": "后台触发控件按钮",
+    "hotkey": "发送键盘快捷键",
+}
+
+_RPC_METHOD_ZH: dict[str, str] = {
+    "initialize": "建立 MCP 连接",
+    "notifications/initialized": "完成握手初始化",
+    "tools/list": "同步可用功能列表（待命中）",
+    "ping": "心跳保活检测",
+    "GET": "建立 SSE 实时通道",
+}
+
+
+def _describe_action(rpc_method: str, tool_name: str, arguments: Any) -> tuple[str, str, str]:
+    """Return (service_key, service_label, action_zh) for a tool call or MCP method."""
+    if tool_name:
+        skey, slabel, act_zh = _TOOL_META.get(tool_name, ("other", "其他工具", tool_name))
+        if isinstance(arguments, dict):
+            if tool_name == "win_adb":
+                sub = str(arguments.get("action", "") or "").strip().lower()
+                if sub in _ADB_ACTION_ZH:
+                    act_zh = _ADB_ACTION_ZH[sub]
+            elif tool_name == "win_ui_act":
+                sub = str(arguments.get("action", "") or "").strip().lower()
+                if sub in _UI_ACTION_ZH:
+                    act_zh = _UI_ACTION_ZH[sub]
+            elif tool_name == "win_read":
+                p_val = str(arguments.get("path", "") or "").lower()
+                if p_val.endswith(".zip"):
+                    act_zh = "读取压缩包内容" if arguments.get("archive_entry") else "浏览压缩包清单"
+            elif tool_name == "win_task_status":
+                sub = str(arguments.get("action", "list") or "list").strip().lower()
+                if sub == "kill":
+                    act_zh = "终止后台任务"
+                elif sub == "status":
+                    act_zh = "查看后台任务日志"
+                else:
+                    act_zh = "列出后台任务"
+        return skey, slabel, act_zh
+    m_zh = _RPC_METHOD_ZH.get(rpc_method, rpc_method or "协议交互")
+    return "mcp", "连接同步", m_zh
+
+
+def _load_client_aliases() -> dict[str, dict[str, str]]:
+    try:
+        mt = CONFIG_PATH.stat().st_mtime
+        if mt != _ALIASES_CACHE["mtime"]:
+            cfg = _load_config()
+            raw = cfg.get("client_aliases") or {}
+            clean: dict[str, dict[str, str]] = {}
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if isinstance(v, dict):
+                        acc = _sanitize_client_label(str(v.get("account", "") or ""))
+                        tsk = _sanitize_client_label(str(v.get("task", "") or ""))
+                        if acc:
+                            clean[str(k)] = {"account": acc, "task": tsk}
+                    elif isinstance(v, str) and v.strip():
+                        acc = _sanitize_client_label(v)
+                        if acc:
+                            clean[str(k)] = {"account": acc, "task": ""}
+            _ALIASES_CACHE["data"] = clean
+            _ALIASES_CACHE["mtime"] = mt
+    except Exception:
+        pass
+    return _ALIASES_CACHE["data"]
+
+
+def _save_client_alias(client_id: str, account: str, task: str = "") -> tuple[str, str]:
+    acc = _sanitize_client_label(account)
+    tsk = _sanitize_client_label(task)
+    cfg = _load_config()
+    aliases = cfg.get("client_aliases")
+    if not isinstance(aliases, dict):
+        aliases = {}
+    if acc:
+        aliases[client_id] = {"account": acc, "task": tsk}
+    else:
+        aliases.pop(client_id, None)
+    cfg["client_aliases"] = aliases
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _ALIASES_CACHE["mtime"] = 0.0
+    _PROFILE_CACHE["mtime"] = 0.0
+    with _CLIENTS_LOCK:
+        rec = _CLIENTS.get(client_id)
+        if rec is not None and not rec.is_named:
+            rec.account = acc
+            rec.task_name = tsk
+    return acc, tsk
 
 
 @dataclass
@@ -1867,7 +2008,23 @@ class InFlightCall:
     call_id: str
     tool: str
     summary: str
+    service_key: str
+    service_label: str
+    action_zh: str
     started_at: float
+
+
+@dataclass
+class ActionRecord:
+    ts: float
+    service_key: str
+    service_label: str
+    action_zh: str
+    tool: str
+    summary: str
+    duration_ms: int
+    ok: bool
+    task_name: str = ""
 
 
 @dataclass
@@ -1877,6 +2034,9 @@ class ClientSessionInfo:
     is_named: bool
     ip_group: str
     last_ip: str
+    account: str = ""
+    task_name: str = ""
+    is_local: bool = False
     client_info: str = ""
     user_agent: str = ""
     first_seen: float = 0.0
@@ -1886,14 +2046,29 @@ class ClientSessionInfo:
     last_method: str = ""
     last_tool: str = ""
     last_summary: str = ""
+    last_action_zh: str = ""
+    last_service_label: str = ""
     last_duration_ms: int = 0
     last_ok: bool = True
     active_sse: int = 0
+    used_services: dict[str, int] = field(default_factory=dict)
+    recent_actions: list[ActionRecord] = field(default_factory=list)
     in_flight: dict[str, InFlightCall] = field(default_factory=dict)
 
 
 _CLIENTS: dict[str, ClientSessionInfo] = {}
 _CLIENTS_LOCK = threading.Lock()
+
+
+def _effective_account_for(rec: ClientSessionInfo) -> tuple[str, str, bool]:
+    """Return (account_name, task_name, is_assigned) combining explicit URL & saved aliases."""
+    aliases = _load_client_aliases()
+    al = aliases.get(rec.client_id)
+    if al and al.get("account"):
+        return al["account"], al.get("task", "") or rec.task_name, True
+    if rec.account:
+        return rec.account, rec.task_name, True
+    return "", rec.task_name, False
 
 
 def _sanitize_client_label(raw: str) -> str:
@@ -1931,12 +2106,14 @@ def _summarize_tool_args(tool_name: str, arguments: Any) -> str:
         "command",
         "path",
         "paths",
+        "args",
         "action",
         "pattern",
         "query",
         "mode",
         "task_id",
         "element_id",
+        "title_contains",
         "title",
         "code",
     )
@@ -1962,35 +2139,45 @@ def _summarize_tool_args(tool_name: str, arguments: Any) -> str:
 
 
 def _resolve_client_identity(
-    explicit_label: str,
+    explicit_account: str,
+    explicit_task: str,
     mcp_session_id: str,
     ip: str,
     user_agent: str,
-) -> tuple[str, str, bool, str]:
+) -> tuple[str, str, bool, str, str, str, bool]:
+    """Return (client_id, default_label, is_named, ip_grp, account, task_name, is_local)."""
     ip_grp = _ip_group_for(ip)
-    if explicit_label:
-        return f"named:{explicit_label}", explicit_label, True, ip_grp
+    is_local = ip_grp == "localhost"
+    if explicit_account:
+        if explicit_task:
+            cid = f"acct:{explicit_account}/{explicit_task}"
+            lbl = f"{explicit_account} / {explicit_task}"
+        else:
+            cid = f"named:{explicit_account}"
+            lbl = explicit_account
+        return cid, lbl, True, ip_grp, explicit_account, explicit_task, is_local
     if mcp_session_id:
         short_sid = re.sub(r"[^A-Za-z0-9_-]", "", mcp_session_id)[:12] or "sess"
-        return f"sess:{short_sid}", f"Session {short_sid[:8]} ({ip_grp})", False, ip_grp
+        return f"sess:{short_sid}", f"Session {short_sid[:8]} ({ip_grp})", False, ip_grp, "", "", is_local
     ua_tag = _short_ua(user_agent)
     default_label = f"MCP ({ip_grp})" if not ua_tag else f"{ua_tag} ({ip_grp})"
-    return f"net:{ip_grp}", default_label, False, ip_grp
+    return f"net:{ip_grp}", default_label, False, ip_grp, "", "", is_local
 
 
-def _extract_rpc_meta(body_bytes: bytes) -> tuple[str, str, str, str]:
-    """Return (rpc_method, client_info, tool_name, tool_summary) from JSON-RPC payload."""
+def _extract_rpc_meta(body_bytes: bytes) -> tuple[str, str, str, str, str, str, str]:
+    """Return (rpc_method, client_info, tool_name, tool_summary, svc_key, svc_label, action_zh)."""
     if not body_bytes:
-        return "", "", "", ""
+        return "", "", "", "", "mcp", "连接同步", "协议交互"
     try:
         payload = json.loads(body_bytes.decode("utf-8"))
     except Exception:
-        return "", "", "", ""
+        return "", "", "", "", "mcp", "连接同步", "协议交互"
     items = payload if isinstance(payload, list) else [payload]
     rpc_method = ""
     client_info = ""
     tool_name = ""
     tool_summary = ""
+    tool_args: Any = None
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -2011,9 +2198,11 @@ def _extract_rpc_meta(body_bytes: bytes) -> tuple[str, str, str, str]:
             if tname:
                 rpc_method = "tools/call"
                 tool_name = tname
-                tool_summary = _summarize_tool_args(tname, params.get("arguments"))
+                tool_args = params.get("arguments")
+                tool_summary = _summarize_tool_args(tname, tool_args)
                 break
-    return rpc_method, client_info, tool_name, tool_summary
+    skey, slabel, act_zh = _describe_action(rpc_method, tool_name, tool_args)
+    return rpc_method, client_info, tool_name, tool_summary, skey, slabel, act_zh
 
 
 def _prune_clients_locked() -> None:
@@ -2031,6 +2220,9 @@ def _client_track_begin(
     client_id: str,
     default_label: str,
     is_named: bool,
+    account: str,
+    task_name: str,
+    is_local: bool,
     ip_grp: str,
     ip: str,
     user_agent: str,
@@ -2038,6 +2230,9 @@ def _client_track_begin(
     client_info: str,
     tool_name: str,
     tool_summary: str,
+    service_key: str,
+    service_label: str,
+    action_zh: str,
     is_sse: bool,
 ) -> str:
     now = time.time()
@@ -2051,6 +2246,9 @@ def _client_track_begin(
                 is_named=is_named,
                 ip_group=ip_grp,
                 last_ip=ip,
+                account=account,
+                task_name=task_name,
+                is_local=is_local,
                 first_seen=now,
                 last_seen=now,
             )
@@ -2059,6 +2257,11 @@ def _client_track_begin(
         rec.last_seen = now
         rec.last_ip = ip
         rec.ip_group = ip_grp
+        rec.is_local = is_local
+        if account:
+            rec.account = account
+        if task_name:
+            rec.task_name = task_name
         if user_agent:
             rec.user_agent = _short_ua(user_agent)
         if client_info:
@@ -2072,15 +2275,21 @@ def _client_track_begin(
         rec.total_requests += 1
         if rpc_method:
             rec.last_method = rpc_method
+        rec.last_action_zh = action_zh
+        rec.last_service_label = service_label
         if is_sse:
             rec.active_sse += 1
         if tool_name:
             rec.tool_calls += 1
+            rec.used_services[service_label] = rec.used_services.get(service_label, 0) + 1
             call_id = uuid.uuid4().hex[:10]
             rec.in_flight[call_id] = InFlightCall(
                 call_id=call_id,
                 tool=tool_name,
                 summary=tool_summary,
+                service_key=service_key,
+                service_label=service_label,
+                action_zh=action_zh,
                 started_at=now,
             )
     return call_id
@@ -2089,8 +2298,12 @@ def _client_track_begin(
 def _client_track_end(
     client_id: str,
     call_id: str,
+    rpc_method: str,
     tool_name: str,
     tool_summary: str,
+    service_key: str,
+    service_label: str,
+    action_zh: str,
     started_at: float,
     ok: bool,
     is_sse: bool,
@@ -2109,8 +2322,48 @@ def _client_track_end(
         if tool_name:
             rec.last_tool = tool_name
             rec.last_summary = tool_summary
+            rec.last_action_zh = action_zh
+            rec.last_service_label = service_label
             rec.last_duration_ms = dur_ms
             rec.last_ok = ok
+            rec.recent_actions.insert(
+                0,
+                ActionRecord(
+                    ts=now,
+                    service_key=service_key,
+                    service_label=service_label,
+                    action_zh=action_zh,
+                    tool=tool_name,
+                    summary=tool_summary,
+                    duration_ms=dur_ms,
+                    ok=ok,
+                    task_name=rec.task_name,
+                ),
+            )
+            if len(rec.recent_actions) > MAX_RECENT_ACTIONS:
+                del rec.recent_actions[MAX_RECENT_ACTIONS:]
+        elif rpc_method in ("initialize", "tools/list"):
+            if not rec.recent_actions or rec.recent_actions[0].tool != rpc_method:
+                rec.recent_actions.insert(
+                    0,
+                    ActionRecord(
+                        ts=now,
+                        service_key="mcp",
+                        service_label="连接同步",
+                        action_zh=action_zh,
+                        tool=rpc_method,
+                        summary="",
+                        duration_ms=dur_ms,
+                        ok=ok,
+                        task_name=rec.task_name,
+                    ),
+                )
+                if len(rec.recent_actions) > MAX_RECENT_ACTIONS:
+                    del rec.recent_actions[MAX_RECENT_ACTIONS:]
+            else:
+                rec.recent_actions[0].ts = now
+                rec.recent_actions[0].duration_ms = dur_ms
+                rec.recent_actions[0].ok = ok
 
 
 def _compute_client_status(rec: ClientSessionInfo, bg_count: int, now: float) -> str:
@@ -2144,46 +2397,147 @@ def _build_clients_snapshot() -> dict[str, Any]:
     status_rank = {"executing": 0, "active": 1, "idle": 2, "offline": 3}
     counts = {"executing": 0, "active": 0, "idle": 0, "offline": 0}
     client_rows: list[dict[str, Any]] = []
+    account_buckets: dict[str, dict[str, Any]] = {}
 
     with _CLIENTS_LOCK:
         for rec in _CLIENTS.values():
             bg_list = bg_by_client.get(rec.client_id, [])
             st = _compute_client_status(rec, len(bg_list), now)
             counts[st] += 1
+            eff_acc, eff_task, is_assigned = _effective_account_for(rec)
             cur_calls = [
                 {
                     "tool": c.tool,
                     "summary": c.summary,
+                    "service_key": c.service_key,
+                    "service_label": c.service_label,
+                    "action_zh": c.action_zh,
+                    "task_name": eff_task,
                     "elapsed_sec": round(max(0.0, now - c.started_at), 1),
                 }
                 for c in sorted(rec.in_flight.values(), key=lambda x: x.started_at)
             ]
-            client_rows.append(
+            recent_list = [
                 {
-                    "client_id": rec.client_id,
-                    "label": rec.label,
-                    "is_named": rec.is_named,
+                    "ts": a.ts,
+                    "ago_sec": round(max(0.0, now - a.ts), 1),
+                    "service_key": a.service_key,
+                    "service_label": a.service_label,
+                    "action_zh": a.action_zh,
+                    "tool": a.tool,
+                    "summary": a.summary,
+                    "duration_ms": a.duration_ms,
+                    "ok": a.ok,
+                    "task_name": eff_task or a.task_name,
+                }
+                for a in rec.recent_actions
+            ]
+            row = {
+                "client_id": rec.client_id,
+                "label": rec.label,
+                "account": eff_acc,
+                "task_name": eff_task,
+                "is_assigned": is_assigned,
+                "is_named": rec.is_named,
+                "is_local": rec.is_local,
+                "status": st,
+                "ip_group": rec.ip_group,
+                "last_ip": rec.last_ip,
+                "client_info": rec.client_info or rec.user_agent,
+                "first_seen": rec.first_seen,
+                "last_seen": rec.last_seen,
+                "ago_sec": round(max(0.0, now - rec.last_seen), 1),
+                "total_requests": rec.total_requests,
+                "tool_calls": rec.tool_calls,
+                "last_method": rec.last_method,
+                "last_tool": rec.last_tool,
+                "last_summary": rec.last_summary,
+                "last_action_zh": rec.last_action_zh,
+                "last_service_label": rec.last_service_label,
+                "last_duration_ms": rec.last_duration_ms,
+                "last_ok": rec.last_ok,
+                "active_sse": rec.active_sse,
+                "used_services": dict(rec.used_services),
+                "recent_actions": recent_list,
+                "current_calls": cur_calls,
+                "bg_tasks": bg_list,
+            }
+            client_rows.append(row)
+
+            # Group into account bucket
+            if is_assigned:
+                bkey = f"acc:{eff_acc}"
+                display_name = eff_acc
+            else:
+                bkey = f"unassigned:{rec.client_id}"
+                display_name = f"本机调试 ({rec.label})" if rec.is_local else f"未命名 Gemini 账号 ({rec.ip_group})"
+
+            b = account_buckets.get(bkey)
+            if b is None:
+                b = {
+                    "group_key": bkey,
+                    "account_name": display_name,
+                    "raw_account": eff_acc,
+                    "is_assigned": is_assigned,
+                    "is_local": rec.is_local,
+                    "primary_client_id": rec.client_id,
+                    "client_ids": [],
+                    "task_names": [],
+                    "ip_groups": [],
                     "status": st,
-                    "ip_group": rec.ip_group,
-                    "last_ip": rec.last_ip,
-                    "client_info": rec.client_info or rec.user_agent,
                     "first_seen": rec.first_seen,
                     "last_seen": rec.last_seen,
-                    "ago_sec": round(max(0.0, now - rec.last_seen), 1),
-                    "total_requests": rec.total_requests,
-                    "tool_calls": rec.tool_calls,
-                    "last_method": rec.last_method,
-                    "last_tool": rec.last_tool,
-                    "last_summary": rec.last_summary,
-                    "last_duration_ms": rec.last_duration_ms,
-                    "last_ok": rec.last_ok,
-                    "active_sse": rec.active_sse,
-                    "current_calls": cur_calls,
-                    "bg_tasks": bg_list,
+                    "total_requests": 0,
+                    "tool_calls": 0,
+                    "active_sse": 0,
+                    "used_services": {},
+                    "current_calls": [],
+                    "bg_tasks": [],
+                    "recent_actions": [],
                 }
-            )
+                account_buckets[bkey] = b
+
+            b["client_ids"].append(rec.client_id)
+            if eff_task and eff_task not in b["task_names"]:
+                b["task_names"].append(eff_task)
+            if rec.ip_group and rec.ip_group not in b["ip_groups"]:
+                b["ip_groups"].append(rec.ip_group)
+            b["is_local"] = b["is_local"] and rec.is_local
+            if status_rank.get(st, 9) < status_rank.get(b["status"], 9):
+                b["status"] = st
+            b["first_seen"] = min(b["first_seen"], rec.first_seen) if b["first_seen"] > 0 else rec.first_seen
+            if rec.last_seen >= b["last_seen"]:
+                b["last_seen"] = rec.last_seen
+                b["primary_client_id"] = rec.client_id
+            b["total_requests"] += rec.total_requests
+            b["tool_calls"] += rec.tool_calls
+            b["active_sse"] += rec.active_sse
+            for sk, cnt in rec.used_services.items():
+                b["used_services"][sk] = b["used_services"].get(sk, 0) + cnt
+            b["current_calls"].extend(cur_calls)
+            b["bg_tasks"].extend(bg_list)
+            b["recent_actions"].extend(recent_list)
 
     client_rows.sort(key=lambda r: (status_rank.get(r["status"], 9), -float(r["last_seen"])))
+
+    account_rows: list[dict[str, Any]] = []
+    remote_counts = {"executing": 0, "active": 0, "idle": 0, "offline": 0}
+    for b in account_buckets.values():
+        b["ago_sec"] = round(max(0.0, now - float(b["last_seen"])), 1)
+        b["recent_actions"].sort(key=lambda x: -float(x["ts"]))
+        b["recent_actions"] = b["recent_actions"][:10]
+        b["used_services_sorted"] = sorted(
+            [{"service": k, "count": v} for k, v in b["used_services"].items()],
+            key=lambda x: -x["count"],
+        )
+        account_rows.append(b)
+        if not b["is_local"]:
+            remote_counts[b["status"]] += 1
+
+    account_rows.sort(
+        key=lambda a: (1 if a["is_local"] else 0, status_rank.get(a["status"], 9), -float(a["last_seen"]))
+    )
+
     return {
         "now": now,
         "summary": {
@@ -2194,6 +2548,15 @@ def _build_clients_snapshot() -> dict[str, Any]:
             "offline": counts["offline"],
             "bg_tasks_running": len(running_tasks),
         },
+        "remote_summary": {
+            "total": sum(remote_counts.values()),
+            "executing": remote_counts["executing"],
+            "active": remote_counts["active"],
+            "idle": remote_counts["idle"],
+            "offline": remote_counts["offline"],
+            "bg_tasks_running": len(running_tasks),
+        },
+        "accounts": account_rows,
         "clients": client_rows,
         "running_tasks": running_tasks,
     }
@@ -2213,6 +2576,20 @@ def _clear_offline_clients() -> int:
             for cid, rec in _CLIENTS.items()
             if _compute_client_status(rec, 1 if cid in bg_ids else 0, now) == "offline"
         ]
+        for cid in to_del:
+            del _CLIENTS[cid]
+            removed += 1
+    return removed
+
+
+def _remove_clients(client_ids: list[str] | None = None, local_only: bool = False) -> int:
+    removed = 0
+    with _CLIENTS_LOCK:
+        if local_only:
+            to_del = [cid for cid, rec in _CLIENTS.items() if rec.is_local and not rec.in_flight]
+        else:
+            targets = set(client_ids or [])
+            to_del = [cid for cid in targets if cid in _CLIENTS and not _CLIENTS[cid].in_flight]
         for cid in to_del:
             del _CLIENTS[cid]
             removed += 1
@@ -2309,7 +2686,12 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 await resp(scope, receive, send)
             return
 
-        if path == "/_internal/clients" or path == "/_internal/clients/clear":
+        if path in (
+            "/_internal/clients",
+            "/_internal/clients/clear",
+            "/_internal/clients/alias",
+            "/_internal/clients/remove",
+        ):
             headers = dict(scope.get("headers", []))
             if not _is_strict_local_request(scope, headers):
                 resp = JSONResponse({"error": "Forbidden"}, status_code=403)
@@ -2321,8 +2703,51 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                     resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
                     await resp(scope, receive, send)
                     return
+
+            async def _read_json_body() -> dict[str, Any]:
+                buf = bytearray()
+                while len(buf) < 65536:
+                    msg = await receive()
+                    if msg.get("type") != "http.request":
+                        break
+                    buf.extend(msg.get("body", b""))
+                    if not msg.get("more_body", False):
+                        break
+                try:
+                    data = json.loads(bytes(buf).decode("utf-8"))
+                    return data if isinstance(data, dict) else {}
+                except Exception:
+                    return {}
+
             if path == "/_internal/clients/clear" and scope.get("method", "GET") == "POST":
                 removed = _clear_offline_clients()
+                resp = JSONResponse({"ok": True, "removed": removed})
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/clients/alias" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                cid = str(body.get("client_id", "") or "").strip()
+                cids = body.get("client_ids")
+                account = str(body.get("account", "") or "")
+                task_name = str(body.get("task", "") or "")
+                targets = [str(x).strip() for x in cids if str(x).strip()] if isinstance(cids, list) else ([cid] if cid else [])
+                if not targets:
+                    resp = JSONResponse({"ok": False, "error": "client_id required"}, status_code=400)
+                    await resp(scope, receive, send)
+                    return
+                saved_acc, saved_task = "", ""
+                for t_cid in targets:
+                    saved_acc, saved_task = _save_client_alias(t_cid, account, task_name)
+                resp = JSONResponse({"ok": True, "account": saved_acc, "task": saved_task, "updated": len(targets)})
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/clients/remove" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                local_only = bool(body.get("local_only", False))
+                cids = body.get("client_ids")
+                cid = str(body.get("client_id", "") or "").strip()
+                targets = [str(x).strip() for x in cids if str(x).strip()] if isinstance(cids, list) else ([cid] if cid else [])
+                removed = _remove_clients(targets, local_only=local_only)
                 resp = JSONResponse({"ok": True, "removed": removed})
                 await resp(scope, receive, send)
                 return
@@ -2332,7 +2757,8 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
 
         headers = dict(scope.get("headers", []))
         ip = _client_ip(scope, headers)
-        explicit_label = ""
+        explicit_account = ""
+        explicit_task = ""
 
         if BEARER_TOKEN:
             now = time.time()
@@ -2353,10 +2779,20 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 if len(parts) == 2 and hmac.compare_digest(parts[0], BEARER_TOKEN):
                     authed = True
                     tail = parts[1]
-                    if tail.startswith("c/"):
+                    if tail.startswith("a/"):
+                        a_parts = tail[2:].split("/", 1)
+                        if len(a_parts) == 2 and a_parts[0]:
+                            explicit_account = _sanitize_client_label(urllib.parse.unquote(a_parts[0]))
+                            tail = a_parts[1]
+                            if tail.startswith("t/"):
+                                t_parts = tail[2:].split("/", 1)
+                                if len(t_parts) == 2 and t_parts[0]:
+                                    explicit_task = _sanitize_client_label(urllib.parse.unquote(t_parts[0]))
+                                    tail = t_parts[1]
+                    elif tail.startswith("c/"):
                         c_parts = tail[2:].split("/", 1)
                         if len(c_parts) == 2 and c_parts[0]:
-                            explicit_label = _sanitize_client_label(urllib.parse.unquote(c_parts[0]))
+                            explicit_account = _sanitize_client_label(urllib.parse.unquote(c_parts[0]))
                             tail = c_parts[1]
                     new_path = "/" + tail
                     scope = dict(scope)
@@ -2383,25 +2819,31 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 await resp(scope, receive, send)
                 return
 
-        if not explicit_label and scope.get("query_string"):
+        if scope.get("query_string"):
             qs = urllib.parse.parse_qs(scope["query_string"].decode("utf-8", errors="ignore"))
-            q_client = (qs.get("client") or [""])[0]
-            if q_client:
-                explicit_label = _sanitize_client_label(q_client)
+            if not explicit_account:
+                q_acc = (qs.get("account") or qs.get("client") or [""])[0]
+                if q_acc:
+                    explicit_account = _sanitize_client_label(q_acc)
+            if not explicit_task:
+                q_tsk = (qs.get("task") or [""])[0]
+                if q_tsk:
+                    explicit_task = _sanitize_client_label(q_tsk)
 
         effective_path = scope.get("path", "")
         if effective_path == "/mcp":
             method = str(scope.get("method", "GET")).upper()
             ua = headers.get(b"user-agent", b"").decode("latin-1", errors="ignore")
             mcp_sid = headers.get(b"mcp-session-id", b"").decode("latin-1", errors="ignore").strip()
-            client_id, default_label, is_named, ip_grp = _resolve_client_identity(
-                explicit_label, mcp_sid, ip, ua
+            client_id, default_label, is_named, ip_grp, acc_name, tsk_name, is_local = _resolve_client_identity(
+                explicit_account, explicit_task, mcp_sid, ip, ua
             )
 
             rpc_method = ""
             client_info = ""
             tool_name = ""
             tool_summary = ""
+            svc_key, svc_label, act_zh = _describe_action(method, "", None)
             forward_receive = receive
 
             if method == "POST":
@@ -2428,7 +2870,7 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                             break
                     buffered = b"".join(chunks)
                     if not overflowed:
-                        rpc_method, client_info, tool_name, tool_summary = _extract_rpc_meta(buffered)
+                        rpc_method, client_info, tool_name, tool_summary, svc_key, svc_label, act_zh = _extract_rpc_meta(buffered)
 
                     sent_buf = False
 
@@ -2447,6 +2889,9 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 client_id=client_id,
                 default_label=default_label,
                 is_named=is_named,
+                account=acc_name,
+                task_name=tsk_name,
+                is_local=is_local,
                 ip_grp=ip_grp,
                 ip=ip,
                 user_agent=ua,
@@ -2454,6 +2899,9 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 client_info=client_info,
                 tool_name=tool_name,
                 tool_summary=tool_summary,
+                service_key=svc_key,
+                service_label=svc_label,
+                action_zh=act_zh,
                 is_sse=is_sse,
             )
 
@@ -2488,8 +2936,12 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 _client_track_end(
                     client_id=client_id,
                     call_id=call_id,
+                    rpc_method=rpc_method or method,
                     tool_name=tool_name,
                     tool_summary=tool_summary,
+                    service_key=svc_key,
+                    service_label=svc_label,
+                    action_zh=act_zh,
                     started_at=started_at,
                     ok=ok,
                     is_sse=is_sse,
