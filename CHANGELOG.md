@@ -1,0 +1,161 @@
+# Changelog
+
+All notable changes to **WinControl_MCP** are documented in this file.
+
+---
+
+## [v0.2.16] - 2026-12-10
+
+### 性能、零闪烁刷新与默认连接归并
+- **本地 1 秒单调时钟倒计时 (`tray_app.py`)**：L3 临时租约、桌面遥控租约及卡片「最近活动 / 执行中耗时」统一锚定至 `time.monotonic()`，窗口可见时每秒本地平滑刷新，消除 4 秒跳变与系统校时负值风险。
+- **活跃连接零闪烁原地复用 (`tray_app.py`)**：移除 `ago_sec // 5` 全量销毁重建触发器，按 `group_key` 复用卡片容器与顺序重排；每张卡预分配 6 个服务药丸槽位与 6 个最近命令 `CTkLabel` 槽位，统一通过 `grid()` / `grid_remove()` 与脏检查原地更新，并新增「复制记录」按钮。
+- **轮询降载与 `ETag 304` 增量同步 (`server.py` + `tray_app.py`)**：`/_internal/clients` 基于 `(_CLIENTS_VERSION, status_sig, writes_paused, checkpoint_count)` 生成弱 `ETag`，无变化直接返回 `304 Not Modified`；合并 `/health` 探测、`config.json` 按 `st_mtime_ns` 缓存、`cloudflared` 缓存 `psutil.Process`（校验进程名与 `create_time` 防 PID 复用）。
+- **默认连接 UA 大类归并 (`server.py`)**：`_build_clients_snapshot()` 视图层将未带 `/a/<account>` 的 `Google` / `Gemini*` / 空 UA 无状态连接（含 `initialize`、`tools/call` 与 0 调用探测）归并至单一 `default:gemini` 卡片，并在流水行透传短会话标签 `[#<sid>]`；绑定账号后引导改用 `/a/<账号>/mcp` 实现多账号隔离。
+
+---
+
+## [v0.2.15] - 2026-12-10
+
+### 坐标级识图兜底、自动快照回滚与红队安全加固
+- **坐标级 WinRT 离线 OCR & 视觉代看 (`vision_helper.py`, `server.py`, `tray_app.py`)**：为 `win_read_image`、`win_ui_screen` 与 `win_adb(action="screen")` 增加默认离线 WinRT OCR（按词水平间隙切分并排按钮坐标并脱敏密钥），支持一键预设切换 Ollama / LM Studio 或 Gemini 视觉模型兜底。
+- **自动文件快照与内联验证回滚 (`checkpoints.py`, `server.py`, `tray_app.py`)**：`win_edit` / `win_write` 修改前自动保存 `.checkpoints/` 快照（保留 UTF-8 BOM 与局部 CRLF/LF，含 SHA-256 并发冲突保护），新增 `win_checkpoints` 工具与控制台「文件撤回 / 快照」弹窗；`win_edit` 支持单轮 `verify` 预检与失败自动回滚。
+- **全局写入冻结开关 (`writes_paused`)**：控制台状态条与托盘菜单新增「暂停写入 / 已冻结写入」原子切换开关与橙红托盘指示点。
+- **日志压缩、纯 `sleep` 拦截与事件驱动等待 (`log_compactor.py`, `server.py`)**：`win_exec` / `win_run_python` 支持 `compact=True` 多框架日志压缩，拦截纯空等 `sleep` 命令；`win_task_status` 支持 `wait_sec` 条件变量即时唤醒与单调字节游标 `offset`。
+- **红队安全与托盘细节修复**：`_safe_path` 拦截 NTFS ADS、尾随点空格、`.ssh`/`.env*`/`*.pem` 等敏感路径（放行安全模板）及 `ALLOWED_ROOT` 内符号链接逃逸；修复 `pystray` 初始化圆点竞态与 `CTkEntry` 空框 `placeholder_text` 丢失。
+
+---
+
+## [v0.2.14] - 2026-12-08
+
+### 品牌 Logo 与用户操作手册
+- **Windows 任务栏/标题栏/状态栏 Logo**：完善 `Win32 WM_SETICON` 与主窗体图标绑定，强化状态栏与托盘品牌识别度。
+- **保姆级中文交互操作手册 (`docs/manual/`)**：新增并编译离线零外链 `docs/manual.html`（含认识界面、Cloudflare Tunnel / Tailscale Funnel 注册接入、单/多 Gemini 账号配置、安全开关、高频场景与排障），顶部与托盘「操作手册」按钮直达。
+
+---
+
+## [v0.2.13] - 2026-12-08
+
+### 按 Gemini 账号分组监控与中文动作流水
+- **账号级连接聚合 (`server.py`, `tray_app.py`)**：支持 `/s/<token>/a/<account>/t/<task>/mcp` 专属 URL，按 Gemini 账号聚合在线状态、已用中文服务模块（文件读写 / 命令脚本 / 手机调试 / 桌面遥控）、实时执行动作与最近命令流水。
+- **老连接别名绑定与错误检测**：支持在面板对已有连接一键「绑定账号」并持久化至 `config.json`；识别 MCP JSON-RPC 工具返回内容中的真实业务错误状态（`ok=False`）。
+
+---
+
+## [v0.2.12] - 2026-12-08
+
+### 多客户端归因加固与完整在线/离线 Wiki
+- **多客户端归因与错误处理加固**：完善多客户端并发请求下的 `contextvars` 归因与只读安全查询。
+- **完整技术 Wiki (`docs/` + `scripts/build_wiki_html.py`)**：补全架构、安全模型、桌面遥控、工具参考与故障排查文档，并生成自包含离线 `docs/wiki.html`。
+
+---
+
+## [v0.2.11] - 2026-12-08
+
+### 多客户端实时连接追踪与「活跃连接」页签
+- **MCP 连接与在途调用追踪 (`server.py`)**：ASGI 中间件实时追踪活跃/空闲/离线会话、在途工具调用与后台任务，新增 `/_internal/clients` 严格本机回环端点（遇代理头返回 `403`）。
+- **四页签控制台 (`tray_app.py`)**：新增「活跃连接」实时监控页签与顶部在线账号胶囊按钮。
+
+---
+
+## [v0.2.10] - 2026-12-08
+
+### 无窗口日志崩溃修复、5MB 轮转与 O(1) 尾部读取
+- **修复 `pythonw.exe` 无控制台 `NoneType` 日志崩溃 (`server.py`)**：在导入 `mcp`/`uvicorn` 前将 `None` 的 `stdout`/`stderr` 重定向至 `os.devnull`，确保 `RotatingFileHandler` 正常写入与 5MB 自动轮转。
+- **日志脱敏与 O(1) 尾部读取 (`tray_app.py`)**：恢复脱敏后的 `INFO` 服务日志并过滤 `/health` 噪音；实时日志页采用尾部 64KB `seek` 读取，避免大日志卡顿界面。
+
+---
+
+## [v0.2.9] - 2026-12-07
+
+### L2 ADB/su 安全门禁与 ZIP 流式限额加固
+- **L2 `adb` 与 `su` 防护**：收紧 L2 白名单下 `win_adb` 参数与敏感子命令门禁。
+- **流式 ZIP 读取上限 & Observe 目标解析**：限制大体积压缩包读取内存占用，完善桌面遥控 `Observe` 窗口定位与托盘 UI 细节。
+
+---
+
+## [v0.2.8] - 2026-12-07
+
+### Android ADB 桥接、工作区图像读取与 ZIP 诊断
+- **Android ADB 桥接 (`adb_bridge.py`, `win_adb`)**：支持设备列表、状态查看、`logcat`、`dumpsys`、UI 树抓取、截屏及受安全档位约束的交互控制。
+- **工作区图像读取与 ZIP 诊断 (`win_read_image`, `win_list`/`win_read`)**：支持任意工作区图片裁剪压缩读取，以及 `.zip`/`.apk`/归档包目录与文件直读。
+
+---
+
+## [v0.2.7] - 2026-12-07
+
+### Cua 风格 UIA 后台原语与双轨桌面遥控增强
+- **UIA 后台控制原语 (`desktop_remote.py`)**：增强 Windows UI Automation `Invoke`/`ValuePattern`/`SelectionItem` 等后台直达模式，补充 `PrintWindow` 后台窗口截图与 `PostMessage` 回退路径。
+- **意图审计记录**：为桌面遥控操作增加结构化审计字段。
+
+---
+
+## [v0.2.6] - 2026-12-07
+
+### 隧道启动 DNS 就绪探测与托盘断线自愈
+- **启动 DNS 就绪探测与退避重试 (`start-all.ps1`)**：启动 `cloudflared` 后主动校验本地端口与公网域名 DNS/HTTPS 连通性。
+- **托盘限频自愈 (`tray_app.py`)**：MCP 在线但 `cloudflared` 意外掉线时，以 60 秒冷却窗口自动后台拉起恢复。
+
+---
+
+## [v0.2.5] - 2026-12-06
+
+### 性能调优、品牌图标与三页签 UI 重构
+- **托盘空载 CPU 降耗**：移除周期性 `schtasks.exe` 轮询，缓存图标与进程探测，窗口隐藏时降频至 12 秒，日志按 `(size, mtime_ns)` 增量刷新。
+- **品牌图标 (`generate_icons.py`)**：生成多分辨率 `assets/wincontrol.ico` / `.png` 并绑定至窗体与托盘状态徽标。
+- **三页签界面重构**：分离「控制台与权限 / 连接与安全设置 / 实时日志」，支持目录浏览器、`L2` 勾选与冷/热配置保存提示。
+
+---
+
+## [v0.2.4] - 2026-12-06
+
+### L1 只读探测白名单扩展与安全链校验
+- 扩展 L1 沙箱模式下免弹窗自动放行的只读诊断命令（如 `git status/log/diff`、`rg`、版本探测），并支持经严格语法校验的分号只读命令链。
+
+---
+
+## [v0.2.3] - 2026-12-06
+
+### 双轨混合桌面遥控 (Remote)
+- 新增 `win_ui_inspect`、`win_ui_screen`、`win_ui_act` 工具及三态开关（`Off` / `Observe` / `Control`）、15 分钟遥控租约与桌面急停开关。
+
+---
+
+## [v0.2.2] - 2026-12-06
+
+### 安全门禁加固与隐藏根窗体审批修复
+- 收紧 L1/L2 命令参数拦截与 `BASE_DIR` 目录隔离，修复托盘主窗体隐藏时 30 秒审批弹窗无法置顶显示的问题。
+
+---
+
+## [v0.2.1] - 2026-12-06
+
+### PDF/Office 解析、HMAC 安全传档与 L1 只读自动放行
+- 支持 `.pdf`/`.docx`/`.xlsx` 结构化大纲与分页读取，新增 `win_create_transfer_url` HMAC 签名临时下载通道及 L1 安全只读命令免审批直通。
+
+---
+
+## [v0.2.0] - 2026-12-06
+
+### L0–L3 安全档位、定时租约、桌面审批弹窗与原生托盘
+- 引入 L0–L3 四级安全权限体系、L3 15/30 分钟定时租约自动回落、30 秒桌面交互审批弹窗与 `tray_app.py` 原生控制台。
+
+---
+
+## [v0.1.0] - 2026-12-06
+
+### 安全基线加固与核心性能工具链
+- 新增只读模式、输出密钥脱敏、认证失败速率封禁、CSRF/Host 校验；集成内置 `ripgrep` 搜索（`win_search`）、原子多处编辑（`win_edit`）、`win_run_python` 与 ANSI 清洗。
+
+---
+
+## [v0.0.2] - 2026-12-06
+
+### WMI 脱钩静默启动与路径 Token 鉴权
+- 实现无黑框 WMI 脱钩后台启动、非阻塞管理面板、绕过系统代理与 `/s/<token>/mcp` URL 路径鉴权。
+
+---
+
+## [v0.0.1] - 2026-12-06
+
+### Initial Release
+- 初始版本：基于 Streamable HTTP + Cloudflare Tunnel 的 Windows MCP 基础服务。
