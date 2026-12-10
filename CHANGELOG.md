@@ -4,6 +4,17 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.2.18] - 2026-12-10
+
+### 完整 Antigravity 级 Git 工作流 (`win_git`, 工具总数 21 → 22)
+- **三层安全门禁 Git 工具 (`win_git`, `server.py`)**：
+  - **只读洞察（L0–L3 免弹窗直通）**：`status`、`diff`（支持 `staged`/`commit`/`path`）、`log`、`show`、`branch_list`、`tag_list`、`stash_list`、`remote_list`、`blame`（全部脱敏并紧凑截断）。
+  - **本地版本操作（L1+ 直通，受 `writes_paused` 与 `_safe_path` 保护）**：`stage`（自动跳过 `.env*`/`*.pem`/`*.key` 等敏感文件防误提交）、`unstage`、`commit`（通过标准输入 `-F -` 传入提交信息，完美兼容多行中文与双引号）、`switch`/`branch_create`、`stash`、`restore`（丢弃修改前自动生成 `.checkpoints/` 快照可反悔）、`tag`、`fetch`。
+  - **远程与高危操作（L1/L2 强制 30s 桌面审批）**：`pull`、`push`（支持 `set_upstream`/`tags`/`--force-with-lease`）、`merge`、`reset`（`soft`/`mixed`/`hard`），防止 AI 误清未提交代码或擅自推送。
+- **中文监控与引导更新 (`server.py`, `tray_app.py`)**：新增 `Git 版本控制` 中文服务模块与 22 项动作汉化标签，更新 `INSTRUCTIONS` 引导优先使用 `win_git`。
+
+---
+
 ## [v0.2.17] - 2026-12-10
 
 ### Antigravity 体验对齐版（单轮并发高效流水线 + 桌面协同原语）

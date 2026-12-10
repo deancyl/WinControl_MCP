@@ -68,7 +68,7 @@ def main() -> int:
     assert code == 200
     tools = tools_resp["result"]["tools"]
     tool_names = {t["name"] for t in tools}
-    assert {"win_ui_inspect", "win_ui_screen", "win_ui_act", "win_read_image", "win_adb", "win_fs", "win_clipboard", "win_fetch"}.issubset(tool_names), tool_names
+    assert {"win_ui_inspect", "win_ui_screen", "win_ui_act", "win_read_image", "win_adb", "win_fs", "win_clipboard", "win_fetch", "win_git"}.issubset(tool_names), tool_names
     schema_len = len(json.dumps(tools, ensure_ascii=False))
     print(f"[PASS] tools/list count={len(tools)}, schema_chars={schema_len}")
 
@@ -967,6 +967,53 @@ def main() -> int:
         svc_out = _call_tool("win_sysinfo", {"service_filter": "Dnscache"})
         assert "Windows services matching" in svc_out, svc_out
         print("[PASS] v0.2.17 win_clipboard, win_fetch(local+SSRF) & win_sysinfo(service_filter) verified")
+
+        # 29. v0.2.18 win_git full workflow (RO + sensitive stage skip + multiline commit + restore checkpoint + gated push)
+        _call_tool("win_fs", {"action": "mkdir", "path": "smoke_v18_git"})
+        try:
+            _call_tool("win_exec", {
+                "commands": [
+                    "git init",
+                    'git config user.name "SmokeBot"',
+                    'git config user.email "smoke@example.local"',
+                ],
+                "cwd": "smoke_v18_git",
+            })
+            _call_tool("win_write", {"path": "smoke_v18_git/hello.py", "content": "print('v1')\n", "overwrite": True})
+            import pathlib as _pl
+            _root_dir = _pl.Path(CFG.get("allowed_roots", [r"D:\Google\Gemini_Web"])[0])
+            (_root_dir / "smoke_v18_git" / ".env.local").write_text("SECRET=123\n", encoding="utf-8")
+
+            st_g = _call_tool("win_git", {"action": "stage", "repo_path": "smoke_v18_git", "all": True})
+            assert "Skipped sensitive: .env.local" in st_g, st_g
+            cm_g = _call_tool("win_git", {
+                "action": "commit",
+                "repo_path": "smoke_v18_git",
+                "message": 'feat: 多行中文提交\n\n包含 "引号" 测试',
+            })
+            assert "多行中文提交" in cm_g, cm_g
+            log_g = _call_tool("win_git", {"action": "log", "repo_path": "smoke_v18_git", "limit": 5})
+            assert "多行中文提交" in log_g, log_g
+            blm_g = _call_tool("win_git", {"action": "blame", "repo_path": "smoke_v18_git", "path": "smoke_v18_git/hello.py"})
+            assert "print('v1')" in blm_g, blm_g
+
+            _call_tool("win_write", {"path": "smoke_v18_git/hello.py", "content": "print('dirty')\n", "overwrite": True})
+            rst_g = _call_tool("win_git", {"action": "restore", "repo_path": "smoke_v18_git", "path": "smoke_v18_git/hello.py"})
+            assert "Restored" in rst_g and "checkpoints=" in rst_g, rst_g
+            assert "print('v1')" in _call_tool("win_read", {"path": "smoke_v18_git/hello.py"})
+
+            # Temporarily switch to L1 to verify push is gated by approval
+            CFG["security_profile"] = "L1"
+            CFG["l3_lease_until"] = 0
+            CFG["interactive_approval"] = False
+            CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            push_blk = _call_tool("win_git", {"action": "push", "repo_path": "smoke_v18_git"})
+            assert "Blocked (requires approval)" in push_blk, push_blk
+        finally:
+            CFG["security_profile"] = "L3"
+            CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            _call_tool("win_fs", {"action": "delete", "path": "smoke_v18_git", "trash": False})
+        print("[PASS] v0.2.18 win_git (RO, sensitive skip, multiline commit, restore checkpoint & L1 push gate) verified")
     finally:
         # Clean up all localhost smoke-test client records so live GUI stays clean
         try:

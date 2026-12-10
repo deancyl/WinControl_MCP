@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.17 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.2.18 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -397,7 +397,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.17")
+        self.root.title("WinControl MCP 控制台 v0.2.18")
         self.root.geometry("940x690")
         self.root.minsize(860, 620)
         self._tk_icon_photo: Any = None
@@ -490,7 +490,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="双轨混合桌面引擎 v0.2.17 · Antigravity 体验对齐 + 零闪烁托盘 + 21 个 MCP 工具",
+            text="双轨混合桌面引擎 v0.2.18 · Antigravity 全栈工作流 + 完整 Git 版本控制",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )

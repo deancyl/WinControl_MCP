@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.17: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.18: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -1073,14 +1073,15 @@ def _launch_managed_process(
 # FastMCP Server & Tools
 # ---------------------------------------------------------------------------
 INSTRUCTIONS = (
-    "Remote Windows workspace controller (v0.2.17, Antigravity-parity). Rules: "
+    "Remote Windows workspace controller (v0.2.18, Antigravity-parity). Rules: "
     "1) Orient with win_list(depth=1) or win_search(queries=[...], mode='files'); "
     "2) Batch code/doc structure checks with win_outline(paths=[...]), then read ranges via win_read_batch; "
     "3) Use win_edit(files=[...], dry_run=False, verify=..., rollback_on_fail=True) for atomic multi-file edits; "
     "4) Use win_exec(commands=[...], compact=True) to run multiple checks concurrently; "
-    "5) Use win_fs for mkdir/move/copy/recycle-bin delete, win_clipboard for desktop clipboard, win_fetch for local port/web GET; "
-    "6) NEVER run pure sleep commands—poll background tasks with win_task_status(task_id=..., action='status', wait_sec=15, offset=0); "
-    "7) For desktop/ADB UI, prefer win_ui_inspect / win_adb(ui_tree) first; screenshots include offline OCR text & clickable centers."
+    "5) Use win_git for full Git workflow (read-only status/diff/log/show/blame, safe stage/commit via stdin/restore with checkpoint, gated push/merge/reset); "
+    "6) Use win_fs for mkdir/move/copy/recycle-bin delete, win_clipboard for desktop clipboard, win_fetch for local port/web GET; "
+    "7) NEVER run pure sleep commands—poll background tasks with win_task_status(task_id=..., action='status', wait_sec=15, offset=0); "
+    "8) For desktop/ADB UI, prefer win_ui_inspect / win_adb(ui_tree) first; screenshots include offline OCR text & clickable centers."
 )
 
 mcp = MCPServer(
@@ -3037,7 +3038,16 @@ def win_fs(
                 pass
             fp.unlink()
         else:
-            shutil.rmtree(fp)
+            import stat
+
+            def _rm_ro(func, p_err, exc_info):
+                try:
+                    os.chmod(p_err, stat.S_IWRITE)
+                    func(p_err)
+                except Exception:
+                    pass
+
+            shutil.rmtree(fp, onerror=_rm_ro)
         _audit("win_fs", f"action=delete(perm) path={_rel_display(fp)}{cp_tag}")
         return f"Permanently deleted {_rel_display(fp)}.{cp_tag}"
     except Exception as exc:
@@ -3075,9 +3085,16 @@ def win_clipboard(action: str = "read", text: str = "") -> str:
         kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
         kernel32.GlobalUnlock.restype = wintypes.BOOL
 
+        def _open_cb() -> bool:
+            for _ in range(6):
+                if user32.OpenClipboard(None):
+                    return True
+                time.sleep(0.03)
+            return False
+
         if act == "read":
             _audit("win_clipboard", "action=read")
-            if not user32.OpenClipboard(None):
+            if not _open_cb():
                 return "Error: failed to open Windows clipboard (locked by another app)"
             try:
                 h_txt = user32.GetClipboardData(13)  # CF_UNICODETEXT
@@ -3126,7 +3143,7 @@ def win_clipboard(action: str = "read", text: str = "") -> str:
         finally:
             kernel32.GlobalUnlock(h_mem)
 
-        if not user32.OpenClipboard(None):
+        if not _open_cb():
             return "Error: failed to open Windows clipboard"
         try:
             user32.EmptyClipboard()
@@ -3276,6 +3293,311 @@ def win_fetch(
         return f"Error: {exc}"
 
 
+_GIT_RO_ACTIONS = {
+    "status", "diff", "log", "show", "branch_list", "tag_list", "stash_list", "remote_list", "blame"
+}
+_GIT_LOCAL_ACTIONS = {"stage", "unstage", "commit", "switch", "branch_create", "stash", "restore", "tag", "fetch"}
+_GIT_GATED_ACTIONS = {"pull", "push", "merge", "reset"}
+
+
+def _safe_git_ref(val: str, label: str) -> str:
+    s = (val or "").strip()
+    if s.startswith("-"):
+        raise ValueError(f"Blocked: {label} cannot start with '-'")
+    if any(ch in s for ch in ("\x00", "\n", "\r")):
+        raise ValueError(f"Blocked: invalid characters in {label}")
+    return s
+
+
+def _run_git_cmd(repo_dir: Path, args: list[str], stdin_text: str | None = None, timeout: int = 25) -> tuple[int, str]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C.UTF-8"
+    res = subprocess.run(
+        ["git", *args],
+        cwd=str(repo_dir),
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    out = _scrub_secrets(((res.stdout or "") + ("\n" + res.stderr if res.stderr else "")).strip())
+    return res.returncode, out
+
+
+@mcp.tool(annotations=EXEC_OP)
+def win_git(
+    action: str = "status",
+    repo_path: str = ".",
+    paths: list[str] | None = None,
+    path: str = "",
+    message: str = "",
+    branch: str = "",
+    remote: str = "origin",
+    commit: str = "",
+    staged: bool = False,
+    all: bool = False,
+    create: bool = False,
+    rebase: bool = False,
+    force: bool = False,
+    tags: bool = False,
+    set_upstream: bool = False,
+    mode: str = "",
+    limit: int = 15,
+    oneline: bool = True,
+) -> str:
+    """Antigravity-grade Git workflow: read-only (`status`/`diff`/`log`/`show`/`branch_list`/`tag_list`/`stash_list`/`remote_list`/`blame`), local writes (`stage`/`unstage`/`commit`/`switch`/`branch_create`/`stash`/`restore`/`tag`/`fetch`), and gated remote/destructive ops (`pull`/`push`/`merge`/`reset`)."""
+    try:
+        act = (action or "status").strip().lower()
+        all_acts = _GIT_RO_ACTIONS | _GIT_LOCAL_ACTIONS | _GIT_GATED_ACTIONS
+        if act not in all_acts:
+            return f"Error: unknown action '{act}'. Allowed: {sorted(all_acts)}"
+
+        repo_dir = _safe_path(repo_path)
+        if not repo_dir.is_dir():
+            return f"Repository directory not found: {repo_path}"
+
+        rc_top, top_out = _run_git_cmd(repo_dir, ["rev-parse", "--show-toplevel"], timeout=8)
+        if rc_top != 0 or not top_out:
+            return f"Error: not a git repository: {_rel_display(repo_dir)}"
+        top_resolved = Path(top_out.splitlines()[0].strip()).resolve()
+        if not any(_is_under_root(top_resolved, r) for r in ALLOWED_ROOTS):
+            return f"Blocked: git repository root ({top_resolved}) is outside allowed workspace roots."
+
+        # Normalize path targets inside workspace
+        target_rels: list[str] = []
+        raw_paths = list(paths or [])
+        if (path or "").strip():
+            raw_paths.append(path.strip())
+        for p_item in raw_paths:
+            fp_p = _safe_path(str(p_item))
+            try:
+                rel_p = fp_p.resolve().relative_to(top_resolved).as_posix()
+            except ValueError:
+                return f"Blocked: path '{p_item}' is outside repository root"
+            target_rels.append(rel_p or ".")
+
+        is_ro = act in _GIT_RO_ACTIONS or (act == "stash" and (mode or "push").strip().lower() == "list")
+        if not is_ro:
+            if _is_writes_paused():
+                _audit("win_git_BLOCKED", f"writes_paused action={act}")
+                return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
+            prof, _ = _get_security_state()
+            if prof == "L0":
+                if act in _GIT_GATED_ACTIONS:
+                    return f"Blocked (profile L0): remote/destructive git '{act}' is forbidden in read-only mode."
+                ok_a, msg_a = _request_desktop_approval("win_git", f"git {act} in {_rel_display(repo_dir)}")
+                if not ok_a:
+                    return f"Blocked (profile L0): {msg_a}"
+            elif act in _GIT_GATED_ACTIONS and (prof in ("L1", "L2") or force or (act == "reset" and (mode or "").strip().lower() == "hard")):
+                detail = f"git {act} remote={remote} branch={branch or 'current'} force={force} mode={mode or '-'}"
+                ok_a, msg_a = _request_desktop_approval("win_git", detail)
+                if not ok_a:
+                    _audit("win_git_BLOCKED", f"profile={prof} {detail} ({msg_a})")
+                    return f"Blocked (requires approval): {msg_a}"
+
+        _audit("win_git", f"action={act} repo={_rel_display(repo_dir)} branch={branch or '-'}")
+
+        # --- Tier 1: Read-Only ---
+        if act == "status":
+            rc, out = _run_git_cmd(repo_dir, ["status", "-sb"])
+            return out or "(clean working tree)"
+        if act == "diff":
+            args = ["diff"]
+            if staged:
+                args.append("--staged")
+            if commit:
+                args.append(_safe_git_ref(commit, "commit"))
+            if target_rels:
+                args.extend(["--", *target_rels])
+            rc, out = _run_git_cmd(repo_dir, args)
+            return _truncate_output(out, 7500) if out else "(no diff)"
+        if act == "log":
+            n = max(1, min(int(limit), 50))
+            args = ["log", f"-n{n}"]
+            if oneline:
+                args.append("--oneline")
+            if target_rels:
+                args.extend(["--", *target_rels])
+            rc, out = _run_git_cmd(repo_dir, args)
+            return _truncate_output(out, 7000) if out else "(no commits)"
+        if act == "show":
+            ref = _safe_git_ref(commit or "HEAD", "commit")
+            args = ["show", "--stat", "-p", ref]
+            if target_rels:
+                args.extend(["--", *target_rels])
+            rc, out = _run_git_cmd(repo_dir, args)
+            return _truncate_output(out, 7500)
+        if act == "branch_list":
+            _, out = _run_git_cmd(repo_dir, ["branch", "-vv", "-a"])
+            return _truncate_output(out, 4500) or "(no branches)"
+        if act == "tag_list":
+            _, out = _run_git_cmd(repo_dir, ["tag", "--sort=-v:refname"])
+            return _truncate_output(out, 4000) or "(no tags)"
+        if act == "stash_list":
+            _, out = _run_git_cmd(repo_dir, ["stash", "list"])
+            return _truncate_output(out, 4000) or "(no stashes)"
+        if act == "remote_list":
+            _, out = _run_git_cmd(repo_dir, ["remote", "-v"])
+            return _truncate_output(out, 3000) or "(no remotes)"
+        if act == "blame":
+            if not target_rels:
+                return "Error: path is required for git blame"
+            _, out = _run_git_cmd(repo_dir, ["blame", "-L", "1,100", "--", target_rels[0]])
+            return _truncate_output(out, 7000)
+
+        # --- Tier 2: Local Writes ---
+        if act == "stage":
+            skipped: list[str] = []
+            if target_rels:
+                safe_rels = []
+                for rp in target_rels:
+                    if _is_sensitive_filename(Path(rp).name):
+                        skipped.append(rp)
+                    else:
+                        safe_rels.append(rp)
+                if not safe_rels:
+                    return f"Blocked: skipped sensitive file(s): {', '.join(skipped)}"
+                rc, out = _run_git_cmd(repo_dir, ["add", "--", *safe_rels])
+            elif all:
+                _, st_out = _run_git_cmd(repo_dir, ["status", "--porcelain=v1", "-uall"])
+                safe_rels = []
+                for ln in st_out.splitlines():
+                    if len(ln) < 4:
+                        continue
+                    rel_item = ln[3:].strip().split(" -> ")[-1].strip('"')
+                    if _is_sensitive_filename(Path(rel_item).name) or Path(rel_item).name == CONFIG_PATH.name:
+                        skipped.append(rel_item)
+                    else:
+                        safe_rels.append(rel_item)
+                if not safe_rels:
+                    return f"Nothing safe to stage (skipped={skipped or 'none'})."
+                rc, out = _run_git_cmd(repo_dir, ["add", "--", *safe_rels])
+            else:
+                return "Error: provide `paths`/`path` or set `all=True`"
+            _, st_now = _run_git_cmd(repo_dir, ["status", "-sb"])
+            skip_note = f"\nSkipped sensitive: {', '.join(skipped)}" if skipped else ""
+            return f"Staged (rc={rc}).{skip_note}\n{st_now}" if rc == 0 else f"Error (rc={rc}): {out}"
+
+        if act == "unstage":
+            if target_rels:
+                rc, out = _run_git_cmd(repo_dir, ["reset", "HEAD", "--", *target_rels])
+            elif all:
+                rc, out = _run_git_cmd(repo_dir, ["reset", "HEAD"])
+            else:
+                return "Error: provide `paths`/`path` or set `all=True`"
+            return f"Unstaged (rc={rc}).\n{out}" if rc == 0 else f"Error (rc={rc}): {out}"
+
+        if act == "commit":
+            msg_c = (message or "").strip()
+            if not msg_c:
+                return "Error: commit message cannot be empty"
+            args = ["commit", "-F", "-"]
+            if target_rels:
+                args.extend(["--", *target_rels])
+            rc, out = _run_git_cmd(repo_dir, args, stdin_text=msg_c + "\n")
+            return _truncate_output(out, 4500) if rc == 0 else f"Commit failed (rc={rc}): {out}"
+
+        if act in {"switch", "branch_create"}:
+            br = _safe_git_ref(branch, "branch")
+            if not br:
+                return "Error: branch name is required"
+            args = ["switch", "-c", br] if (create or act == "branch_create") else ["switch", br]
+            rc, out = _run_git_cmd(repo_dir, args)
+            return out or f"Switched to {br}" if rc == 0 else f"Error (rc={rc}): {out}"
+
+        if act == "stash":
+            sub = (mode or "push").strip().lower()
+            if sub not in {"push", "pop", "apply", "list"}:
+                return "Error: stash mode must be 'push', 'pop', 'apply', or 'list'"
+            args = ["stash", sub]
+            if sub == "push" and message.strip():
+                args.extend(["-m", message.strip()])
+            rc, out = _run_git_cmd(repo_dir, args)
+            return _truncate_output(out, 4000)
+
+        if act == "restore":
+            if not target_rels:
+                return "Error: provide `paths`/`path` to restore"
+            cp_notes: list[str] = []
+            if not staged:
+                for rp in target_rels:
+                    fp_t = top_resolved / rp
+                    if fp_t.is_file():
+                        try:
+                            cp_id, _ = CHECKPOINT_STORE.create_checkpoint(
+                                fp_t, display_path=_rel_display(fp_t), action="win_git_restore", client=_current_client_label()
+                            )
+                            if cp_id:
+                                cp_notes.append(f"{rp}:{cp_id}")
+                        except Exception:
+                            pass
+            args = ["restore"] + (["--staged"] if staged else []) + ["--", *target_rels]
+            rc, out = _run_git_cmd(repo_dir, args)
+            cp_str = f" checkpoints=[{', '.join(cp_notes)}]" if cp_notes else ""
+            return f"Restored (rc={rc}).{cp_str}\n{out}".strip() if rc == 0 else f"Error (rc={rc}): {out}"
+
+        if act == "tag":
+            tname = _safe_git_ref(branch or commit, "tag")
+            if not tname:
+                return "Error: tag name (via `branch` or `commit`) is required"
+            args = ["tag", "-a", tname, "-m", message.strip()] if message.strip() else ["tag", tname]
+            rc, out = _run_git_cmd(repo_dir, args)
+            return f"Tagged {tname}" if rc == 0 else f"Error (rc={rc}): {out}"
+
+        if act == "fetch":
+            rem = _safe_git_ref(remote or "origin", "remote")
+            rc, out = _run_git_cmd(repo_dir, ["fetch", rem], timeout=45)
+            return _truncate_output(out or f"Fetched {rem}", 4000)
+
+        # --- Tier 3: Remote & High-Risk ---
+        if act == "pull":
+            rem = _safe_git_ref(remote or "origin", "remote")
+            args = ["pull"] + (["--rebase"] if rebase else []) + [rem]
+            if branch.strip():
+                args.append(_safe_git_ref(branch, "branch"))
+            rc, out = _run_git_cmd(repo_dir, args, timeout=60)
+            return _truncate_output(out, 5000) if rc == 0 else f"Pull failed (rc={rc}): {out}"
+
+        if act == "push":
+            rem = _safe_git_ref(remote or "origin", "remote")
+            args = ["push"]
+            if set_upstream:
+                args.append("-u")
+            if tags:
+                args.append("--tags")
+            if force:
+                args.append("--force-with-lease")
+            args.append(rem)
+            if branch.strip():
+                args.append(_safe_git_ref(branch, "branch"))
+            rc, out = _run_git_cmd(repo_dir, args, timeout=60)
+            return _truncate_output(out or "Pushed.", 5000) if rc == 0 else f"Push failed (rc={rc}): {out}"
+
+        if act == "merge":
+            br = _safe_git_ref(branch, "branch")
+            if not br:
+                return "Error: branch is required for merge"
+            rc, out = _run_git_cmd(repo_dir, ["merge", br], timeout=45)
+            return _truncate_output(out, 5000) if rc == 0 else f"Merge failed (rc={rc}): {out}"
+
+        if act == "reset":
+            rmode = (mode or "mixed").strip().lower()
+            if rmode not in {"soft", "mixed", "hard"}:
+                return "Error: reset mode must be 'soft', 'mixed', or 'hard'"
+            ref = _safe_git_ref(commit or "HEAD", "commit")
+            rc, out = _run_git_cmd(repo_dir, ["reset", f"--{rmode}", ref])
+            return _truncate_output(out or f"Reset --{rmode} to {ref}", 4000)
+
+        return "Error: unhandled action"
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
 # ---------------------------------------------------------------------------
 # ASGI Wrapper: Auth (Bearer + Path Secret) & Auth-Failure Rate Limiter
 # ---------------------------------------------------------------------------
@@ -3322,6 +3644,7 @@ _TOOL_META: dict[str, tuple[str, str, str]] = {
     "win_sysinfo": ("sys", "系统观测", "查看电脑性能与进程"),
     "win_clipboard": ("sys", "系统观测", "读写桌面剪贴板"),
     "win_fetch": ("net", "网络探活", "探活本机端口/抓取网页"),
+    "win_git": ("git", "Git 版本控制", "执行 Git 操作"),
     "win_ui_inspect": ("ui", "桌面遥控", "探测桌面窗口与控件"),
     "win_ui_screen": ("ui", "桌面遥控", "截取桌面/窗口画面"),
     "win_ui_act": ("ui", "桌面遥控", "操作桌面界面"),
@@ -3359,6 +3682,31 @@ _UI_ACTION_ZH: dict[str, str] = {
     "notify": "发送桌面气泡提醒",
 }
 
+_GIT_ACTION_ZH: dict[str, str] = {
+    "status": "查看 Git 状态",
+    "diff": "查看 Git 差异",
+    "log": "查看提交历史",
+    "show": "查看提交详情",
+    "branch_list": "列出 Git 分支",
+    "tag_list": "列出 Git 标签",
+    "stash_list": "列出暂存栈",
+    "remote_list": "查看远程仓库",
+    "blame": "查看代码追溯",
+    "stage": "暂存更改",
+    "unstage": "取消暂存",
+    "commit": "提交代码",
+    "switch": "切换分支",
+    "branch_create": "创建并切换分支",
+    "stash": "操作暂存栈",
+    "restore": "还原工作区文件",
+    "tag": "创建 Git 标签",
+    "fetch": "拉取远程索引",
+    "pull": "拉取并合并更新",
+    "push": "推送至远程",
+    "merge": "合并分支",
+    "reset": "重置版本指针",
+}
+
 _RPC_METHOD_ZH: dict[str, str] = {
     "initialize": "建立 MCP 连接",
     "notifications/initialized": "完成握手初始化",
@@ -3381,6 +3729,10 @@ def _describe_action(rpc_method: str, tool_name: str, arguments: Any) -> tuple[s
                 sub = str(arguments.get("action", "") or "").strip().lower()
                 if sub in _UI_ACTION_ZH:
                     act_zh = _UI_ACTION_ZH[sub]
+            elif tool_name == "win_git":
+                sub = str(arguments.get("action", "status") or "status").strip().lower()
+                if sub in _GIT_ACTION_ZH:
+                    act_zh = _GIT_ACTION_ZH[sub]
             elif tool_name == "win_read":
                 p_val = str(arguments.get("path", "") or "").lower()
                 if p_val.endswith(".zip"):
