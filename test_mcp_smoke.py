@@ -68,7 +68,7 @@ def main() -> int:
     assert code == 200
     tools = tools_resp["result"]["tools"]
     tool_names = {t["name"] for t in tools}
-    assert {"win_ui_inspect", "win_ui_screen", "win_ui_act", "win_read_image", "win_adb"}.issubset(tool_names), tool_names
+    assert {"win_ui_inspect", "win_ui_screen", "win_ui_act", "win_read_image", "win_adb", "win_fs", "win_clipboard", "win_fetch"}.issubset(tool_names), tool_names
     schema_len = len(json.dumps(tools, ensure_ascii=False))
     print(f"[PASS] tools/list count={len(tools)}, schema_chars={schema_len}")
 
@@ -891,6 +891,82 @@ def main() -> int:
         finally:
             _srv._remove_clients(test_cids)
         print("[PASS] v0.2.16 ETag 304, UA-category default grouping & session_tag verified")
+
+        # 25. v0.2.17 win_search(queries/files/count/git) & win_outline(paths)
+        bs_out = _call_tool("win_search", {
+            "queries": [
+                {"type": "text", "query": "def _smoke_v15_fn", "mode": "files"},
+                {"type": "glob", "query": "*.py"},
+                {"type": "git", "query": "status --short"},
+            ]
+        })
+        assert "Query #1" in bs_out and "Query #2" in bs_out and "Query #3" in bs_out, bs_out
+        git_blk = _call_tool("win_search", {"queries": [{"type": "git", "query": "push --force"}]})
+        assert "Blocked" in git_blk, git_blk
+        bo_out = _call_tool("win_outline", {"paths": ["smoke_v15_edit.py", "smoke_v15_eol.txt"]})
+        assert "smoke_v15_edit.py" in bo_out and "smoke_v15_eol.txt" in bo_out, bo_out
+        print("[PASS] v0.2.17 win_search(batch+git guard) & win_outline(paths) verified")
+
+        # 26. v0.2.17 win_edit(files, dry_run, diff, verify+rollback_on_fail)
+        _call_tool("win_write", {"path": "smoke_v17_a.py", "content": "VAL_A = 1\n", "overwrite": True})
+        _call_tool("win_write", {"path": "smoke_v17_b.py", "content": "VAL_B = 2\n", "overwrite": True})
+        dry_out = _call_tool("win_edit", {
+            "files": [
+                {"path": "smoke_v17_a.py", "hunks": [{"target": "VAL_A = 1", "replacement": "VAL_A = 10"}]},
+                {"path": "smoke_v17_b.py", "hunks": [{"target": "VAL_B = 2", "replacement": "VAL_B = 20"}]},
+            ],
+            "dry_run": True,
+            "diff": True,
+        })
+        assert "DRY RUN OK" in dry_out and "+VAL_A = 10" in dry_out, dry_out
+        assert "VAL_A = 1" in _call_tool("win_read", {"path": "smoke_v17_a.py"})
+
+        rb_batch = _call_tool("win_edit", {
+            "files": [
+                {"path": "smoke_v17_a.py", "hunks": [{"target": "VAL_A = 1", "replacement": "VAL_A = 99"}]},
+                {"path": "smoke_v17_b.py", "hunks": [{"target": "VAL_B = 2", "replacement": "VAL_B = 88"}]},
+            ],
+            "verify": 'python -c "import sys; sys.exit(1)"',
+            "rollback_on_fail": True,
+        })
+        assert "rolled_back=True" in rb_batch and "smoke_v17_a.py:restored" in rb_batch and "smoke_v17_b.py:restored" in rb_batch, rb_batch
+        assert "VAL_A = 1" in _call_tool("win_read", {"path": "smoke_v17_a.py"})
+        assert "VAL_B = 2" in _call_tool("win_read", {"path": "smoke_v17_b.py"})
+        print("[PASS] v0.2.17 multi-file win_edit(dry_run + batch rollback_on_fail) verified")
+
+        # 27. v0.2.17 win_exec(commands, compact) & win_fs(mkdir/copy/move/delete)
+        chk_out = _call_tool("win_exec", {
+            "commands": ["py --version", "py -c \"print('CHK_OK')\""],
+            "compact": True,
+        })
+        assert "Checks: 2/2 passed" in chk_out, chk_out
+
+        assert "Directory ready" in _call_tool("win_fs", {"action": "mkdir", "path": "smoke_v17_dir"})
+        assert "Copied" in _call_tool("win_fs", {"action": "copy", "path": "smoke_v17_a.py", "dest": "smoke_v17_dir/a_copy.py", "overwrite": True})
+        assert "Moved" in _call_tool("win_fs", {"action": "move", "path": "smoke_v17_dir/a_copy.py", "dest": "smoke_v17_dir/a_moved.py", "overwrite": True})
+        del_out = _call_tool("win_fs", {"action": "delete", "path": "smoke_v17_dir", "trash": True})
+        assert "Recycle Bin" in del_out, del_out
+        _call_tool("win_fs", {"action": "delete", "path": "smoke_v17_a.py", "trash": False})
+        _call_tool("win_fs", {"action": "delete", "path": "smoke_v17_b.py", "trash": False})
+        print("[PASS] v0.2.17 concurrent win_exec(commands) & win_fs(mkdir/copy/move/recycle) verified")
+
+        # 28. v0.2.17 win_clipboard, win_fetch (local + SSRF guard) & win_sysinfo(service_filter)
+        cb_prev = _call_tool("win_clipboard", {"action": "read"})
+        cb_w = _call_tool("win_clipboard", {"action": "write", "text": "WINCONTROL_CB_V17"})
+        assert "Copied 17 character(s)" in cb_w, cb_w
+        cb_r = _call_tool("win_clipboard", {"action": "read"})
+        assert "WINCONTROL_CB_V17" in cb_r, cb_r
+        if cb_prev and not cb_prev.startswith("(clipboard") and not cb_prev.startswith("Error:"):
+            _call_tool("win_clipboard", {"action": "write", "text": cb_prev})
+
+        f_local = _call_tool("win_fetch", {"url": f"{URL}/health"})
+        assert "HTTP 200" in f_local and '"status": "ok"' in f_local, f_local
+        f_blk = _call_tool("win_fetch", {"url": "http://169.254.169.254/latest/meta-data/"})
+        assert "Blocked" in f_blk, f_blk
+
+        svc_out = _call_tool("win_sysinfo", {"service_filter": "Dnscache"})
+        assert "Windows services matching" in svc_out, svc_out
+        print("[PASS] v0.2.17 win_clipboard, win_fetch(local+SSRF) & win_sysinfo(service_filter) verified")
     finally:
         # Clean up all localhost smoke-test client records so live GUI stays clean
         try:

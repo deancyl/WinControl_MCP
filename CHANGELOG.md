@@ -4,6 +4,23 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.2.17] - 2026-12-10
+
+### Antigravity 体验对齐版（单轮并发高效流水线 + 桌面协同原语）
+- **4 大现有工具批量并发强化 (`server.py`, 0 新增工具)**：
+  - `win_search`：新增 `queries` 并发多查询（`text` / `regex` / `glob` / 只读 `git` 白名单 `status`/`diff`/`log`/`show`/`branch`/`rev-parse`）、`mode="content"|"files"|"count"` 与 `sort_by="path"|"mtime"`。
+  - `win_outline`：新增 `paths` 支持一次批量输出最多 20 个文件结构大纲。
+  - `win_edit`：新增 `files` 原子多文件批量编辑、`dry_run=True` 预演、`diff=True` 紧凑 `+-2` 行 diff 与 `verify` 失败时整批文件自动回滚。
+  - `win_exec`：新增 `commands` 并发多命令检查（每条独立走 `_prepare_exec_plan` 安全门禁），配合 `compact=True` 输出聚合摘要。
+- **3 个高频协同新工具 (`server.py`, 工具总数 18 → 21)**：
+  - `win_fs`：受 `_safe_path` 与 `writes_paused` 保护的 `mkdir` / `move` / `copy` / `delete`（默认 `SHFileOperationW` 移入 Windows 回收站）。
+  - `win_clipboard`：Windows 剪贴板读写（只读 L0 免审批，写入受 `writes_paused` 与 L0 门禁）。
+  - `win_fetch`：只读 `GET`/`HEAD` 本机端口探活（绕过代理直连 `127.0.0.1`/`localhost`）与网页转干净 Markdown（拦截 `169.254.0.0/16` 元数据地址及重定向 SSRF）。
+- **系统观测与气泡提醒 (`server.py`, `desktop_remote.py`)**：
+  - `win_sysinfo` 新增 `service_filter`（Windows 服务状态）与 `event_log_minutes`（近期系统 Error 事件）；`win_ui_act` 新增 `action="notify"` 发送桌面 Toast 气泡提醒。
+
+---
+
 ## [v0.2.16] - 2026-12-10
 
 ### 性能、零闪烁刷新与默认连接归并

@@ -1021,3 +1021,46 @@ def perform_ui_action(
         return f"Clicked right at ({cx}, {cy}) (backend=sendinput_fg)."
 
     return f"Action '{act}' completed."
+
+
+def send_toast_notification(title: str, message: str) -> str:
+    """Show a non-blocking Windows desktop Toast notification (CREATE_NO_WINDOW, env-passed text)."""
+    import os
+    import subprocess
+
+    t = (title or "WinControl MCP").strip()[:100]
+    m = (message or "").strip()[:300]
+    if not m:
+        return "Error: notification message cannot be empty."
+
+    ps_script = (
+        "$t = [System.Security.SecurityElement]::Escape($env:WC_TOAST_T); "
+        "$m = [System.Security.SecurityElement]::Escape($env:WC_TOAST_M); "
+        "try { "
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; "
+        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+        "$xml.LoadXml(\"<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$m</text></binding></visual></toast>\"); "
+        "$toast = New-Object Windows.UI.Notifications.ToastNotification $xml; "
+        "$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'; "
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast); "
+        "Write-Output 'TOAST_OK' "
+        "} catch { Write-Output ('TOAST_ERR: ' + $_.Exception.Message) }"
+    )
+    env = os.environ.copy()
+    env["WC_TOAST_T"] = t
+    env["WC_TOAST_M"] = m
+    res = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=8,
+        env=env,
+        creationflags=0x08000000,
+    )
+    out = (res.stdout or res.stderr or "").strip()
+    if "TOAST_OK" in out:
+        return f"Notification sent: {t} — {m[:80]}"
+    return f"Notification attempted ({out[:160]})"

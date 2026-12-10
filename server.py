@@ -1,14 +1,18 @@
-"""WinControl_MCP v0.2.16: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.17: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
 import ast
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import contextvars
 import datetime
+import difflib
 import fnmatch
 import hashlib
 import hmac
+from html.parser import HTMLParser
+import ipaddress
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -20,7 +24,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 import zipfile
 from dataclasses import dataclass, field
@@ -1067,14 +1073,14 @@ def _launch_managed_process(
 # FastMCP Server & Tools
 # ---------------------------------------------------------------------------
 INSTRUCTIONS = (
-    "Remote Windows workspace controller (v0.2.15). Rules: "
-    "1) Start with win_list(depth=1) to orient; "
-    "2) For code/docs >100 lines, call win_outline first, then win_read(start_line, end_line); "
-    "3) Batch multi-file reads with win_read_batch; "
-    "4) Use win_edit (supports atomic `edits`, inline `verify` + `rollback_on_fail`, auto checkpoints & EOL/BOM preservation); roll back via win_checkpoints; "
-    "5) Prefer win_run_python for multi-line Python scripts; pass compact=True to trim long test/build logs; "
+    "Remote Windows workspace controller (v0.2.17, Antigravity-parity). Rules: "
+    "1) Orient with win_list(depth=1) or win_search(queries=[...], mode='files'); "
+    "2) Batch code/doc structure checks with win_outline(paths=[...]), then read ranges via win_read_batch; "
+    "3) Use win_edit(files=[...], dry_run=False, verify=..., rollback_on_fail=True) for atomic multi-file edits; "
+    "4) Use win_exec(commands=[...], compact=True) to run multiple checks concurrently; "
+    "5) Use win_fs for mkdir/move/copy/recycle-bin delete, win_clipboard for desktop clipboard, win_fetch for local port/web GET; "
     "6) NEVER run pure sleep commands—poll background tasks with win_task_status(task_id=..., action='status', wait_sec=15, offset=0); "
-    "7) For desktop/ADB UI, prefer win_ui_inspect / win_adb(ui_tree) first; screenshots include offline OCR text & estimated clickable centers when enabled."
+    "7) For desktop/ADB UI, prefer win_ui_inspect / win_adb(ui_tree) first; screenshots include offline OCR text & clickable centers."
 )
 
 mcp = MCPServer(
@@ -1182,188 +1188,354 @@ def win_list(
         return f"Error: {exc}"
 
 
-@mcp.tool(annotations=READ_ONLY)
-def win_search(
+_GIT_RO_SUBCOMMANDS = {"status", "diff", "log", "show", "branch", "rev-parse"}
+
+
+def _run_git_readonly(base: Path, pattern: str, max_results: int) -> str:
+    tokens = shlex.split(pattern.strip())
+    if not tokens:
+        return "Error: git query cannot be empty"
+    if tokens[0].lower() == "git":
+        tokens = tokens[1:]
+    if not tokens or tokens[0].lower() not in _GIT_RO_SUBCOMMANDS:
+        return f"Blocked: git query only allows read-only subcommands {sorted(_GIT_RO_SUBCOMMANDS)}"
+    for tok in tokens[1:]:
+        low = tok.lower()
+        if low.startswith(("--exec", "--ext-diff", "--output=", "-o")):
+            return f"Blocked: disallowed git flag '{tok}'"
+    res = subprocess.run(
+        ["git", *tokens],
+        cwd=str(base),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    out = _scrub_secrets((res.stdout or "") + ("\n" + res.stderr if res.stderr else "")).strip()
+    lines = out.splitlines()
+    cap = max(max_results * 3, 60)
+    if len(lines) > cap:
+        lines = lines[:cap] + [f"... ({len(lines) - cap} more lines)"]
+    return _truncate_output("\n".join(lines), 4500) if lines else "(empty git output)"
+
+
+def _run_single_search(
     query: str,
     path: str = ".",
     glob: str = "",
     case_sensitive: bool = True,
     regex: bool = False,
     max_results: int = 25,
+    qtype: str = "",
+    mode: str = "content",
+    sort_by: str = "path",
 ) -> str:
-    """Search text or regex in workspace files (uses bundled ripgrep when available)."""
-    try:
-        if not query:
-            return "Error: query cannot be empty"
-        base = _safe_path(path)
-        max_results = max(1, min(int(max_results), 50))
-        _audit("win_search", f"path={_rel_display(base)} query={query!r} engine={'rg' if RG_PATH else 'py'}")
+    if not query:
+        return "Error: query cannot be empty"
+    base = _safe_path(path)
+    max_results = max(1, min(int(max_results), 50))
+    qt = (qtype or ("regex" if regex else "text")).strip().lower()
+    qm = (mode or "content").strip().lower()
+    qs = (sort_by or "path").strip().lower()
 
+    if qt == "git":
+        return _run_git_readonly(base, query, max_results)
+
+    if qt == "glob":
+        matched: list[tuple[float, str]] = []
         if RG_PATH:
-            cmd = [RG_PATH, "-n", "--no-heading", "--max-count", "3", "--max-filesize", "5M"]
-            if not case_sensitive:
-                cmd.append("-i")
-            if not regex:
-                cmd.append("-F")
-            if glob.strip():
-                cmd.extend(["--glob", glob.strip()])
+            cmd = [RG_PATH, "--files", "--glob", query]
             for ig in IGNORE_DIRS:
                 cmd.extend(["--glob", f"!{ig}/**"])
             for sg in SENSITIVE_FILE_GLOBS:
                 cmd.extend(["--glob", f"!{sg}"])
-            cmd.extend(["--glob", "!~$*", query, str(base)])
-            res = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=20,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            out_lines = res.stdout.splitlines()
-            cleaned = []
-            prefix = str(DEFAULT_ROOT)
-            for ln in out_lines:
-                if len(cleaned) >= max_results:
-                    break
-                # Post-filter sensitive filenames in case of custom globs (Windows drive-letter safe)
+            cmd.extend(["--glob", "!~$*", str(base)])
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=CREATE_NO_WINDOW)
+            for ln in res.stdout.splitlines():
+                fp = Path(ln.strip())
+                if _is_sensitive_filename(fp.name):
+                    continue
+                try:
+                    mt = fp.stat().st_mtime if qs == "mtime" else 0.0
+                except OSError:
+                    mt = 0.0
+                matched.append((mt, _rel_display(fp)))
+        else:
+            for root, dirs, files in os.walk(base):
+                cur_r = Path(root)
+                dirs[:] = [d for d in dirs if d not in IGNORE_DIRS and d.lower() not in SENSITIVE_DIRS and not d.startswith("~$") and not (cur_r / d).is_symlink()]
+                for fn in files:
+                    if fn.startswith("~$") or _is_sensitive_filename(fn):
+                        continue
+                    if fnmatch.fnmatch(fn, query):
+                        fp = cur_r / fn
+                        try:
+                            mt = fp.stat().st_mtime if qs == "mtime" else 0.0
+                        except OSError:
+                            mt = 0.0
+                        matched.append((mt, _rel_display(fp)))
+        if qs == "mtime":
+            matched.sort(key=lambda x: -x[0])
+        else:
+            matched.sort(key=lambda x: x[1])
+        out_rows = [x[1] for x in matched[:max_results]]
+        return _truncate_output("\n".join(out_rows), 5000) if out_rows else "No files matched."
+
+    is_regex = qt == "regex" or regex
+    if RG_PATH:
+        cmd = [RG_PATH, "--max-filesize", "5M"]
+        if qm == "files":
+            cmd.append("-l")
+        elif qm == "count":
+            cmd.append("-c")
+        else:
+            cmd.extend(["-n", "--no-heading", "--max-count", "3"])
+        if not case_sensitive:
+            cmd.append("-i")
+        if not is_regex:
+            cmd.append("-F")
+        if glob.strip():
+            cmd.extend(["--glob", glob.strip()])
+        for ig in IGNORE_DIRS:
+            cmd.extend(["--glob", f"!{ig}/**"])
+        for sg in SENSITIVE_FILE_GLOBS:
+            cmd.extend(["--glob", f"!{sg}"])
+        cmd.extend(["--glob", "!~$*", query, str(base)])
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        out_lines = res.stdout.splitlines()
+        cleaned: list[tuple[float, str]] = []
+        prefix = str(DEFAULT_ROOT)
+        for ln in out_lines:
+            if qm in ("files", "count"):
+                raw_fp = ln.rsplit(":", 1)[0] if qm == "count" else ln
+                fp_obj = Path(raw_fp.strip())
+                if _is_sensitive_filename(fp_obj.name):
+                    continue
+                mt = 0.0
+                if qs == "mtime":
+                    try:
+                        mt = fp_obj.stat().st_mtime
+                    except OSError:
+                        mt = 0.0
+                disp = ln
+                if disp.lower().startswith(prefix.lower()):
+                    disp = disp[len(prefix):].lstrip("\\/").replace("\\", "/")
+                cleaned.append((mt, _scrub_secrets(disp)))
+            else:
                 m_fp = re.match(r"^((?:[A-Za-z]:)?[^:]+):\d+:", ln)
                 if m_fp and _is_sensitive_filename(Path(m_fp.group(1)).name):
                     continue
                 if ln.lower().startswith(prefix.lower()):
                     ln = ln[len(prefix):].lstrip("\\/").replace("\\", "/")
                 ln = _scrub_secrets(ln)
-                cleaned.append(ln[:220] + ("..." if len(ln) > 220 else ""))
-            return _truncate_output("\n".join(cleaned), 6000) if cleaned else "No matches found."
+                cleaned.append((0.0, ln[:220] + ("..." if len(ln) > 220 else "")))
+                if qs != "mtime" and len(cleaned) >= max_results:
+                    break
+        if qs == "mtime" and qm in ("files", "count"):
+            cleaned.sort(key=lambda x: -x[0])
+        rows = [x[1] for x in cleaned[:max_results]]
+        return _truncate_output("\n".join(rows), 6000) if rows else "No matches found."
 
-        flags = 0 if case_sensitive else re.IGNORECASE
-        pat = re.compile(query if regex else re.escape(query), flags)
-        hits: list[str] = []
-        glob_pat = glob.strip()
-
-        for root, dirs, files in os.walk(base):
-            cur_r = Path(root)
-            dirs[:] = [d for d in dirs if d not in IGNORE_DIRS and d.lower() not in SENSITIVE_DIRS and not d.startswith("~$") and not (cur_r / d).is_symlink()]
-            for fn in files:
-                if fn.startswith("~$"):
+    flags = 0 if case_sensitive else re.IGNORECASE
+    pat = re.compile(query if is_regex else re.escape(query), flags)
+    hits: list[str] = []
+    glob_pat = glob.strip()
+    for root, dirs, files in os.walk(base):
+        cur_r = Path(root)
+        dirs[:] = [d for d in dirs if d not in IGNORE_DIRS and d.lower() not in SENSITIVE_DIRS and not d.startswith("~$") and not (cur_r / d).is_symlink()]
+        for fn in files:
+            if fn.startswith("~$") or (glob_pat and not fnmatch.fnmatch(fn, glob_pat)):
+                continue
+            fp = cur_r / fn
+            if fp.suffix.lower() in BINARY_EXTS or fp.resolve() == CONFIG_PATH.resolve() or _is_sensitive_filename(fn):
+                continue
+            try:
+                if fp.stat().st_size > 5 * 1024 * 1024:
                     continue
-                if glob_pat and not fnmatch.fnmatch(fn, glob_pat):
-                    continue
-                fp = cur_r / fn
-                if fp.suffix.lower() in BINARY_EXTS:
-                    continue
-                if fp.resolve() == CONFIG_PATH.resolve() or _is_sensitive_filename(fn):
-                    continue
-                try:
-                    if fp.stat().st_size > 5 * 1024 * 1024:
-                        continue
-                    rel = _rel_display(fp)
-                    file_hits = 0
-                    with fp.open("r", encoding="utf-8", errors="replace") as f:
-                        for idx, line in enumerate(f, 1):
-                            if pat.search(line):
+                rel = _rel_display(fp)
+                file_hits = 0
+                with fp.open("r", encoding="utf-8", errors="replace") as f:
+                    for idx, line in enumerate(f, 1):
+                        if pat.search(line):
+                            if qm == "files":
+                                hits.append(rel)
+                                file_hits = 1
+                                break
+                            file_hits += 1
+                            if qm == "content":
                                 snippet = _scrub_secrets(line.rstrip("\r\n"))
                                 if len(snippet) > 200:
                                     snippet = snippet[:200] + "..."
                                 hits.append(f"{rel}:{idx}: {snippet}")
-                                file_hits += 1
                                 if len(hits) >= max_results or file_hits >= 3:
                                     break
-                except OSError:
-                    continue
-                if len(hits) >= max_results:
-                    break
+                if qm == "count" and file_hits > 0:
+                    hits.append(f"{rel}:{file_hits}")
+            except OSError:
+                continue
             if len(hits) >= max_results:
                 break
+        if len(hits) >= max_results:
+            break
+    return _truncate_output("\n".join(hits), 6000) if hits else "No matches found."
 
-        return _truncate_output("\n".join(hits), 6000) if hits else "No matches found."
+
+@mcp.tool(annotations=READ_ONLY)
+def win_search(
+    query: str = "",
+    path: str = ".",
+    glob: str = "",
+    case_sensitive: bool = True,
+    regex: bool = False,
+    max_results: int = 25,
+    queries: list[dict[str, Any]] | None = None,
+    mode: str = "content",
+    sort_by: str = "path",
+) -> str:
+    """Search text/regex/glob/read-only git in workspace (single query or concurrent batch `queries`, supports `mode='content'|'files'|'count'` & `sort_by='path'|'mtime'`)."""
+    try:
+        if queries:
+            q_list = list(queries)[:12]
+            _audit("win_search_batch", f"count={len(q_list)} mode={mode}")
+
+            def _run_q(item: tuple[int, dict[str, Any]]) -> tuple[int, str, str]:
+                idx, qd = item
+                q_str = str(qd.get("query") or qd.get("pattern") or "")
+                q_type = str(qd.get("type", ""))
+                q_path = str(qd.get("path", path) or ".")
+                q_glob = str(qd.get("glob", glob) or "")
+                q_cs = bool(qd.get("case_sensitive", case_sensitive))
+                q_rx = bool(qd.get("regex", regex))
+                q_mr = int(qd.get("max_results", max_results))
+                q_mode = str(qd.get("mode", mode) or "content")
+                q_sort = str(qd.get("sort_by", sort_by) or "path")
+                try:
+                    res_txt = _run_single_search(q_str, q_path, q_glob, q_cs, q_rx, q_mr, qtype=q_type, mode=q_mode, sort_by=q_sort)
+                except Exception as exc:
+                    res_txt = f"Error: {exc}"
+                return idx, f"[{q_type or ('regex' if q_rx else 'text')}] {q_str[:60]}", res_txt
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(_run_q, enumerate(q_list, 1)))
+            blocks = [f"## Query #{i} {lbl}\n{txt}" for i, lbl, txt in results]
+            return _truncate_output("\n\n".join(blocks), 9000)
+
+        _audit("win_search", f"path={path!r} query={query!r} mode={mode} engine={'rg' if RG_PATH else 'py'}")
+        return _run_single_search(query, path, glob, case_sensitive, regex, max_results, mode=mode, sort_by=sort_by)
     except Exception as exc:
         return f"Error: {exc}"
 
 
-@mcp.tool(annotations=READ_ONLY)
-def win_outline(path: str) -> str:
-    """Get file size, line/page count, and structural outline (.py, .md, .ps1, .js/.ts, .json, .pdf, .docx, .xlsx)."""
-    try:
-        fp = _safe_path(path)
-        if not fp.is_file():
-            return f"File not found: {path}"
-        _audit("win_outline", f"path={_rel_display(fp)}")
-        sz = _human_size(fp.stat().st_size)
-        ext = fp.suffix.lower()
+def _outline_single(path: str) -> str:
+    fp = _safe_path(path)
+    if not fp.is_file():
+        return f"File not found: {path}"
+    sz = _human_size(fp.stat().st_size)
+    ext = fp.suffix.lower()
 
-        if ext == ".pdf":
-            from pypdf import PdfReader
-            reader = PdfReader(str(fp))
-            total_pages = len(reader.pages)
-            out = [f"File: {_rel_display(fp)} | Size: {sz} | Pages: {total_pages}"]
-            for i in range(min(total_pages, 40)):
-                first = (reader.pages[i].extract_text() or "").strip().splitlines()
-                preview = first[0][:100] if first else "(blank/scanned)"
-                out.append(f"  Page {i + 1}: {preview}")
-            if total_pages > 40:
-                out.append(f"  ... ({total_pages - 40} more pages)")
-            return _truncate_output("\n".join(out), 5000)
-
-        if ext == ".docx":
-            from docx import Document
-            doc = Document(str(fp))
-            out = [f"File: {_rel_display(fp)} | Size: {sz} | Paragraphs: {len(doc.paragraphs)} | Tables: {len(doc.tables)}"]
-            for idx, p in enumerate(doc.paragraphs, 1):
-                txt = p.text.strip()
-                if txt and (p.style and "Heading" in (p.style.name or "") or len(out) < 12):
-                    out.append(f"  P{idx} [{p.style.name if p.style else ''}]: {txt[:110]}")
-                if len(out) >= 80:
-                    break
-            return _truncate_output("\n".join(out), 5000)
-
-        if ext == ".xlsx":
-            from openpyxl import load_workbook
-            wb = load_workbook(str(fp), read_only=True, data_only=True)
-            out = [f"File: {_rel_display(fp)} | Size: {sz} | Sheets: {len(wb.sheetnames)}"]
-            for name in wb.sheetnames[:30]:
-                ws = wb[name]
-                out.append(f"  Sheet '{name}': {ws.max_row} rows x {ws.max_column} cols")
-            wb.close()
-            return _truncate_output("\n".join(out), 5000)
-
-        text = fp.read_text(encoding="utf-8", errors="replace")
-        lines = text.splitlines()
-        header = f"File: {_rel_display(fp)} | Size: {sz} | Lines: {len(lines)}"
-        out = [header]
-
-        if ext == ".py":
-            try:
-                tree = ast.parse(text)
-                for node in ast.walk(tree):
-                    if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                        kind = "class" if isinstance(node, ast.ClassDef) else "def"
-                        end = getattr(node, "end_lineno", node.lineno)
-                        out.append(f"  {kind} {node.name} (L{node.lineno}-L{end})")
-            except SyntaxError as se:
-                out.append(f"  [AST parse error at L{se.lineno}: {se.msg}]")
-        elif ext == ".md":
-            for i, ln in enumerate(lines, 1):
-                if ln.lstrip().startswith("#"):
-                    out.append(f"  L{i}: {ln.strip()[:120]}")
-        elif ext in {".ps1", ".js", ".ts", ".jsx", ".tsx"}:
-            rx = re.compile(r"^\s*(export\s+)?(async\s+)?(function|class|interface|type)\s+([A-Za-z0-9_$-]+)")
-            for i, ln in enumerate(lines, 1):
-                m = rx.match(ln)
-                if m:
-                    out.append(f"  L{i}: {ln.strip()[:120]}")
-        elif ext == ".json":
-            try:
-                obj = json.loads(text)
-                if isinstance(obj, dict):
-                    out.append("  JSON keys: " + ", ".join(list(obj.keys())[:40]))
-                elif isinstance(obj, list):
-                    out.append(f"  JSON array length: {len(obj)}")
-            except json.JSONDecodeError as je:
-                out.append(f"  [JSON error: {je}]")
-
+    if ext == ".pdf":
+        from pypdf import PdfReader
+        reader = PdfReader(str(fp))
+        total_pages = len(reader.pages)
+        out = [f"File: {_rel_display(fp)} | Size: {sz} | Pages: {total_pages}"]
+        for i in range(min(total_pages, 40)):
+            first = (reader.pages[i].extract_text() or "").strip().splitlines()
+            preview = first[0][:100] if first else "(blank/scanned)"
+            out.append(f"  Page {i + 1}: {preview}")
+        if total_pages > 40:
+            out.append(f"  ... ({total_pages - 40} more pages)")
         return _truncate_output("\n".join(out), 5000)
+
+    if ext == ".docx":
+        from docx import Document
+        doc = Document(str(fp))
+        out = [f"File: {_rel_display(fp)} | Size: {sz} | Paragraphs: {len(doc.paragraphs)} | Tables: {len(doc.tables)}"]
+        for idx, p in enumerate(doc.paragraphs, 1):
+            txt = p.text.strip()
+            if txt and (p.style and "Heading" in (p.style.name or "") or len(out) < 12):
+                out.append(f"  P{idx} [{p.style.name if p.style else ''}]: {txt[:110]}")
+            if len(out) >= 80:
+                break
+        return _truncate_output("\n".join(out), 5000)
+
+    if ext == ".xlsx":
+        from openpyxl import load_workbook
+        wb = load_workbook(str(fp), read_only=True, data_only=True)
+        out = [f"File: {_rel_display(fp)} | Size: {sz} | Sheets: {len(wb.sheetnames)}"]
+        for name in wb.sheetnames[:30]:
+            ws = wb[name]
+            out.append(f"  Sheet '{name}': {ws.max_row} rows x {ws.max_column} cols")
+        wb.close()
+        return _truncate_output("\n".join(out), 5000)
+
+    text = fp.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    header = f"File: {_rel_display(fp)} | Size: {sz} | Lines: {len(lines)}"
+    out = [header]
+
+    if ext == ".py":
+        try:
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    kind = "class" if isinstance(node, ast.ClassDef) else "def"
+                    end = getattr(node, "end_lineno", node.lineno)
+                    out.append(f"  {kind} {node.name} (L{node.lineno}-L{end})")
+        except SyntaxError as se:
+            out.append(f"  [AST parse error at L{se.lineno}: {se.msg}]")
+    elif ext == ".md":
+        for i, ln in enumerate(lines, 1):
+            if ln.lstrip().startswith("#"):
+                out.append(f"  L{i}: {ln.strip()[:120]}")
+    elif ext in {".ps1", ".js", ".ts", ".jsx", ".tsx"}:
+        rx = re.compile(r"^\s*(export\s+)?(async\s+)?(function|class|interface|type)\s+([A-Za-z0-9_$-]+)")
+        for i, ln in enumerate(lines, 1):
+            m = rx.match(ln)
+            if m:
+                out.append(f"  L{i}: {ln.strip()[:120]}")
+    elif ext == ".json":
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                out.append("  JSON keys: " + ", ".join(list(obj.keys())[:40]))
+            elif isinstance(obj, list):
+                out.append(f"  JSON array length: {len(obj)}")
+        except json.JSONDecodeError as je:
+            out.append(f"  [JSON error: {je}]")
+
+    return _truncate_output("\n".join(out), 5000)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def win_outline(path: str = "", paths: list[str] | None = None) -> str:
+    """Get file size, line/page count, and structural outline for one `path` or batch `paths` (up to 20 files)."""
+    try:
+        if paths:
+            targets = [str(p) for p in list(paths)[:20] if str(p).strip()]
+            if not targets:
+                return "Error: paths list cannot be empty"
+            _audit("win_outline_batch", f"count={len(targets)}")
+            blocks: list[str] = []
+            for p_str in targets:
+                try:
+                    blocks.append(_outline_single(p_str))
+                except Exception as exc:
+                    blocks.append(f"File: {p_str}\n  Error: {exc}")
+            return _truncate_output("\n\n".join(blocks), 8500)
+        if not path:
+            return "Error: provide path or paths"
+        _audit("win_outline", f"path={path!r}")
+        return _outline_single(path)
     except Exception as exc:
         return f"Error: {exc}"
 
@@ -1691,149 +1863,262 @@ def _run_verify_sync(
     return (last_rc == 0), last_rc, out_txt
 
 
-@mcp.tool(annotations=WRITE_OP)
-def win_edit(
-    path: str,
+def _make_compact_diff(rel_path: str, old_text: str, new_text: str, max_lines: int = 50) -> str:
+    diff_lines = list(
+        difflib.unified_diff(
+            old_text.splitlines(),
+            new_text.splitlines(),
+            fromfile=f"a/{rel_path}",
+            tofile=f"b/{rel_path}",
+            n=2,
+            lineterm="",
+        )
+    )
+    if not diff_lines:
+        return ""
+    if len(diff_lines) > max_lines:
+        diff_lines = diff_lines[:max_lines] + [f"... ({len(diff_lines) - max_lines} more diff lines)"]
+    return "\n".join(diff_lines)
+
+
+def _prepare_file_edit(
+    fp: Path,
     target: str = "",
     replacement: str = "",
     replace_all: bool = False,
-    edits: list[dict[str, str]] | None = None,
+    hunks: list[dict[str, Any]] | None = None,
+) -> tuple[bool, str, str, bool, str, str]:
+    """Validate edits in memory. Returns (ok, err_msg, old_text, has_bom, new_text, ops_summary)."""
+    raw_bytes = fp.read_bytes()
+    text, has_bom, dominant_eol = checkpoints.detect_bom_and_eol(raw_bytes)
+    if hunks:
+        errors: list[str] = []
+        resolved: list[tuple[str, str, bool]] = []
+        for idx, h in enumerate(hunks, 1):
+            t_raw = str(h.get("target", ""))
+            r_raw = str(h.get("replacement", ""))
+            ra = bool(h.get("replace_all", False))
+            if not t_raw:
+                errors.append(f"hunk #{idx}: empty target")
+                continue
+            t_eff, r_eff = checkpoints.adapt_patch_eol(text, t_raw, r_raw, dominant_eol)
+            cnt = text.count(t_eff)
+            if cnt == 0:
+                hint = log_compactor.find_closest_patch_hint(text, t_raw)
+                errors.append(f"hunk #{idx}: target not found{hint}")
+            elif cnt > 1 and not ra:
+                errors.append(f"hunk #{idx}: target matched {cnt} times (ambiguous)")
+            else:
+                resolved.append((t_eff, r_eff, ra))
+        if errors:
+            return False, "; ".join(errors), text, has_bom, text, ""
+        new_text = text
+        for t_eff, r_eff, ra in resolved:
+            new_text = new_text.replace(t_eff, r_eff) if ra else new_text.replace(t_eff, r_eff, 1)
+        return True, "", text, has_bom, new_text, f"{len(resolved)} atomic hunk(s)"
+
+    if not target:
+        return False, "provide either (target, replacement) or edits/hunks list", text, has_bom, text, ""
+    t_eff, r_eff = checkpoints.adapt_patch_eol(text, target, replacement, dominant_eol)
+    count = text.count(t_eff)
+    if count == 0:
+        hint = log_compactor.find_closest_patch_hint(text, target)
+        return False, f"target text not found in {_rel_display(fp)}{hint}", text, has_bom, text, ""
+    if count > 1 and not replace_all:
+        return False, f"target matched {count} times; provide more context or set replace_all=True", text, has_bom, text, ""
+    new_text = text.replace(t_eff, r_eff) if replace_all else text.replace(t_eff, r_eff, 1)
+    return True, "", text, has_bom, new_text, f"{count if replace_all else 1} replacement(s)"
+
+
+@mcp.tool(annotations=WRITE_OP)
+def win_edit(
+    path: str = "",
+    target: str = "",
+    replacement: str = "",
+    replace_all: bool = False,
+    edits: list[dict[str, Any]] | None = None,
+    files: list[dict[str, Any]] | None = None,
+    dry_run: bool = False,
+    diff: bool = True,
     verify: str = "",
     verify_cwd: str = "",
     verify_timeout_sec: int = 25,
     rollback_on_fail: bool = False,
     compact: bool = True,
 ) -> str:
-    """Exact text replacement (single or atomic multi-hunk `edits`) with auto checkpoint, EOL/BOM preservation, fuzzy mismatch hints, and optional inline `verify` + `rollback_on_fail`."""
+    """Exact text replacement (single file or atomic multi-file `files`=[{path, hunks}]) with `dry_run`, compact diff, auto checkpoints, EOL/BOM preservation & inline `verify` + `rollback_on_fail`."""
     try:
-        if _is_writes_paused():
-            _audit("win_edit_BLOCKED", f"writes_paused path={path}")
+        if not dry_run and _is_writes_paused():
+            _audit("win_edit_BLOCKED", f"writes_paused path={path or '[batch]'}")
             return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
 
-        fp = _safe_path(path)
-        if not fp.is_file():
-            return f"File not found: {path}"
-
-        raw_bytes = fp.read_bytes()
-        text, has_bom, dominant_eol = checkpoints.detect_bom_and_eol(raw_bytes)
-
-        # 1. Validate matches BEFORE touching disk or asking approval
-        if edits:
-            errors: list[str] = []
-            resolved_hunks: list[tuple[str, str]] = []
-            for idx, h in enumerate(edits, 1):
-                t_raw = str(h.get("target", ""))
-                r_raw = str(h.get("replacement", ""))
-                if not t_raw:
-                    errors.append(f"hunk #{idx}: empty target")
+        # Build normalized plan list: [(fp, rel_disp, old_text, has_bom, new_text, ops_summary)]
+        planned: list[tuple[Path, str, str, bool, str, str]] = []
+        if files:
+            batch_items = list(files)[:15]
+            if not batch_items:
+                return "Error: files list cannot be empty"
+            batch_errors: list[str] = []
+            seen_paths: set[Path] = set()
+            for idx, item in enumerate(batch_items, 1):
+                p_str = str(item.get("path", "") or "").strip()
+                if not p_str:
+                    batch_errors.append(f"file #{idx}: empty path")
                     continue
-                t_eff, r_eff = checkpoints.adapt_patch_eol(text, t_raw, r_raw, dominant_eol)
-                cnt = text.count(t_eff)
-                if cnt == 0:
-                    hint = log_compactor.find_closest_patch_hint(text, t_raw)
-                    errors.append(f"hunk #{idx}: target not found{hint}")
-                elif cnt > 1:
-                    errors.append(f"hunk #{idx}: target matched {cnt} times (ambiguous)")
+                fp_i = _safe_path(p_str)
+                if not fp_i.is_file():
+                    batch_errors.append(f"file #{idx} ({p_str}): file not found")
+                    continue
+                if fp_i.resolve() in seen_paths:
+                    batch_errors.append(f"file #{idx} ({p_str}): duplicate path in batch")
+                    continue
+                seen_paths.add(fp_i.resolve())
+                h_list = item.get("hunks") or item.get("edits")
+                ok_p, err_p, old_t, bom_p, new_t, ops_p = _prepare_file_edit(
+                    fp_i,
+                    target=str(item.get("target", "")),
+                    replacement=str(item.get("replacement", "")),
+                    replace_all=bool(item.get("replace_all", False)),
+                    hunks=h_list if isinstance(h_list, list) else None,
+                )
+                if not ok_p:
+                    batch_errors.append(f"{_rel_display(fp_i)}: {err_p}")
                 else:
-                    resolved_hunks.append((t_eff, r_eff))
-            if errors:
-                return f"Atomic edit aborted (0 changes applied): {'; '.join(errors)}"
-            new_text = text
-            for t_eff, r_eff in resolved_hunks:
-                new_text = new_text.replace(t_eff, r_eff, 1)
-            summary_ops = f"{len(resolved_hunks)} atomic hunk(s)"
+                    planned.append((fp_i, _rel_display(fp_i), old_t, bom_p, new_t, ops_p))
+            if batch_errors:
+                return f"Multi-file atomic edit aborted (0 files modified): {'; '.join(batch_errors)}"
         else:
-            if not target:
-                return "Error: provide either (target, replacement) or edits list"
-            t_eff, r_eff = checkpoints.adapt_patch_eol(text, target, replacement, dominant_eol)
-            count = text.count(t_eff)
-            if count == 0:
-                hint = log_compactor.find_closest_patch_hint(text, target)
-                return f"Edit failed: target text not found in {_rel_display(fp)}{hint}"
-            if count > 1 and not replace_all:
-                return f"Edit failed: target matched {count} times; provide more context or set replace_all=True"
-            new_text = text.replace(t_eff, r_eff) if replace_all else text.replace(t_eff, r_eff, 1)
-            summary_ops = f"{count if replace_all else 1} replacement(s)"
+            if not path:
+                return "Error: provide either `path` or `files`"
+            fp = _safe_path(path)
+            if not fp.is_file():
+                return f"File not found: {path}"
+            ok_p, err_p, old_t, bom_p, new_t, ops_p = _prepare_file_edit(
+                fp, target=target, replacement=replacement, replace_all=replace_all, hunks=edits
+            )
+            if not ok_p:
+                return f"Atomic edit aborted (0 changes applied): {err_p}"
+            planned.append((fp, _rel_display(fp), old_t, bom_p, new_t, ops_p))
+
+        if dry_run:
+            _audit("win_edit_dry_run", f"files={len(planned)}")
+            preview_blocks = [f"DRY RUN OK ({len(planned)} file(s), 0 bytes written):"]
+            for _, rel_d, old_t, _, new_t, ops_p in planned:
+                d_txt = _make_compact_diff(rel_d, old_t, new_t) if diff else ""
+                preview_blocks.append(f"- {rel_d}: {ops_p}" + (f"\n```diff\n{d_txt}\n```" if d_txt else ""))
+            return _truncate_output("\n".join(preview_blocks), 8500)
 
         # 2. Pre-flight verify validation + single combined approval BEFORE mutating disk
         verify_cmd = (verify or "").strip()
         verify_plan: dict[str, Any] | None = None
         verify_dir: Path = DEFAULT_ROOT
         prof, _ = _get_security_state()
+        target_desc = planned[0][1] if len(planned) == 1 else f"{len(planned)} files ({planned[0][1]}, ...)"
 
         if verify_cmd:
             v_cwd_str = (verify_cwd or "").strip()
-            verify_dir = _safe_path(v_cwd_str) if v_cwd_str else fp.parent
+            verify_dir = _safe_path(v_cwd_str) if v_cwd_str else (planned[0][0].parent if len(planned) == 1 else DEFAULT_ROOT)
             if not verify_dir.is_dir():
                 return f"Edit aborted (0 changes applied): verify_cwd not found: {verify_cwd}"
             ok_plan, plan_or_msg = _prepare_exec_plan(
                 verify_cmd,
                 verify_dir,
                 action_label="win_edit+verify",
-                approval_prefix=f"Edit {_rel_display(fp)} + verify: ",
+                approval_prefix=f"Edit {target_desc} + verify: ",
             )
             if not ok_plan:
                 return f"Edit aborted before write (0 changes applied): {plan_or_msg}"
             assert isinstance(plan_or_msg, dict)
             verify_plan = plan_or_msg
         elif prof == "L0":
-            ok, msg = _request_desktop_approval("win_edit", f"Edit file: {_rel_display(fp)}")
+            ok, msg = _request_desktop_approval("win_edit", f"Edit file(s): {target_desc}")
             if not ok:
-                _audit("win_edit_BLOCKED", f"profile=L0 path={path} ({msg})")
+                _audit("win_edit_BLOCKED", f"profile=L0 target={target_desc} ({msg})")
                 return f"Blocked (profile L0): {msg}"
 
-        # 3. Pre-mutation checkpoint (fail-closed if rollback_on_fail=True)
-        cp_id = ""
-        cp_note = ""
-        try:
-            cp_id, cp_note = CHECKPOINT_STORE.create_checkpoint(
-                fp,
-                display_path=_rel_display(fp),
-                action="win_edit",
-                client=_current_client_label(),
-            )
-        except Exception as cp_exc:
-            cp_note = f"checkpoint_error: {cp_exc}"
-            logger.warning("Checkpoint creation failed for %s: %s", _rel_display(fp), cp_exc)
-
-        if rollback_on_fail and verify_cmd and not cp_id:
-            return f"Edit aborted (0 changes applied): rollback_on_fail=True requires a valid checkpoint ({cp_note or 'unavailable'})."
-
-        # 4. Atomic write preserving BOM and untouched EOLs
-        out_bytes = checkpoints.encode_preserving_bom(new_text, has_bom)
-        checkpoints._atomic_write_bytes(fp, out_bytes, retries=3)
-        if cp_id:
+        # 3. Pre-mutation checkpoints for every file (fail-closed if rollback_on_fail=True)
+        cp_ids: list[tuple[Path, str, str]] = []
+        for fp_i, rel_d, _, _, _, _ in planned:
+            cp_id, cp_note = "", ""
             try:
-                CHECKPOINT_STORE.finalize_checkpoint(cp_id, fp)
-            except Exception as exc:
-                logger.warning("Checkpoint finalize failed for %s: %s", cp_id, exc)
+                cp_id, cp_note = CHECKPOINT_STORE.create_checkpoint(
+                    fp_i,
+                    display_path=rel_d,
+                    action="win_edit",
+                    client=_current_client_label(),
+                )
+            except Exception as cp_exc:
+                cp_note = f"checkpoint_error: {cp_exc}"
+                logger.warning("Checkpoint creation failed for %s: %s", rel_d, cp_exc)
+            if rollback_on_fail and verify_cmd and not cp_id:
+                return f"Edit aborted (0 changes applied): rollback_on_fail=True requires valid checkpoints ({rel_d}: {cp_note or 'unavailable'})."
+            cp_ids.append((fp_i, rel_d, cp_id))
 
-        _audit("win_edit", f"path={_rel_display(fp)} ops={summary_ops} cp={cp_id or '-'}")
-        cp_tag = f" checkpoint_id={cp_id}" if cp_id else (f" ({cp_note})" if cp_note else "")
+        # 4. Atomic write all files preserving BOM and untouched EOLs
+        written_cps: list[tuple[str, str]] = []
+        try:
+            for idx, (fp_i, rel_d, _, bom_p, new_t, _) in enumerate(planned):
+                out_bytes = checkpoints.encode_preserving_bom(new_t, bom_p)
+                checkpoints._atomic_write_bytes(fp_i, out_bytes, retries=3)
+                cp_id = cp_ids[idx][2]
+                if cp_id:
+                    written_cps.append((rel_d, cp_id))
+                    try:
+                        CHECKPOINT_STORE.finalize_checkpoint(cp_id, fp_i)
+                    except Exception as exc:
+                        logger.warning("Checkpoint finalize failed for %s: %s", cp_id, exc)
+        except Exception as w_exc:
+            # Roll back already-written files in this batch on partial write failure
+            for _, rb_cp in written_cps:
+                try:
+                    CHECKPOINT_STORE.restore_checkpoint(rb_cp, _safe_path, force=True)
+                except Exception:
+                    pass
+            return f"Error during batch write (rolled back partial writes): {w_exc}"
+
+        _audit("win_edit", f"files={len(planned)} target={target_desc}")
+        res_lines: list[str] = []
+        if len(planned) == 1:
+            _, rel_d, old_t, _, new_t, ops_p = planned[0]
+            cp_id = cp_ids[0][2]
+            cp_tag = f" checkpoint_id={cp_id}" if cp_id else ""
+            res_lines.append(f"Edited {rel_d} ({ops_p} applied).{cp_tag}")
+            if diff:
+                d_txt = _make_compact_diff(rel_d, old_t, new_t)
+                if d_txt:
+                    res_lines.append(f"```diff\n{d_txt}\n```")
+        else:
+            res_lines.append(f"Edited {len(planned)} files atomically:")
+            for idx, (_, rel_d, old_t, _, new_t, ops_p) in enumerate(planned):
+                cp_id = cp_ids[idx][2]
+                res_lines.append(f"- {rel_d} ({ops_p}) checkpoint_id={cp_id or '-'}")
+                if diff:
+                    d_txt = _make_compact_diff(rel_d, old_t, new_t, max_lines=25)
+                    if d_txt:
+                        res_lines.append(f"```diff\n{d_txt}\n```")
 
         if not verify_cmd or verify_plan is None:
-            return f"Edited {_rel_display(fp)} ({summary_ops} applied).{cp_tag}"
+            return _truncate_output("\n".join(res_lines), 8500)
 
-        # 5. Inline verify + optional atomic rollback of the edited target file
+        # 5. Inline verify + optional atomic rollback of ALL batch files
         v_ok, v_rc, v_out = _run_verify_sync(verify_plan, verify_dir, verify_cmd, verify_timeout_sec, compact)
-        _audit("win_edit_verify", f"path={_rel_display(fp)} rc={v_rc} rollback_on_fail={rollback_on_fail}")
+        _audit("win_edit_verify", f"target={target_desc} rc={v_rc} rollback_on_fail={rollback_on_fail}")
         if v_ok:
-            return (
-                f"Edited {_rel_display(fp)} ({summary_ops} applied).{cp_tag}\n"
-                f"verify=PASSED (exit_code=0)\n{v_out}"
-            )
+            res_lines.append(f"verify=PASSED (exit_code=0)\n{v_out}")
+            return _truncate_output("\n".join(res_lines), 8500)
 
-        rb_line = "rolled_back=False"
-        if rollback_on_fail and cp_id:
-            rb_res = CHECKPOINT_STORE.restore_checkpoint(cp_id, _safe_path, force=False)
-            if rb_res.get("ok"):
-                rb_line = f"rolled_back=True ({rb_res.get('message', '')}; note: only target file was rolled back)"
-            else:
-                rb_line = f"rolled_back=FAILED ({rb_res.get('error', 'unknown error')})"
-
-        return (
-            f"Error: Edited {_rel_display(fp)} ({summary_ops}) but verify FAILED (exit_code={v_rc}).{cp_tag}\n"
-            f"{rb_line}\n{v_out}"
+        rb_msgs: list[str] = []
+        if rollback_on_fail:
+            for rel_d, cp_id in written_cps:
+                rb_res = CHECKPOINT_STORE.restore_checkpoint(cp_id, _safe_path, force=False)
+                if rb_res.get("ok"):
+                    rb_msgs.append(f"{rel_d}:restored")
+                else:
+                    rb_msgs.append(f"{rel_d}:FAILED({rb_res.get('error', '?')})")
+        rb_line = f"rolled_back=True ({', '.join(rb_msgs)})" if rb_msgs else "rolled_back=False"
+        return _truncate_output(
+            f"Error: Edited {target_desc} but verify FAILED (exit_code={v_rc}).\n{rb_line}\n{v_out}",
+            8500,
         )
     except Exception as exc:
         return f"Error: {exc}"
@@ -1963,17 +2248,83 @@ def win_checkpoints(
 
 
 @mcp.tool(annotations=EXEC_OP)
-def win_exec(command: str, cwd: str = ".", timeout_sec: int = 20, compact: bool = False) -> str:
-    """Run a command (UTF-8, ANSI-cleaned, secret-scrubbed, optional compact=True). Respects L0-L3 & writes_paused."""
+def win_exec(
+    command: str = "",
+    commands: list[str] | None = None,
+    cwd: str = ".",
+    timeout_sec: int = 20,
+    compact: bool = False,
+) -> str:
+    """Run one `command` or up to 8 concurrent `commands` (UTF-8, ANSI-cleaned, secret-scrubbed, optional compact=True). Respects L0-L3 & writes_paused."""
     try:
-        cmd_str = (command or "").strip()
-        if not cmd_str:
-            return "Error: command cannot be empty"
         work_dir = _safe_path(cwd)
         if not work_dir.is_dir():
             return f"Working directory not found: {cwd}"
-
         wait_sec = max(1, min(int(timeout_sec), MAX_SYNC_TIMEOUT))
+
+        if commands:
+            cmd_list = [str(c).strip() for c in list(commands)[:8] if str(c).strip()]
+            if not cmd_list:
+                return "Error: commands list cannot be empty"
+            plans: list[tuple[str, dict[str, Any]]] = []
+            for c_str in cmd_list:
+                ok_p, plan_or_msg = _prepare_exec_plan(c_str, work_dir, action_label="win_exec_batch")
+                if not ok_p:
+                    return f"Batch blocked at '{c_str[:80]}': {plan_or_msg}"
+                assert isinstance(plan_or_msg, dict)
+                plans.append((c_str, plan_or_msg))
+
+            _audit("win_exec_batch", f"count={len(plans)} cwd={_rel_display(work_dir)}")
+
+            def _exec_one(item: tuple[int, str, dict[str, Any]]) -> tuple[int, str, bool, str]:
+                idx, c_str, plan = item
+                t0 = time.monotonic()
+                try:
+                    if plan.get("mode") == "readonly_chain":
+                        out = _run_readonly_chain(plan["argvs"], work_dir, c_str, wait_sec)
+                        rc_m = re.search(r"exit_code=(-?\d+)", out.splitlines()[0] if out else "")
+                        rc_val = int(rc_m.group(1)) if rc_m else 0
+                        _, _, body = out.partition("\n")
+                    else:
+                        env_u = os.environ.copy()
+                        env_u["PYTHONIOENCODING"] = "utf-8"
+                        env_u["PYTHONUTF8"] = "1"
+                        res = subprocess.run(
+                            plan["argv"],
+                            cwd=str(work_dir),
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=wait_sec,
+                            env=env_u,
+                            creationflags=CREATE_NO_WINDOW,
+                        )
+                        rc_val = res.returncode
+                        raw_body = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+                        body = _scrub_secrets(_clean_terminal_output(raw_body))
+                    ms = int((time.monotonic() - t0) * 1000)
+                    if compact:
+                        body = log_compactor.compact_command_output(body, rc_val, hint_cmd=c_str)
+                    else:
+                        body = _truncate_output(body.strip(), 2200)
+                    ok_flag = rc_val == 0
+                    tag = "PASS" if ok_flag else f"FAIL(rc={rc_val})"
+                    return idx, c_str, ok_flag, f"[{tag} {ms}ms] {c_str}\n{body}" if (not ok_flag or not compact) else f"[{tag} {ms}ms] {c_str}"
+                except subprocess.TimeoutExpired:
+                    return idx, c_str, False, f"[TIMEOUT {wait_sec}s] {c_str}"
+                except Exception as exc:
+                    return idx, c_str, False, f"[ERROR] {c_str}: {exc}"
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                rows = list(pool.map(_exec_one, [(i, c, p) for i, (c, p) in enumerate(plans, 1)]))
+            passed = sum(1 for _, _, ok_f, _ in rows if ok_f)
+            header = f"Checks: {passed}/{len(rows)} passed"
+            return _truncate_output(header + "\n" + "\n\n".join(r[3] for r in rows), 8500)
+
+        cmd_str = (command or "").strip()
+        if not cmd_str:
+            return "Error: provide either `command` or `commands`"
         ok_plan, plan_or_msg = _prepare_exec_plan(cmd_str, work_dir, action_label="win_exec")
         if not ok_plan:
             return str(plan_or_msg)
@@ -2122,10 +2473,18 @@ def win_task_status(
 
 
 @mcp.tool(annotations=READ_ONLY)
-def win_sysinfo(include_ports: bool = False, process_filter: str = "") -> str:
-    """Get Windows CPU, RAM, disk usage, filtered processes, and optional listening ports."""
+def win_sysinfo(
+    include_ports: bool = False,
+    process_filter: str = "",
+    service_filter: str = "",
+    event_log_minutes: int = 0,
+) -> str:
+    """Get Windows CPU, RAM, disk usage, filtered processes, optional listening ports, Windows services (`service_filter`), and recent System Error events (`event_log_minutes`)."""
     try:
-        _audit("win_sysinfo", f"ports={include_ports} filter={process_filter!r}")
+        _audit(
+            "win_sysinfo",
+            f"ports={include_ports} filter={process_filter!r} svc={service_filter!r} evt_min={event_log_minutes}",
+        )
         cpu = psutil.cpu_percent(interval=0.2)
         mem = psutil.virtual_memory()
         prof, _ = _get_security_state()
@@ -2169,7 +2528,54 @@ def win_sysinfo(include_ports: bool = False, process_filter: str = "") -> str:
                         if len(seen) >= 25:
                             break
 
-        return _truncate_output("\n".join(lines), 6000)
+        svc_flt = service_filter.strip().lower()
+        if svc_flt:
+            lines.append(f"Windows services matching '{svc_flt}':")
+            svc_rows: list[str] = []
+            for svc in psutil.win_service_iter():
+                try:
+                    info = svc.as_dict()
+                    nm = str(info.get("name", ""))
+                    disp = str(info.get("display_name", ""))
+                    if svc_flt == "*" or svc_flt in nm.lower() or svc_flt in disp.lower():
+                        svc_rows.append(f"  {nm} | {info.get('status', '?')} | {info.get('start_type', '?')} | {disp[:60]}")
+                        if len(svc_rows) >= 25:
+                            break
+                except Exception:
+                    continue
+            lines.extend(svc_rows or ["  (no matching services)"])
+
+        if event_log_minutes and int(event_log_minutes) > 0:
+            mins = max(1, min(int(event_log_minutes), 1440))
+            ms = mins * 60 * 1000
+            lines.append(f"System Critical/Error events (last {mins}m):")
+            try:
+                ev_res = subprocess.run(
+                    [
+                        "wevtutil",
+                        "qe",
+                        "System",
+                        f"/q:*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= {ms}]]]",
+                        "/c:10",
+                        "/rd:true",
+                        "/f:text",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                ev_txt = _scrub_secrets((ev_res.stdout or "").strip())
+                if ev_txt:
+                    lines.extend("  " + ln for ln in ev_txt.splitlines()[:45])
+                else:
+                    lines.append("  (no Critical/Error events in window)")
+            except Exception as ev_exc:
+                lines.append(f"  (event query failed: {ev_exc})")
+
+        return _truncate_output("\n".join(lines), 7000)
     except Exception as exc:
         return f"Error: {exc}"
 
@@ -2272,7 +2678,7 @@ def win_ui_act(
     keys: str = "",
     delta: int = 0,
 ) -> str:
-    """Execute desktop UI action (UIA background-first in auto/background mode): focus|click|double_click|right_click|move|scroll|type|set_value|uia_invoke|hotkey."""
+    """Execute desktop UI action (UIA background-first in auto/background mode): focus|click|double_click|right_click|move|scroll|type|set_value|uia_invoke|hotkey|notify."""
     try:
         if _is_writes_paused():
             _audit("win_ui_act_BLOCKED", f"writes_paused action={action}")
@@ -2280,6 +2686,9 @@ def win_ui_act(
         prof, _ = _get_security_state()
         if prof == "L0":
             return "Blocked (profile L0): read-only mode forbids UI input."
+        if (action or "").strip().lower() == "notify":
+            _audit("win_ui_act", f"action=notify title={title_contains!r} text_len={len(text)}")
+            return desktop_remote.send_toast_notification(title_contains or "WinControl MCP", text or intent)
         ui_state = _get_ui_remote_state()
         if ui_state == "off":
             return "Blocked: UI Remote is OFF (enable 'Observe' or 'Control' in WinControl tray)."
@@ -2518,6 +2927,355 @@ def win_adb(
         return [TextContent(type="text", text=f"Error: {exc}")]
 
 
+def _recycle_path_win32(fp: Path) -> tuple[bool, str]:
+    """Send file/folder to Windows Recycle Bin via SHFileOperationW (FO_DELETE + FOF_ALLOWUNDO)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", ctypes.c_ushort),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    op = _SHFILEOPSTRUCTW()
+    op.hwnd = None
+    op.wFunc = 3  # FO_DELETE
+    op.pFrom = str(fp) + "\0\0"
+    op.pTo = None
+    op.fFlags = 0x0040 | 0x0010 | 0x0004  # FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
+    rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    if rc == 0 and not op.fAnyOperationsAborted:
+        return True, "moved to Recycle Bin"
+    return False, f"SHFileOperationW rc={rc}"
+
+
+@mcp.tool(annotations=WRITE_OP)
+def win_fs(
+    action: str,
+    path: str,
+    dest: str = "",
+    overwrite: bool = False,
+    trash: bool = True,
+) -> str:
+    """Managed workspace filesystem operations: `mkdir`, `move`, `copy`, `delete` (trash=True moves to Recycle Bin). Respects _safe_path, writes_paused & L0."""
+    try:
+        act = (action or "").strip().lower()
+        if act not in {"mkdir", "move", "copy", "delete"}:
+            return "Error: action must be 'mkdir', 'move', 'copy', or 'delete'"
+        if _is_writes_paused():
+            _audit("win_fs_BLOCKED", f"writes_paused action={act} path={path}")
+            return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
+
+        fp = _safe_path(path)
+        prof, _ = _get_security_state()
+        if prof == "L0":
+            ok, msg = _request_desktop_approval("win_fs", f"{act} {path}" + (f" -> {dest}" if dest else ""))
+            if not ok:
+                _audit("win_fs_BLOCKED", f"profile=L0 action={act} path={path} ({msg})")
+                return f"Blocked (profile L0): {msg}"
+
+        if act == "mkdir":
+            fp.mkdir(parents=True, exist_ok=True)
+            _audit("win_fs", f"action=mkdir path={_rel_display(fp)}")
+            return f"Directory ready: {_rel_display(fp)}"
+
+        if act in {"move", "copy"}:
+            if not fp.exists():
+                return f"Source not found: {path}"
+            if not (dest or "").strip():
+                return f"Error: dest is required for '{act}'"
+            dp = _safe_path(dest)
+            if dp.exists() and not overwrite:
+                return f"Destination already exists (set overwrite=True to replace): {_rel_display(dp)}"
+            dp.parent.mkdir(parents=True, exist_ok=True)
+            if act == "copy":
+                if fp.is_dir():
+                    shutil.copytree(fp, dp, dirs_exist_ok=overwrite)
+                else:
+                    shutil.copy2(fp, dp)
+                _audit("win_fs", f"action=copy src={_rel_display(fp)} dest={_rel_display(dp)}")
+                return f"Copied {_rel_display(fp)} -> {_rel_display(dp)}"
+            if overwrite and dp.exists():
+                if dp.is_dir() and not fp.is_dir():
+                    return "Error: cannot overwrite directory with file"
+                if dp.is_file():
+                    dp.unlink()
+                elif dp.is_dir():
+                    shutil.rmtree(dp)
+            shutil.move(str(fp), str(dp))
+            _audit("win_fs", f"action=move src={_rel_display(fp)} dest={_rel_display(dp)}")
+            return f"Moved {_rel_display(fp)} -> {_rel_display(dp)}"
+
+        if not fp.exists():
+            return f"Path not found: {path}"
+        resolved_fp = fp.resolve()
+        if any(resolved_fp == r.resolve() for r in ALLOWED_ROOTS):
+            return "Blocked: refusing to delete workspace root directory."
+        if trash:
+            ok_t, msg_t = _recycle_path_win32(fp)
+            if not ok_t:
+                return f"Delete failed: {msg_t}"
+            _audit("win_fs", f"action=delete(trash) path={_rel_display(fp)}")
+            return f"Deleted {_rel_display(fp)} ({msg_t})."
+
+        cp_tag = ""
+        if fp.is_file():
+            try:
+                cp_id, _ = CHECKPOINT_STORE.create_checkpoint(
+                    fp, display_path=_rel_display(fp), action="win_fs_delete", client=_current_client_label()
+                )
+                if cp_id:
+                    cp_tag = f" checkpoint_id={cp_id}"
+            except Exception:
+                pass
+            fp.unlink()
+        else:
+            shutil.rmtree(fp)
+        _audit("win_fs", f"action=delete(perm) path={_rel_display(fp)}{cp_tag}")
+        return f"Permanently deleted {_rel_display(fp)}.{cp_tag}"
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=EXEC_OP)
+def win_clipboard(action: str = "read", text: str = "") -> str:
+    """Read (`action='read'`, L0-safe) or write (`action='write'`) Windows desktop clipboard text/file-drop list."""
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        act = (action or "read").strip().lower()
+        if act not in {"read", "write"}:
+            return "Error: action must be 'read' or 'write'"
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        shell32 = ctypes.windll.shell32
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = wintypes.BOOL
+        user32.GetClipboardData.argtypes = [wintypes.UINT]
+        user32.GetClipboardData.restype = ctypes.c_void_p
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+        user32.SetClipboardData.restype = ctypes.c_void_p
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+
+        if act == "read":
+            _audit("win_clipboard", "action=read")
+            if not user32.OpenClipboard(None):
+                return "Error: failed to open Windows clipboard (locked by another app)"
+            try:
+                h_txt = user32.GetClipboardData(13)  # CF_UNICODETEXT
+                if h_txt:
+                    ptr = kernel32.GlobalLock(h_txt)
+                    if ptr:
+                        try:
+                            val = ctypes.wstring_at(ptr)
+                        finally:
+                            kernel32.GlobalUnlock(h_txt)
+                        cleaned = _scrub_secrets(val)
+                        return _truncate_output(cleaned, 6000) if cleaned else "(clipboard text is empty)"
+                h_drop = user32.GetClipboardData(15)  # CF_HDROP
+                if h_drop:
+                    shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+                    shell32.DragQueryFileW.restype = wintypes.UINT
+                    cnt = shell32.DragQueryFileW(h_drop, 0xFFFFFFFF, None, 0)
+                    paths_out: list[str] = []
+                    buf = ctypes.create_unicode_buffer(520)
+                    for i in range(min(cnt, 30)):
+                        shell32.DragQueryFileW(h_drop, i, buf, 520)
+                        paths_out.append(buf.value)
+                    return "Clipboard files:\n" + "\n".join(paths_out)
+                return "(clipboard has no text or file paths)"
+            finally:
+                user32.CloseClipboard()
+
+        if _is_writes_paused():
+            _audit("win_clipboard_BLOCKED", "writes_paused action=write")
+            return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
+        prof, _ = _get_security_state()
+        if prof == "L0":
+            ok, msg = _request_desktop_approval("win_clipboard", f"Write {len(text)} chars to clipboard")
+            if not ok:
+                return f"Blocked (profile L0): {msg}"
+
+        data_bytes = (text or "").encode("utf-16-le") + b"\x00\x00"
+        h_mem = kernel32.GlobalAlloc(0x0002, len(data_bytes))  # GMEM_MOVEABLE
+        if not h_mem:
+            return "Error: GlobalAlloc failed"
+        ptr = kernel32.GlobalLock(h_mem)
+        if not ptr:
+            return "Error: GlobalLock failed"
+        try:
+            ctypes.memmove(ptr, data_bytes, len(data_bytes))
+        finally:
+            kernel32.GlobalUnlock(h_mem)
+
+        if not user32.OpenClipboard(None):
+            return "Error: failed to open Windows clipboard"
+        try:
+            user32.EmptyClipboard()
+            if not user32.SetClipboardData(13, h_mem):
+                return "Error: SetClipboardData failed"
+        finally:
+            user32.CloseClipboard()
+        _audit("win_clipboard", f"action=write chars={len(text)}")
+        return f"Copied {len(text)} character(s) to Windows clipboard."
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+class _HtmlToMarkdownParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript", "svg"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if t in {"h1", "h2", "h3", "h4"}:
+            self._parts.append("\n" + "#" * int(t[1]) + " ")
+        elif t in {"p", "div", "section", "article", "tr", "br"}:
+            self._parts.append("\n")
+        elif t == "li":
+            self._parts.append("\n- ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript", "svg"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if not self._skip_depth and t in {"h1", "h2", "h3", "h4", "p"}:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_depth and data:
+            self._parts.append(data)
+
+    def get_markdown(self) -> str:
+        raw = "".join(self._parts)
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw.splitlines()]
+        compact = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
+        return compact.strip()
+
+
+def _validate_fetch_url(url: str) -> tuple[bool, str, bool]:
+    """Validate URL scheme & block metadata/multicast IPs. Returns (ok, err_or_host, is_local_or_lan)."""
+    import socket
+
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return False, "Only http:// and https:// URLs with a valid hostname are allowed", False
+    host = parsed.hostname
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except Exception as exc:
+        return False, f"DNS resolution failed for {host}: {exc}", False
+
+    is_local_lan = host.lower() == "localhost"
+    for info in infos:
+        ip_str = info[4][0].split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+            if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+                return False, f"Blocked link-local/metadata/multicast IP: {ip_str}", False
+            if ip_obj.is_loopback or ip_obj.is_private:
+                is_local_lan = True
+        except ValueError:
+            continue
+    return True, host, is_local_lan
+
+
+@mcp.tool(annotations=READ_ONLY)
+def win_fetch(
+    url: str,
+    method: str = "GET",
+    extract: str = "markdown",
+    timeout_sec: int = 12,
+    max_chars: int = 8000,
+) -> str:
+    """Read-only HTTP GET/HEAD probe for local dev servers (127.0.0.1/localhost) or web pages; strips HTML to clean Markdown and scrubs secrets."""
+    try:
+        m = (method or "GET").strip().upper()
+        if m not in {"GET", "HEAD"}:
+            return "Error: win_fetch only supports read-only GET or HEAD"
+        ok_u, info_u, is_local_lan = _validate_fetch_url(url)
+        if not ok_u:
+            return f"Blocked: {info_u}"
+
+        _audit("win_fetch", f"method={m} url={_redact_log_text(url)[:140]}")
+        timeout = max(2, min(int(timeout_sec), 30))
+        cap = max(500, min(int(max_chars), 16000))
+
+        class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                ok_r, err_r, _ = _validate_fetch_url(newurl)
+                if not ok_r:
+                    raise urllib.error.URLError(f"Blocked redirect: {err_r}")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        handlers: list[Any] = [_SafeRedirect()]
+        if is_local_lan:
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(url, headers={"User-Agent": "WinControl-MCP/0.2.17"}, method=m)
+
+        status = 200
+        ctype = ""
+        raw_bytes = b""
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                ctype = str(resp.headers.get("Content-Type", "") or "")
+                if m != "HEAD":
+                    raw_bytes = resp.read(262144)
+        except urllib.error.HTTPError as he:
+            status = he.code
+            ctype = str(he.headers.get("Content-Type", "") or "")
+            if m != "HEAD":
+                raw_bytes = he.read(65536)
+
+        hdr_line = f"HTTP {status} | Content-Type: {ctype or 'unknown'} | Bytes: {len(raw_bytes)}"
+        if m == "HEAD" or not raw_bytes:
+            return hdr_line
+
+        text = raw_bytes.decode("utf-8", errors="replace")
+        ext_mode = (extract or "markdown").strip().lower()
+        if "json" in ctype.lower():
+            try:
+                text = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+            except Exception:
+                pass
+        elif "html" in ctype.lower() and ext_mode == "markdown":
+            parser = _HtmlToMarkdownParser()
+            parser.feed(text)
+            text = parser.get_markdown()
+
+        return _truncate_output(f"{hdr_line}\n\n{_scrub_secrets(text)}", cap)
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
 # ---------------------------------------------------------------------------
 # ASGI Wrapper: Auth (Bearer + Path Secret) & Auth-Failure Rate Limiter
 # ---------------------------------------------------------------------------
@@ -2556,11 +3314,14 @@ _TOOL_META: dict[str, tuple[str, str, str]] = {
     "win_create_transfer_url": ("files", "文件读写", "生成临时下载链接"),
     "win_edit": ("files", "文件读写", "局部编辑文件"),
     "win_write": ("files", "文件读写", "写入/创建文件"),
+    "win_fs": ("files", "文件读写", "管理文件与目录"),
     "win_checkpoints": ("files", "文件读写", "管理文件快照"),
     "win_exec": ("exec", "命令与脚本", "执行系统命令"),
     "win_run_python": ("exec", "命令与脚本", "运行 Python 脚本"),
     "win_task_status": ("exec", "命令与脚本", "查看/管理后台任务"),
     "win_sysinfo": ("sys", "系统观测", "查看电脑性能与进程"),
+    "win_clipboard": ("sys", "系统观测", "读写桌面剪贴板"),
+    "win_fetch": ("net", "网络探活", "探活本机端口/抓取网页"),
     "win_ui_inspect": ("ui", "桌面遥控", "探测桌面窗口与控件"),
     "win_ui_screen": ("ui", "桌面遥控", "截取桌面/窗口画面"),
     "win_ui_act": ("ui", "桌面遥控", "操作桌面界面"),
@@ -2595,6 +3356,7 @@ _UI_ACTION_ZH: dict[str, str] = {
     "set_value": "设置输入框内容",
     "uia_invoke": "后台触发控件按钮",
     "hotkey": "发送键盘快捷键",
+    "notify": "发送桌面气泡提醒",
 }
 
 _RPC_METHOD_ZH: dict[str, str] = {
