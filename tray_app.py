@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.14 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.2.15 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import winsound
@@ -58,6 +59,14 @@ UI_MODES = {
     "observe": "只读观察 (Observe)",
     "control": "遥控中 (Control)",
 }
+
+VISION_MODES = {
+    "ocr": "系统离线 OCR (默认，零密钥)",
+    "off": "关闭 (仅原生图片)",
+    "ollama": "本地 Ollama / LM Studio",
+    "gemini": "云端 Gemini API",
+}
+VISION_LABEL_TO_CODE = {v: k for k, v in VISION_MODES.items()}
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _TRAY_ICON_CACHE: dict[tuple[bool, bool, str, str], Image.Image] = {}
@@ -227,6 +236,8 @@ def _probe_runtime(cfg: dict[str, Any], autostart_cached: bool) -> dict[str, Any
         "autostart": autostart_cached,
         "profile": _get_profile(cfg),
         "ui_mode": _get_ui_mode(cfg),
+        "writes_paused": bool(clients_snap.get("writes_paused", cfg.get("writes_paused", False))),
+        "checkpoint_count": int(clients_snap.get("checkpoint_count", 0) or 0),
         "clients_snap": clients_snap,
     }
 
@@ -374,7 +385,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="双轨混合桌面引擎 v0.2.14 · 低耗常驻托盘 + 按 Gemini 账号实时监控",
+            text="双轨混合桌面引擎 v0.2.15 · 低耗常驻托盘 + 坐标OCR + 自动快照回滚",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -414,8 +425,18 @@ class WinControlDesktopApp:
         right_st = ctk.CTkFrame(bar, fg_color="transparent")
         right_st.grid(row=0, column=3, padx=(6, 14), pady=8, sticky="e")
         self.lbl_badge = ctk.CTkLabel(right_st, text="L1 | Remote: OFF", text_color="#38bdf8", font=ctk.CTkFont(size=12, weight="bold"))
-        self.lbl_badge.pack(side="left", padx=(0, 10))
-        self.btn_auto = ctk.CTkButton(right_st, text="开机自启: ...", width=124, fg_color="#334155", command=self._toggle_autostart)
+        self.lbl_badge.pack(side="left", padx=(0, 8))
+        self.btn_pause_writes = ctk.CTkButton(
+            right_st,
+            text="暂停写入",
+            width=96,
+            fg_color="#334155",
+            hover_color="#b45309",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._toggle_writes_paused,
+        )
+        self.btn_pause_writes.pack(side="left", padx=(0, 6))
+        self.btn_auto = ctk.CTkButton(right_st, text="开机自启: ...", width=116, fg_color="#334155", command=self._toggle_autostart)
         self.btn_auto.pack(side="left")
 
         # 3. Four-Tab Workspace
@@ -492,13 +513,22 @@ class WinControlDesktopApp:
         ctk.CTkButton(
             row_q,
             text="复制 Gemini MCP URL",
-            width=164,
+            width=156,
             command=self._copy_endpoint,
         ).pack(side="right", padx=(6, 0))
+        self.btn_checkpoints = ctk.CTkButton(
+            row_q,
+            text="文件撤回 / 快照",
+            width=128,
+            fg_color="#1e3a8a",
+            hover_color="#1d4ed8",
+            command=self._open_checkpoints_dialog,
+        )
+        self.btn_checkpoints.pack(side="right", padx=6)
         ctk.CTkButton(
             row_q,
             text="打开工作区",
-            width=100,
+            width=96,
             fg_color="#334155",
             command=self._open_default_workspace,
         ).pack(side="right", padx=6)
@@ -642,6 +672,52 @@ class WinControlDesktopApp:
         self.ent_adb.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
         ctk.CTkButton(scroll, text="浏览...", width=96, command=self._browse_adb_path).grid(row=6, column=2, padx=(4, 10), pady=6)
 
+        # Vision / OCR fallback (hot)
+        ctk.CTkLabel(scroll, text="图片识图兜底 (热生效)").grid(row=7, column=0, padx=10, pady=6, sticky="nw")
+        vis_box = ctk.CTkFrame(scroll, fg_color="transparent")
+        vis_box.grid(row=7, column=1, columnspan=2, padx=6, pady=6, sticky="ew")
+        vis_box.grid_columnconfigure(1, weight=1)
+
+        vis_top = ctk.CTkFrame(vis_box, fg_color="transparent")
+        vis_top.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+        self.opt_vision = ctk.CTkOptionMenu(
+            vis_top,
+            values=list(VISION_MODES.values()),
+            width=220,
+            command=lambda _: self._mark_dirty(restart=False),
+        )
+        self.opt_vision.pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            vis_top,
+            text="填 Ollama 预设",
+            width=102,
+            fg_color="#334155",
+            command=self._fill_ollama_preset,
+        ).pack(side="left", padx=3)
+        ctk.CTkButton(
+            vis_top,
+            text="填 Gemini 预设",
+            width=102,
+            fg_color="#334155",
+            command=self._fill_gemini_preset,
+        ).pack(side="left", padx=3)
+
+        ctk.CTkLabel(vis_box, text="API 地址", font=ctk.CTkFont(size=12)).grid(row=1, column=0, padx=(0, 6), pady=3, sticky="w")
+        self.ent_vis_url = ctk.CTkEntry(vis_box, placeholder_text="离线 OCR 模式无需填写；如 http://127.0.0.1:11434/v1")
+        self.ent_vis_url.grid(row=1, column=1, columnspan=2, pady=3, sticky="ew")
+        self.ent_vis_url.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+
+        ctk.CTkLabel(vis_box, text="视觉模型", font=ctk.CTkFont(size=12)).grid(row=2, column=0, padx=(0, 6), pady=3, sticky="w")
+        self.ent_vis_model = ctk.CTkEntry(vis_box, placeholder_text="如 qwen2.5vl:7b 或 gemini-2.5-flash")
+        self.ent_vis_model.grid(row=2, column=1, columnspan=2, pady=3, sticky="ew")
+        self.ent_vis_model.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+
+        ctk.CTkLabel(vis_box, text="API Key", font=ctk.CTkFont(size=12)).grid(row=3, column=0, padx=(0, 6), pady=3, sticky="w")
+        self.ent_vis_key = ctk.CTkEntry(vis_box, show="*", placeholder_text="仅云端 API 需要，本机保存并全程脱敏")
+        self.ent_vis_key.grid(row=3, column=1, pady=3, sticky="ew")
+        self.ent_vis_key.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+        ctk.CTkButton(vis_box, text="显隐", width=64, fg_color="#334155", command=self._toggle_vis_key).grid(row=3, column=2, padx=(6, 0), pady=3)
+
         # Bottom Save Footer with Dirty Status
         footer = ctk.CTkFrame(parent, corner_radius=8)
         footer.grid(row=1, column=0, padx=6, pady=(4, 6), sticky="ew")
@@ -765,6 +841,20 @@ class WinControlDesktopApp:
         if adb_p:
             self.ent_adb.insert(0, adb_p)
 
+        v_prov = str(cfg.get("vision_provider", "ocr") or "ocr").strip().lower()
+        if v_prov not in VISION_MODES:
+            v_prov = "ocr"
+        self.opt_vision.set(VISION_MODES[v_prov])
+        self.ent_vis_url.delete(0, "end")
+        if cfg.get("vision_base_url"):
+            self.ent_vis_url.insert(0, str(cfg.get("vision_base_url", "")))
+        self.ent_vis_model.delete(0, "end")
+        if cfg.get("vision_model"):
+            self.ent_vis_model.insert(0, str(cfg.get("vision_model", "")))
+        self.ent_vis_key.delete(0, "end")
+        if cfg.get("vision_api_key"):
+            self.ent_vis_key.insert(0, str(cfg.get("vision_api_key", "")))
+
         self.var_approval.set(bool(cfg.get("interactive_approval", True)))
         prof = _get_profile(cfg)
         self.seg_prof.set(PROFILES[prof])
@@ -796,6 +886,10 @@ class WinControlDesktopApp:
         if merged_l2:
             cfg["l2_allowlist"] = merged_l2
         cfg["adb_path"] = self.ent_adb.get().strip()
+        cfg["vision_provider"] = VISION_LABEL_TO_CODE.get(self.opt_vision.get(), "ocr")
+        cfg["vision_base_url"] = self.ent_vis_url.get().strip().rstrip("/")
+        cfg["vision_model"] = self.ent_vis_model.get().strip()
+        cfg["vision_api_key"] = self.ent_vis_key.get().strip()
 
         _write_cfg(cfg)
         self._load_cfg_to_ui()
@@ -994,6 +1088,240 @@ class WinControlDesktopApp:
     def _toggle_cf(self) -> None:
         self._show_cf = not self._show_cf
         self.ent_cf.configure(show="" if self._show_cf else "*")
+
+    def _toggle_vis_key(self) -> None:
+        self._show_vis_key = not getattr(self, "_show_vis_key", False)
+        self.ent_vis_key.configure(show="" if self._show_vis_key else "*")
+
+    def _fill_ollama_preset(self) -> None:
+        self.opt_vision.set(VISION_MODES["ollama"])
+        self.ent_vis_url.delete(0, "end")
+        self.ent_vis_url.insert(0, "http://127.0.0.1:11434/v1")
+        self.ent_vis_model.delete(0, "end")
+        self.ent_vis_model.insert(0, "qwen2.5vl:7b")
+        self._mark_dirty(restart=False)
+
+    def _fill_gemini_preset(self) -> None:
+        self.opt_vision.set(VISION_MODES["gemini"])
+        self.ent_vis_url.delete(0, "end")
+        self.ent_vis_url.insert(0, "https://generativelanguage.googleapis.com/v1beta")
+        self.ent_vis_model.delete(0, "end")
+        self.ent_vis_model.insert(0, "gemini-2.5-flash")
+        self._mark_dirty(restart=False)
+
+    def _internal_post(self, endpoint: str, payload: dict[str, Any], timeout: float = 3.0) -> tuple[bool, dict[str, Any]]:
+        cfg = _read_cfg()
+        host = str(cfg.get("bind_host", "127.0.0.1"))
+        port = int(cfg.get("bind_port", 8767))
+        token = str(cfg.get("bearer_token", "")).strip()
+        hdrs = {"Content-Type": "application/json"}
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(f"http://{host}:{port}{endpoint}", data=body, headers=hdrs, method="POST")
+        try:
+            with _NO_PROXY_OPENER.open(req, timeout=timeout) as r:
+                return True, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                return False, json.loads(exc.read().decode("utf-8"))
+            except Exception:
+                return False, {"ok": False, "error": f"HTTP {exc.code}"}
+        except Exception as exc:
+            return False, {"ok": False, "error": str(exc)}
+
+    def _internal_get(self, endpoint: str, timeout: float = 3.0) -> tuple[bool, dict[str, Any]]:
+        cfg = _read_cfg()
+        host = str(cfg.get("bind_host", "127.0.0.1"))
+        port = int(cfg.get("bind_port", 8767))
+        token = str(cfg.get("bearer_token", "")).strip()
+        hdrs = {"Authorization": f"Bearer {token}"} if token else {}
+        req = urllib.request.Request(f"http://{host}:{port}{endpoint}", headers=hdrs, method="GET")
+        try:
+            with _NO_PROXY_OPENER.open(req, timeout=timeout) as r:
+                return True, json.loads(r.read().decode("utf-8"))
+        except Exception as exc:
+            return False, {"ok": False, "error": str(exc)}
+
+    def _toggle_writes_paused(self) -> None:
+        cur_paused = bool(self._last_state.get("writes_paused", _read_cfg().get("writes_paused", False)))
+        target = not cur_paused
+
+        def worker() -> None:
+            ok, _ = self._internal_post("/_internal/security/pause", {"paused": target}, timeout=2.0)
+            if not ok:
+                try:
+                    cfg = _read_cfg()
+                    cfg["writes_paused"] = target
+                    _write_cfg(cfg)
+                except Exception:
+                    pass
+            self._refresh_once()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_checkpoints_dialog(self) -> None:
+        win = ctk.CTkToplevel(self.root)
+        win.title("文件自动快照与一键撤回")
+        win.geometry("760x500")
+        win.transient(self.root)
+        _apply_win32_window_icon(win)
+        win.after(260, lambda: _apply_win32_window_icon(win))
+        win.grid_columnconfigure(0, weight=1)
+        win.grid_rowconfigure(1, weight=1)
+
+        top = ctk.CTkFrame(win, fg_color="transparent")
+        top.grid(row=0, column=0, padx=14, pady=(12, 6), sticky="ew")
+        top.grid_columnconfigure(0, weight=1)
+        lbl_info = ctk.CTkLabel(
+            top,
+            text="正在加载最近文件修改快照...",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            anchor="w",
+        )
+        lbl_info.grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(top, text="刷新", width=64, fg_color="#334155", command=lambda: load_rows()).grid(row=0, column=1, padx=(8, 0))
+
+        scroll = ctk.CTkScrollableFrame(win, corner_radius=8)
+        scroll.grid(row=1, column=0, padx=14, pady=(0, 8), sticky="nsew")
+        scroll.grid_columnconfigure(0, weight=1)
+
+        lbl_msg = ctk.CTkLabel(win, text="", text_color="#94a3b8", font=ctk.CTkFont(size=12), anchor="w")
+        lbl_msg.grid(row=2, column=0, padx=14, pady=(0, 10), sticky="ew")
+
+        def show_diff(cp_id: str, title_path: str) -> None:
+            def w() -> None:
+                ok, res = self._internal_post("/_internal/checkpoints/diff", {"id": cp_id}, timeout=4.0)
+                txt = str(res.get("diff", "")) if ok else f"获取 Diff 失败：{res.get('error', '服务未在线')}"
+
+                def pop() -> None:
+                    if not win.winfo_exists():
+                        return
+                    dw = ctk.CTkToplevel(win)
+                    dw.title(f"改动对比 Diff - {title_path}")
+                    dw.geometry("760x480")
+                    dw.transient(win)
+                    _apply_win32_window_icon(dw)
+                    dw.after(260, lambda: _apply_win32_window_icon(dw))
+                    tb = ctk.CTkTextbox(dw, font=ctk.CTkFont(family="Consolas", size=12))
+                    tb.pack(fill="both", expand=True, padx=12, pady=12)
+                    tb.insert("1.0", txt)
+                    tb.configure(state="disabled")
+
+                self.root.after(0, pop)
+
+            threading.Thread(target=w, daemon=True).start()
+
+        def do_restore(cp_id: str, title_path: str, force: bool = False) -> None:
+            lbl_msg.configure(text=f"正在恢复 {title_path} ...", text_color="#38bdf8")
+
+            def w() -> None:
+                ok, res = self._internal_post("/_internal/checkpoints/restore", {"id": cp_id, "force": force}, timeout=5.0)
+
+                def done() -> None:
+                    if not win.winfo_exists():
+                        return
+                    if ok and res.get("ok"):
+                        lbl_msg.configure(text=f"✓ {res.get('message', '已恢复')}", text_color="#4ade80")
+                        load_rows()
+                    elif res.get("conflict"):
+                        lbl_msg.configure(text="⚠ 检测到并发改动，请确认是否强制覆盖", text_color="#fbbf24")
+                        cw = ctk.CTkToplevel(win)
+                        cw.title("检测到并发改动")
+                        cw.geometry("460x180")
+                        cw.transient(win)
+                        _apply_win32_window_icon(cw)
+                        ctk.CTkLabel(
+                            cw,
+                            text=f"文件 {title_path} 在该快照之后又被改动过。\n确认要强制覆盖回快照 {cp_id} 吗？",
+                            wraplength=420,
+                            justify="left",
+                        ).pack(padx=16, pady=(18, 14))
+                        brow = ctk.CTkFrame(cw, fg_color="transparent")
+                        brow.pack(pady=8)
+                        ctk.CTkButton(brow, text="取消", width=90, fg_color="#334155", command=cw.destroy).pack(side="left", padx=6)
+                        ctk.CTkButton(
+                            brow,
+                            text="强制恢复",
+                            width=100,
+                            fg_color="#b91c1c",
+                            hover_color="#991b1b",
+                            command=lambda: (cw.destroy(), do_restore(cp_id, title_path, force=True)),
+                        ).pack(side="left", padx=6)
+                    else:
+                        lbl_msg.configure(text=f"✗ 恢复失败：{res.get('error', '未知错误')}", text_color="#f87171")
+
+                self.root.after(0, done)
+
+            threading.Thread(target=w, daemon=True).start()
+
+        def render_rows(rows: list[dict[str, Any]], err: str = "") -> None:
+            if not win.winfo_exists():
+                return
+            for child in scroll.winfo_children():
+                child.destroy()
+            if err:
+                lbl_info.configure(text="无法读取快照（请先确认 MCP 服务在线）")
+                ctk.CTkLabel(scroll, text=err, text_color="#f87171").grid(row=0, column=0, padx=10, pady=12, sticky="w")
+                return
+            lbl_info.configure(text=f"最近文件修改快照（共 {len(rows)} 条 · 自动保留最近 80 条）")
+            if not rows:
+                ctk.CTkLabel(
+                    scroll,
+                    text="暂无快照记录。AI 使用 win_edit 或 win_write 修改文件前会自动留存快照。",
+                    text_color="#94a3b8",
+                ).grid(row=0, column=0, padx=10, pady=16, sticky="w")
+                return
+            for idx, r in enumerate(rows):
+                card = ctk.CTkFrame(scroll, corner_radius=8)
+                card.grid(row=idx, column=0, padx=4, pady=4, sticky="ew")
+                card.grid_columnconfigure(0, weight=1)
+                ts = datetime.datetime.fromtimestamp(float(r.get("created_at", 0) or 0)).strftime("%m-%d %H:%M:%S")
+                dp = str(r.get("display_path", "") or r.get("path", ""))
+                kind = "修改" if r.get("existed", True) else "新建"
+                cli = f" · 账号: {r['client']}" if r.get("client") else ""
+                ctk.CTkLabel(card, text=dp, font=ctk.CTkFont(size=13, weight="bold"), anchor="w").grid(
+                    row=0, column=0, padx=10, pady=(8, 2), sticky="w"
+                )
+                ctk.CTkLabel(
+                    card,
+                    text=f"{ts} · {r.get('action', '')} ({kind}) · {r.get('before_size', 0)}B → {r.get('after_size', 0)}B{cli}",
+                    text_color="#94a3b8",
+                    font=ctk.CTkFont(size=11),
+                    anchor="w",
+                ).grid(row=1, column=0, padx=10, pady=(0, 8), sticky="w")
+                bcol = ctk.CTkFrame(card, fg_color="transparent")
+                bcol.grid(row=0, column=1, rowspan=2, padx=10, pady=8, sticky="e")
+                cp_id = str(r.get("id", ""))
+                ctk.CTkButton(
+                    bcol,
+                    text="看 Diff",
+                    width=66,
+                    height=28,
+                    fg_color="#334155",
+                    command=lambda cid=cp_id, p=dp: show_diff(cid, p),
+                ).pack(side="left", padx=3)
+                ctk.CTkButton(
+                    bcol,
+                    text="一键恢复",
+                    width=76,
+                    height=28,
+                    fg_color="#0f766e",
+                    hover_color="#115e59",
+                    command=lambda cid=cp_id, p=dp: do_restore(cid, p, False),
+                ).pack(side="left", padx=3)
+
+        def load_rows() -> None:
+            def w() -> None:
+                ok, res = self._internal_get("/_internal/checkpoints", timeout=3.0)
+                if ok and res.get("ok"):
+                    self.root.after(0, lambda: render_rows(list(res.get("checkpoints") or [])))
+                else:
+                    self.root.after(0, lambda: render_rows([], str(res.get("error", "服务未响应"))))
+
+            threading.Thread(target=w, daemon=True).start()
+
+        load_rows()
 
     def _copy(self, text: str) -> None:
         self.root.clipboard_clear()
@@ -1691,13 +2019,15 @@ class WinControlDesktopApp:
         c_sum = snap_obj.get("remote_summary") or snap_obj.get("summary") or {}
         n_exec = int(c_sum.get("executing", 0))
         n_live = n_exec + int(c_sum.get("active", 0))
-        tray_sig = (bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")), n_live, n_exec)
+        is_paused = bool(st.get("writes_paused", False))
+        tray_sig = (bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")), n_live, n_exec, is_paused)
         if self._tray is not None and tray_sig != self._last_tray_sig:
             self._last_tray_sig = tray_sig
             self._tray.icon = _make_tray_icon(bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")))
             c_txt = f" | 账号:{n_live}在线({n_exec}执行中)" if n_exec > 0 else f" | 账号:{n_live}在线"
+            p_txt = " [已冻结写入]" if is_paused else ""
             self._tray.title = (
-                f"WinControl MCP [{PROFILES[st['profile']]} | Remote:{st.get('ui_mode', 'off').upper()}] | "
+                f"WinControl MCP [{PROFILES[st['profile']]} | Remote:{st.get('ui_mode', 'off').upper()}]{p_txt} | "
                 f"MCP:{'ON' if st['mcp_ok'] else 'OFF'} | 隧道:{'ON' if st['cf_ok'] else 'OFF'}{c_txt}"
             )
             self._tray.update_menu()
@@ -1726,6 +2056,15 @@ class WinControlDesktopApp:
             self.btn_clients_pill.configure(text="账号: 0 在线", fg_color="#1e293b", text_color="#94a3b8")
 
         self.btn_auto.configure(text="开机自启: 已开启" if st["autostart"] else "开机自启: 未开启")
+
+        is_paused = bool(st.get("writes_paused", False))
+        if is_paused:
+            self.btn_pause_writes.configure(text="已冻结写入", fg_color="#b91c1c", hover_color="#991b1b", text_color="#ffffff")
+        else:
+            self.btn_pause_writes.configure(text="暂停写入", fg_color="#334155", hover_color="#b45309", text_color="#e2e8f0")
+
+        cp_cnt = int(st.get("checkpoint_count", 0) or 0)
+        self.btn_checkpoints.configure(text=f"文件撤回 / 快照 ({cp_cnt})" if cp_cnt > 0 else "文件撤回 / 快照")
 
         cur_cfg = _read_cfg()
         prof = st["profile"]
@@ -1846,9 +2185,13 @@ class WinControlDesktopApp:
         def is_ui(mode: str):
             return lambda _: _get_ui_mode(_read_cfg()) == mode
 
+        def is_paused(_item: Any) -> bool:
+            return bool(self._last_state.get("writes_paused", _read_cfg().get("writes_paused", False)))
+
         menu = pystray.Menu(
             pystray.MenuItem("打开控制面板", lambda icon, item: self.show_window(), default=True),
             pystray.MenuItem("打开操作手册", lambda icon, item: self.root.after(0, self._open_wiki)),
+            pystray.MenuItem("紧急暂停写入 (冻结全部修改)", lambda icon, item: self._toggle_writes_paused(), checked=is_paused),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "桌面遥控 (Remote)",

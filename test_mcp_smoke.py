@@ -559,6 +559,255 @@ def main() -> int:
             clr_res = json.loads(r.read().decode("utf-8"))
         assert clr_res.get("ok") is True, clr_res
         print(f"[PASS] v0.2.13 account-grouped monitor, /a/<acc>/t/<task>, Chinese actions & error-ok detection verified (accounts={len(snap3.get('accounts', []))})")
+
+        # 19. v0.2.15 Coordinate-aware OCR (horizontal gap clustering) + secret redaction + win_read_image
+        import vision_helper as _vh
+        from PIL import Image as _PilImg, ImageDraw as _PilDraw, ImageFont as _PilFont
+        ocr_img_name = "_smoke_ocr_buttons.png"
+        ocr_img_path = pathlib.Path(CFG["default_root"]) / ocr_img_name
+        try:
+            im = _PilImg.new("RGB", (800, 260), color=(255, 255, 255))
+            dr = _PilDraw.Draw(im)
+            try:
+                fnt = _PilFont.truetype("C:/Windows/Fonts/arial.ttf", 36)
+            except Exception:
+                fnt = _PilFont.load_default()
+            dr.text((70, 50), "CONFIRM", fill=(0, 0, 0), font=fnt)
+            dr.text((520, 50), "CANCEL", fill=(0, 0, 0), font=fnt)
+            dr.text((70, 150), "ghp_1234567890abcdefghijklmno", fill=(0, 0, 0), font=fnt)
+            im.save(str(ocr_img_path), format="PNG")
+
+            ocr_txt, ocr_cnt, ocr_err = _vh.run_winrt_ocr(
+                ocr_img_path,
+                include_coords=True,
+                scrub_fn=_srv._scrub_secrets,
+            )
+            assert not ocr_err, f"WinRT OCR error: {ocr_err}"
+            assert ocr_cnt >= 2, f"Expected >=2 separated clusters, got {ocr_cnt}: {ocr_txt!r}"
+            assert "CONFIRM" in ocr_txt and "CANCEL" in ocr_txt, ocr_txt
+            # Confirm side-by-side buttons split onto separate coordinate lines with x gap > 200px
+            import re as _re
+            m_ok = _re.search(r"\[(\d+),\s*(\d+)\]\s*CONFIRM", ocr_txt)
+            m_ca = _re.search(r"\[(\d+),\s*(\d+)\]\s*CANCEL", ocr_txt)
+            assert m_ok and m_ca, f"Side-by-side buttons were not split: {ocr_txt!r}"
+            assert abs(int(m_ca.group(1)) - int(m_ok.group(1))) > 200, (m_ok.groups(), m_ca.groups())
+            assert "ghp_1234567890" not in ocr_txt, f"OCR secret was not scrubbed: {ocr_txt!r}"
+
+            # End-to-end win_read_image with ocr=True
+            img_raw = _call_tool_raw("win_read_image", {"path": ocr_img_name, "fmt": "png", "ocr": True})
+            assert len(img_raw) == 2 and "[OCR" in img_raw[0]["text"] and "CONFIRM" in img_raw[0]["text"], img_raw[0]
+            print(f"[PASS] v0.2.15 Word-clustered coordinate OCR, secret scrubbing & win_read_image verified (x_ok={m_ok.group(1)}, x_cancel={m_ca.group(1)})")
+        finally:
+            ocr_img_path.unlink(missing_ok=True)
+
+        # 20. v0.2.15 Checkpoints (BOM + mixed-EOL preservation, list/diff/restore, SHA-256 guard, new-file rollback, loopback ACL)
+        def _set_prof4(p: str, ro: bool = False, ia: bool = False) -> None:
+            CFG["security_profile"] = p
+            CFG["read_only_mode"] = ro
+            CFG["interactive_approval"] = ia
+            CFG["l3_lease_until"] = 0
+            CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            time.sleep(0.06)
+
+        _set_prof4("L3")
+        cp_file_name = "_smoke_cp_eol.txt"
+        cp_file_path = pathlib.Path(CFG["default_root"]) / cp_file_name
+        new_file_name = "_smoke_cp_new.txt"
+        new_file_path = pathlib.Path(CFG["default_root"]) / new_file_name
+        try:
+            orig_bytes = b"\xef\xbb\xbfline1_crlf\r\nline2_target\r\nline3_untouched_lf\nline4_crlf\r\n"
+            cp_file_path.write_bytes(orig_bytes)
+
+            # Edit with LF target against CRLF region -> should preserve BOM and untouched line3 LF!
+            ed_res = _call_tool("win_edit", {
+                "path": cp_file_name,
+                "target": "line1_crlf\nline2_target",
+                "replacement": "line1_crlf\nline2_changed",
+            })
+            assert "checkpoint_id=cp_" in ed_res, ed_res
+            cp_id = ed_res.split("checkpoint_id=", 1)[1].split()[0].strip()
+            after_bytes = cp_file_path.read_bytes()
+            assert after_bytes.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM lost!"
+            assert b"line2_changed\r\n" in after_bytes, after_bytes
+            assert b"line3_untouched_lf\nline4_crlf\r\n" in after_bytes, f"Untouched mixed EOL corrupted: {after_bytes!r}"
+
+            # win_checkpoints list & diff
+            lst_res = _call_tool("win_checkpoints", {"action": "list", "path": cp_file_name})
+            assert cp_id in lst_res, lst_res
+            dif_res = _call_tool("win_checkpoints", {"action": "diff", "checkpoint_id": cp_id})
+            assert "-line2_target" in dif_res and "+line2_changed" in dif_res, dif_res
+
+            # Simulate external concurrent edit -> force=False must refuse, force=True must restore exact orig_bytes
+            cp_file_path.write_bytes(after_bytes + b"human_edit\r\n")
+            conflict_res = _call_tool("win_checkpoints", {"action": "restore", "checkpoint_id": cp_id, "force": False})
+            assert "Concurrent modification detected" in conflict_res, conflict_res
+            force_res = _call_tool("win_checkpoints", {"action": "restore", "checkpoint_id": cp_id, "force": True})
+            assert "Restored" in force_res and cp_file_path.read_bytes() == orig_bytes, force_res
+
+            # New file creation + checkpoint rollback deletes it cleanly
+            wr_res = _call_tool("win_write", {"path": new_file_name, "content": "hello new", "overwrite": True})
+            assert "checkpoint_id=cp_" in wr_res and new_file_path.is_file(), wr_res
+            new_cp_id = wr_res.split("checkpoint_id=", 1)[1].split()[0].strip()
+            rb_new = _call_tool("win_checkpoints", {"action": "restore", "checkpoint_id": new_cp_id})
+            assert "removed newly created file" in rb_new and not new_file_path.exists(), rb_new
+
+            # /_internal/checkpoints loopback-only enforcement
+            try:
+                req_cp_px = urllib.request.Request(
+                    f"{URL}/_internal/checkpoints",
+                    headers={"Authorization": f"Bearer {TOKEN}", "X-Forwarded-For": "8.8.8.8"},
+                    method="GET",
+                )
+                OPENER.open(req_cp_px, timeout=5)
+                raise AssertionError("Proxy header on /_internal/checkpoints should return 403!")
+            except urllib.error.HTTPError as e:
+                assert e.code == 403, e.code
+            print("[PASS] v0.2.15 checkpoints, BOM/mixed-EOL preservation, SHA-256 guard & loopback ACL verified")
+        finally:
+            cp_file_path.unlink(missing_ok=True)
+            new_file_path.unlink(missing_ok=True)
+
+        # 21. v0.2.15 Fuzzy patch hint, inline verify + pre-flight + rollback_on_fail + log compaction
+        import log_compactor as _lc
+        ver_name = "_smoke_verify_target.py"
+        ver_path = pathlib.Path(CFG["default_root"]) / ver_name
+        try:
+            ver_orig = "def greet():\n    return 'hello_v1'\n"
+            ver_path.write_text(ver_orig, encoding="utf-8", newline="\n")
+
+            # Mismatch returns difflib closest lines hint
+            miss_res = _call_tool("win_edit", {"path": ver_name, "target": "def greet():\n    return 'hello_v999'"})
+            assert "Closest match around lines" in miss_res, miss_res
+
+            # Pre-flight refusal under L0 (interactive_approval=False) leaves file untouched
+            _set_prof4("L0", ro=True, ia=False)
+            pre_res = _call_tool("win_edit", {
+                "path": ver_name,
+                "target": "hello_v1",
+                "replacement": "hello_v2",
+                "verify": "py -3 -m py_compile _smoke_verify_target.py",
+                "rollback_on_fail": True,
+            })
+            assert "aborted before write" in pre_res and ver_path.read_text(encoding="utf-8") == ver_orig, pre_res
+
+            # Under L3: failing verify with rollback_on_fail=True automatically restores file
+            _set_prof4("L3", ro=False, ia=False)
+            fail_v = _call_tool("win_edit", {
+                "path": ver_name,
+                "target": "hello_v1",
+                "replacement": "hello_broken",
+                "verify": "py -3 -c \"import sys; print('VERIFY_BOOM'); sys.exit(1)\"",
+                "rollback_on_fail": True,
+            })
+            assert "verify FAILED" in fail_v and "rolled_back=True" in fail_v and "VERIFY_BOOM" in fail_v, fail_v
+            assert ver_path.read_text(encoding="utf-8") == ver_orig, "File was not rolled back on verify failure!"
+
+            # Passing verify keeps edit
+            pass_v = _call_tool("win_edit", {
+                "path": ver_name,
+                "target": "hello_v1",
+                "replacement": "hello_v2",
+                "verify": "py -3 -m py_compile _smoke_verify_target.py",
+                "rollback_on_fail": True,
+            })
+            assert "verify=PASSED" in pass_v and "hello_v2" in ver_path.read_text(encoding="utf-8"), pass_v
+
+            # Log compactor unit checks (short preserved, long pytest compacted)
+            short_txt = "ok short output"
+            assert _lc.compact_command_output(short_txt, 0) == short_txt
+            noisy_pytest = "=== test session starts ===\n" + ("collecting item ...\n" * 80) + "FAILED tests/test_a.py::test_x\nE   assert 1 == 2\n=== 1 failed in 0.5s ===\n"
+            comp = _lc.compact_command_output(noisy_pytest, 1, hint_cmd="pytest")
+            assert "[compacted:pytest" in comp and "FAILED tests/test_a.py::test_x" in comp and "assert 1 == 2" in comp, comp
+            print("[PASS] v0.2.15 fuzzy hint, pre-flight verify, rollback_on_fail & log compaction verified")
+        finally:
+            ver_path.unlink(missing_ok=True)
+
+        # 22. v0.2.15 Hardened _safe_path (no false positives) + atomic writes_paused kill switch
+        for bad_rel in (".env", "sub/.env.local", "keys/server.pem", "certs/priv.key", ".ssh/id_rsa", "note.txt:hidden_ads", "trailing_dot."):
+            try:
+                _srv._safe_path(bad_rel)
+                raise AssertionError(f"_safe_path failed to block: {bad_rel}")
+            except PermissionError:
+                pass
+        for ok_rel in (".env.example", "token_counter.py", "config.example.json", "my_secret_handler.py"):
+            _srv._safe_path(ok_rel)  # Must NOT false-positive on safe templates or normal source files
+
+        # Toggle writes_paused via atomic /_internal/security/pause endpoint
+        try:
+            req_px = urllib.request.Request(
+                f"{URL}/_internal/security/pause",
+                data=json.dumps({"paused": True}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json", "CF-Ray": "fake"},
+                method="POST",
+            )
+            OPENER.open(req_px, timeout=5)
+            raise AssertionError("Proxy header on /_internal/security/pause should return 403!")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, e.code
+
+        try:
+            req_p1 = urllib.request.Request(
+                f"{URL}/_internal/security/pause",
+                data=json.dumps({"paused": True}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with OPENER.open(req_p1, timeout=5) as r:
+                assert json.loads(r.read().decode("utf-8")).get("writes_paused") is True
+            paused_w = _call_tool("win_write", {"path": "_should_block.txt", "content": "x", "overwrite": True})
+            paused_e = _call_tool("win_exec", {"command": "Write-Output 'hi'"})
+            assert "Emergency Write Pause" in paused_w and "Emergency Write Pause" in paused_e, (paused_w, paused_e)
+            # Read-only still works during emergency pause
+            ro_ok = _call_tool("win_list", {"depth": 1})
+            assert "Error:" not in ro_ok and "Blocked" not in ro_ok, ro_ok
+        finally:
+            req_p0 = urllib.request.Request(
+                f"{URL}/_internal/security/pause",
+                data=json.dumps({"paused": False}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with OPENER.open(req_p0, timeout=5) as r:
+                assert json.loads(r.read().decode("utf-8")).get("writes_paused") is False
+        print("[PASS] v0.2.15 _safe_path red-team hardening & atomic writes_paused toggle verified")
+
+        # 23. v0.2.15 Pure-sleep rejection (compound allowed) + event-driven wait_sec & monotonic byte offset
+        _set_prof4("L3", ro=False, ia=False)
+        for slp in ("Start-Sleep 5", "timeout /t 3", "ping -n 4 127.0.0.1", "python -c \"import time; time.sleep(2)\""):
+            s_res = _call_tool("win_exec", {"command": slp})
+            assert "sleep_rejected" in s_res, f"Expected sleep_rejected for {slp!r}, got: {s_res}"
+        comp_ok = _call_tool("win_exec", {"command": "Start-Sleep -Milliseconds 80; Write-Output 'COMPOUND_OK'"})
+        assert "COMPOUND_OK" in comp_ok and "exit_code=0" in comp_ok, comp_ok
+
+        # Launch ~1.5s python script with timeout_sec=1 -> goes background, then event-driven wait_sec=10 wakes early
+        bg_out = _call_tool("win_run_python", {
+            "code": (
+                "import time, sys\n"
+                "print('进度10%\\r进度50%', flush=True)\n"
+                "time.sleep(1.3)\n"
+                "print('中文事件唤醒完成', flush=True)\n"
+            ),
+            "timeout_sec": 1,
+        })
+        assert "status=running" in bg_out and "task_id=t_" in bg_out, bg_out
+        bg_tid = bg_out.split("task_id=", 1)[1].split()[0].strip()
+
+        t_w0 = time.monotonic()
+        st1 = _call_tool("win_task_status", {"task_id": bg_tid, "action": "status", "wait_sec": 10, "offset": 0})
+        # Loop briefly if first wake was on initial stdout bytes before process exit
+        m_off = _re.search(r"next_offset=(\d+)", st1)
+        assert m_off, st1
+        off1 = int(m_off.group(1))
+        combined_st = st1
+        if "state=running" in st1:
+            st2 = _call_tool("win_task_status", {"task_id": bg_tid, "action": "status", "wait_sec": 10, "offset": off1})
+            m_off2 = _re.search(r"next_offset=(\d+)", st2)
+            assert m_off2 and int(m_off2.group(1)) >= off1, (off1, st2)
+            combined_st += "\n" + st2
+        w_elapsed = time.monotonic() - t_w0
+        assert w_elapsed < 5.0, f"Event-driven wait took too long: {w_elapsed:.2f}s"
+        assert "state=finished" in combined_st and "中文事件唤醒完成" in combined_st, combined_st
+        print(f"[PASS] v0.2.15 pure-sleep guard, event-driven wait ({w_elapsed:.2f}s) & monotonic byte offset verified")
     finally:
         # Clean up all localhost smoke-test client records so live GUI stays clean
         try:

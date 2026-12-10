@@ -9,6 +9,7 @@
     "D:\\Google\\Gemini_Web"
   ],
   "read_only_mode": false,
+  "writes_paused": false,
   "security_profile": "L1",
   "interactive_approval": true,
   "l3_lease_until": 0,
@@ -27,6 +28,10 @@
   ],
   "rg_path": "",
   "adb_path": "",
+  "vision_provider": "ocr",
+  "vision_base_url": "",
+  "vision_model": "",
+  "vision_api_key": "",
   "cloudflare_tunnel_token": "",
   "max_sync_timeout_sec": 45,
   "max_output_chars": 8000

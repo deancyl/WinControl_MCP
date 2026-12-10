@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.14: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.15: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("WINCONTROL_CONFIG", str(BASE_DIR / "config.json")))
 LOG_DIR = BASE_DIR / ".logs"
 APPROVAL_DIR = LOG_DIR / "approvals"
+CHECKPOINT_DIR = BASE_DIR / ".checkpoints"
 AUDIT_LOG = BASE_DIR / "audit.log"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 APPROVAL_DIR.mkdir(parents=True, exist_ok=True)
@@ -54,7 +55,12 @@ from mcp.types import ImageContent, TextContent, ToolAnnotations
 from starlette.responses import FileResponse, JSONResponse
 
 import adb_bridge
+import checkpoints
 import desktop_remote
+import log_compactor
+import vision_helper
+
+CHECKPOINT_STORE = checkpoints.CheckpointStore(CHECKPOINT_DIR)
 
 
 def _load_config() -> dict[str, Any]:
@@ -82,6 +88,16 @@ MAX_OUTPUT_CHARS: int = max(2000, min(int(CFG.get("max_output_chars", 8000)), 16
 
 CREATE_NO_WINDOW = 0x08000000
 
+SENSITIVE_DIRS = {
+    ".ssh",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".gnupg",
+    ".cloudflared",
+    ".checkpoints",
+}
+
 IGNORE_DIRS = {
     ".git",
     "__pycache__",
@@ -93,7 +109,7 @@ IGNORE_DIRS = {
     ".tox",
     "$RECYCLE.BIN",
     "System Volume Information",
-}
+} | SENSITIVE_DIRS
 
 BINARY_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico",
@@ -108,7 +124,62 @@ BLOCKED_FILENAMES = {
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "_netrc",
+    ".env",
+    ".envrc",
 }
+
+SAFE_TEMPLATE_EXEMPT_GLOBS = (
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    "*.example",
+    "*.sample",
+    "*.template",
+    "config.example.json",
+)
+
+SENSITIVE_FILE_GLOBS = (
+    ".env",
+    ".env.*",
+    "*.env",
+    ".envrc",
+    "*.pem",
+    "*.key",
+    "*.ppk",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.keystore",
+    "*.kdbx",
+    "*.cred",
+    "*.secret",
+    "*.secrets",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "_netrc",
+    ".git-credentials",
+)
+
+
+def _is_sensitive_filename(name: str) -> bool:
+    low = (name or "").strip().lower()
+    if not low:
+        return False
+    for pat in SAFE_TEMPLATE_EXEMPT_GLOBS:
+        if fnmatch.fnmatch(low, pat):
+            return False
+    if low in BLOCKED_FILENAMES:
+        return True
+    return any(fnmatch.fnmatch(low, pat) for pat in SENSITIVE_FILE_GLOBS)
 
 DANGEROUS_CMD_PATTERNS = [
     re.compile(r"\bformat(\.com|\.exe)?\s+[a-z]:", re.I),
@@ -143,17 +214,23 @@ SHELL_META_RE = re.compile(r"[;&|`$><\r\n]")
 _READONLY_CHAIN_UNSAFE_RE = re.compile(r"[&|`><\r\n]|[$]\(")
 
 _AUDIT_LOCK = threading.Lock()
+_CONFIG_WRITE_LOCK = threading.Lock()
 _PROFILE_CACHE: dict[str, Any] = {
     "mtime": 0.0,
     "profile": str(CFG.get("security_profile", "L0" if CFG.get("read_only_mode", False) else "L3")).upper(),
     "l2_allowlist": [str(x).lower() for x in CFG.get("l2_allowlist", DEFAULT_L2_ALLOWLIST)],
     "ui_remote_mode": str(CFG.get("ui_remote_mode", "off")).strip().lower(),
     "ui_remote_lease_until": float(CFG.get("ui_remote_lease_until", 0) or 0),
+    "writes_paused": bool(CFG.get("writes_paused", False)),
+    "vision_provider": vision_helper.normalize_vision_provider(CFG.get("vision_provider", vision_helper.DEFAULT_VISION_PROVIDER)),
+    "vision_base_url": vision_helper.validate_vision_base_url(CFG.get("vision_base_url", "")),
+    "vision_model": vision_helper.validate_vision_model(CFG.get("vision_model", "")),
+    "vision_api_key": vision_helper.validate_vision_api_key(CFG.get("vision_api_key", "")),
 }
 
 
 def _get_security_state() -> tuple[str, list[str]]:
-    """Hot-reload security_profile (with timed L3 lease auto-fallback) & l2_allowlist."""
+    """Hot-reload security_profile (with timed L3 lease auto-fallback), l2_allowlist, writes_paused & vision cfg."""
     try:
         mt = CONFIG_PATH.stat().st_mtime
         if mt != _PROFILE_CACHE["mtime"]:
@@ -169,6 +246,13 @@ def _get_security_state() -> tuple[str, list[str]]:
             rmode = str(data.get("ui_remote_mode", "off")).strip().lower()
             _PROFILE_CACHE["ui_remote_mode"] = rmode if rmode in {"off", "observe", "control"} else "off"
             _PROFILE_CACHE["ui_remote_lease_until"] = float(data.get("ui_remote_lease_until", 0) or 0)
+            _PROFILE_CACHE["writes_paused"] = bool(data.get("writes_paused", False))
+            _PROFILE_CACHE["vision_provider"] = vision_helper.normalize_vision_provider(
+                data.get("vision_provider", vision_helper.DEFAULT_VISION_PROVIDER)
+            )
+            _PROFILE_CACHE["vision_base_url"] = vision_helper.validate_vision_base_url(data.get("vision_base_url", ""))
+            _PROFILE_CACHE["vision_model"] = vision_helper.validate_vision_model(data.get("vision_model", ""))
+            _PROFILE_CACHE["vision_api_key"] = vision_helper.validate_vision_api_key(data.get("vision_api_key", ""))
             _PROFILE_CACHE["mtime"] = mt
     except OSError:
         pass
@@ -181,13 +265,45 @@ def _get_security_state() -> tuple[str, list[str]]:
         # Lease expired: clear it once in config.json so UI/status stays accurate
         _PROFILE_CACHE["lease_until"] = 0.0
         try:
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if float(data.get("l3_lease_until", 0) or 0) > 0:
-                data["l3_lease_until"] = 0
-                CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            with _CONFIG_WRITE_LOCK:
+                data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if float(data.get("l3_lease_until", 0) or 0) > 0:
+                    data["l3_lease_until"] = 0
+                    CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    _PROFILE_CACHE["mtime"] = CONFIG_PATH.stat().st_mtime
         except Exception:
             pass
     return prof, list(_PROFILE_CACHE["l2_allowlist"])
+
+
+def _is_writes_paused() -> bool:
+    _get_security_state()
+    return bool(_PROFILE_CACHE.get("writes_paused", False))
+
+
+def _set_writes_paused(paused: bool) -> bool:
+    val = bool(paused)
+    with _CONFIG_WRITE_LOCK:
+        _PROFILE_CACHE["writes_paused"] = val
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.is_file() else {}
+            data["writes_paused"] = val
+            CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            _PROFILE_CACHE["mtime"] = CONFIG_PATH.stat().st_mtime
+        except Exception:
+            pass
+    _audit("writes_paused", f"paused={val}")
+    return val
+
+
+def _get_vision_cfg() -> dict[str, str]:
+    _get_security_state()
+    return {
+        "vision_provider": str(_PROFILE_CACHE.get("vision_provider", vision_helper.DEFAULT_VISION_PROVIDER)),
+        "vision_base_url": str(_PROFILE_CACHE.get("vision_base_url", "")),
+        "vision_model": str(_PROFILE_CACHE.get("vision_model", "")),
+        "vision_api_key": str(_PROFILE_CACHE.get("vision_api_key", "")),
+    }
 
 
 def _get_ui_remote_state() -> str:
@@ -303,9 +419,52 @@ def _is_under_root(target: Path, root: Path) -> bool:
 
 def _safe_path(user_path: str) -> Path:
     raw = (user_path or ".").strip()
+    if "\x00" in raw:
+        raise PermissionError("Path contains NUL byte")
+
+    # Reject NTFS Alternate Data Streams (e.g. foo.txt:hidden) & Windows trailing dot/space ambiguity
+    raw_norm = raw.replace("/", "\\")
+    raw_segments = [seg for seg in raw_norm.split("\\") if seg]
+    for idx, seg in enumerate(raw_segments):
+        if ":" in seg:
+            # Allow only a Windows drive prefix like "D:" as the first segment
+            if not (idx == 0 and len(seg) == 2 and seg[0].isalpha() and seg[1] == ":"):
+                raise PermissionError(f"NTFS alternate data stream / colon syntax forbidden: {seg}")
+        if seg not in (".", "..") and (seg.endswith(".") or seg.endswith(" ")):
+            raise PermissionError(f"Trailing dot or space in path segment forbidden: {seg!r}")
+        if seg.lower() in SENSITIVE_DIRS:
+            raise PermissionError(f"Access denied to sensitive directory: {seg}")
+
     p = Path(raw)
     if not p.is_absolute():
         p = DEFAULT_ROOT / p
+
+    # Check symlink/junction traversal strictly INSIDE allowed roots (never penalize mount/junction ancestors above root)
+    matched_root_raw: Path | None = None
+    try:
+        p_abs = Path(os.path.abspath(str(p)))
+        for root in ALLOWED_ROOTS:
+            if _is_under_root(p_abs, root):
+                matched_root_raw = root
+                break
+    except OSError:
+        matched_root_raw = None
+
+    if matched_root_raw is not None:
+        rel_parts = p_abs.relative_to(matched_root_raw).parts
+        cur = matched_root_raw
+        for part in rel_parts:
+            cur = cur / part
+            if part.lower() in SENSITIVE_DIRS:
+                raise PermissionError(f"Access denied to sensitive directory: {part}")
+            try:
+                if cur.is_symlink():
+                    link_target = cur.resolve()
+                    if not any(_is_under_root(link_target, r) for r in ALLOWED_ROOTS):
+                        raise PermissionError(f"Symlink/junction escapes allowed workspace roots: {part}")
+            except OSError:
+                pass
+
     resolved = p.resolve()
 
     if not any(_is_under_root(resolved, root) for root in ALLOWED_ROOTS):
@@ -314,7 +473,11 @@ def _safe_path(user_path: str) -> Path:
     if _is_under_root(resolved, BASE_DIR):
         raise PermissionError(f"Access denied to WinControl_MCP internal directory: {resolved}")
 
-    if resolved == CONFIG_PATH.resolve() or resolved.name.lower() in BLOCKED_FILENAMES:
+    for part in resolved.parts:
+        if part.lower() in SENSITIVE_DIRS:
+            raise PermissionError(f"Access denied to sensitive directory: {part}")
+
+    if resolved == CONFIG_PATH.resolve() or _is_sensitive_filename(resolved.name):
         raise PermissionError(f"Access denied to protected credential file: {resolved.name}")
 
     return resolved
@@ -342,9 +505,10 @@ def _clean_terminal_output(text: str) -> str:
 
 
 def _scrub_secrets(text: str) -> str:
-    """Redact common API/OAuth/private-key secrets before returning terminal output."""
+    """Redact common API/OAuth/private-key secrets before returning terminal or OCR output."""
     out = text
-    for literal in (BEARER_TOKEN, CF_TUNNEL_TOKEN):
+    v_key = str(_PROFILE_CACHE.get("vision_api_key", "") or "")
+    for literal in (BEARER_TOKEN, CF_TUNNEL_TOKEN, v_key):
         if literal and len(literal) >= 12 and literal in out:
             out = out.replace(literal, "[REDACTED]")
     for pat in SECRET_PATTERNS:
@@ -667,6 +831,8 @@ class TaskRecord:
     exit_code: int | None = None
     finished_at: float | None = None
     done_event: threading.Event = field(default_factory=threading.Event)
+    cond: threading.Condition = field(default_factory=threading.Condition)
+    bytes_written: int = 0
 
 
 _TASKS: dict[str, TaskRecord] = {}
@@ -727,6 +893,24 @@ def _prune_task_dict() -> None:
             _TASKS.pop(tid, None)
 
 
+def _kill_process_tree(pid: int, proc: subprocess.Popen[bytes] | None = None) -> None:
+    """Terminate a process and all its children on Windows with bounded wait."""
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception:
+        pass
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def _pump_task_output(rec: TaskRecord) -> None:
     try:
         assert rec.proc.stdout is not None
@@ -734,6 +918,9 @@ def _pump_task_output(rec: TaskRecord) -> None:
             for chunk in iter(lambda: rec.proc.stdout.read(4096), b""):
                 log_f.write(chunk)
                 log_f.flush()
+                with rec.cond:
+                    rec.bytes_written += len(chunk)
+                    rec.cond.notify_all()
     finally:
         rc = rec.proc.wait()
         if rec.cleanup_file is not None:
@@ -742,6 +929,8 @@ def _pump_task_output(rec: TaskRecord) -> None:
             rec.exit_code = rc
             rec.finished_at = time.time()
             rec.done_event.set()
+        with rec.cond:
+            rec.cond.notify_all()
         _prune_task_dict()
 
 
@@ -759,12 +948,64 @@ def _read_log_tail(log_path: Path, tail_lines: int = 50, max_chars: int = 6000) 
     return _truncate_output(body, max_chars)
 
 
+def _utf8_safe_split_len(buf: bytes) -> int:
+    """Trim trailing incomplete multi-byte UTF-8 sequence (at most 3 bytes) so byte cursors never split a char."""
+    n = len(buf)
+    if n == 0:
+        return 0
+    # Scan up to 3 trailing bytes to find a UTF-8 lead byte
+    for back in range(1, min(4, n) + 1):
+        b = buf[n - back]
+        if b < 0x80:
+            return n  # Ends on pure ASCII
+        if (b & 0xC0) == 0xC0:
+            # Lead byte found at n - back; compute expected sequence length
+            if (b & 0xE0) == 0xC0:
+                need = 2
+            elif (b & 0xF0) == 0xE0:
+                need = 3
+            elif (b & 0xF8) == 0xF0:
+                need = 4
+            else:
+                return n
+            return n if back >= need else (n - back)
+    return n
+
+
+def _read_log_chunk_from_offset(
+    log_path: Path,
+    offset: int,
+    *,
+    max_bytes: int = 16384,
+    max_chars: int = 6000,
+) -> tuple[str, int, int]:
+    """Read incremental cleaned output from raw file byte offset (strictly monotonic)."""
+    if not log_path.is_file():
+        return "", max(0, offset), 0
+    total = log_path.stat().st_size
+    start = max(0, min(int(offset), total))
+    if start >= total:
+        return "", start, total
+    with log_path.open("rb") as f:
+        f.seek(start)
+        chunk = f.read(max_bytes)
+    usable = _utf8_safe_split_len(chunk)
+    # If we are at EOF and still have trailing invalid bytes, consume them so cursor doesn't stall
+    if usable == 0 and start + len(chunk) >= total:
+        usable = len(chunk)
+    next_off = start + usable
+    decoded = chunk[:usable].decode("utf-8", errors="replace")
+    cleaned = _scrub_secrets(_clean_terminal_output(decoded))
+    return _truncate_output(cleaned, max_chars), next_off, total
+
+
 def _launch_managed_process(
     argv: list[str],
     work_dir: Path,
     label: str,
     wait_sec: int,
     cleanup_file: Path | None = None,
+    compact: bool = False,
 ) -> str:
     task_id = f"t_{uuid.uuid4().hex[:8]}"
     log_path = LOG_DIR / f"{task_id}.log"
@@ -802,12 +1043,22 @@ def _launch_managed_process(
 
     finished = rec.done_event.wait(timeout=wait_sec)
     if finished:
-        out = _read_log_tail(log_path, tail_lines=120, max_chars=6000)
+        if compact and log_path.is_file():
+            raw = log_path.read_bytes().decode("utf-8", errors="replace")
+            cleaned = _scrub_secrets(_clean_terminal_output(raw))
+            out = log_compactor.compact_command_output(
+                cleaned,
+                int(rec.exit_code or 0),
+                hint_cmd=label,
+                max_chars=4500,
+            )
+        else:
+            out = _read_log_tail(log_path, tail_lines=120, max_chars=6000)
         return f"status=finished exit_code={rec.exit_code} task_id={task_id}\n{out}"
 
     return (
         f"status=running task_id={task_id} pid={proc.pid} (exceeded {wait_sec}s sync wait; moved to background).\n"
-        f"Use win_task_status(task_id='{task_id}', action='status') to check progress/logs."
+        f"Use win_task_status(task_id='{task_id}', action='status', wait_sec=15, offset=0) for event-driven updates."
     )
 
 
@@ -815,15 +1066,14 @@ def _launch_managed_process(
 # FastMCP Server & Tools
 # ---------------------------------------------------------------------------
 INSTRUCTIONS = (
-    "Remote Windows workspace controller. Rules: "
+    "Remote Windows workspace controller (v0.2.15). Rules: "
     "1) Start with win_list(depth=1) to orient; "
     "2) For code/docs >100 lines, call win_outline first, then win_read(start_line, end_line); "
     "3) Batch multi-file reads with win_read_batch; "
-    "4) Use win_edit (supports single target or atomic multi-hunk `edits`) instead of rewriting whole files; "
-    "5) Prefer win_run_python for multi-line Python scripts instead of quoting inside PowerShell; "
-    "6) If win_exec/win_run_python returns status=running with a task_id, poll via win_task_status; "
-    "7) For desktop UI remote (win_ui_*), start with win_ui_inspect(mode='windows'|'tree') to save tokens; "
-    "only call win_ui_screen when UIA lacks controls or visual confirmation is needed, and pass coord_space='image'+capture_id (or 'norm1000') to win_ui_act."
+    "4) Use win_edit (supports atomic `edits`, inline `verify` + `rollback_on_fail`, auto checkpoints & EOL/BOM preservation); roll back via win_checkpoints; "
+    "5) Prefer win_run_python for multi-line Python scripts; pass compact=True to trim long test/build logs; "
+    "6) NEVER run pure sleep commands—poll background tasks with win_task_status(task_id=..., action='status', wait_sec=15, offset=0); "
+    "7) For desktop/ADB UI, prefer win_ui_inspect / win_adb(ui_tree) first; screenshots include offline OCR text & estimated clickable centers when enabled."
 )
 
 mcp = MCPServer(
@@ -858,7 +1108,7 @@ def win_list(
             cur = Path(root)
             rel_depth = len(cur.parts) - base_parts
 
-            dirs[:] = sorted([d for d in dirs if d not in IGNORE_DIRS and not d.startswith("~$")])
+            dirs[:] = sorted([d for d in dirs if d not in IGNORE_DIRS and d.lower() not in SENSITIVE_DIRS and not d.startswith("~$") and not (cur / d).is_symlink()])
             if rel_depth >= depth:
                 dirs[:] = []
 
@@ -904,7 +1154,7 @@ def win_list(
                     if fn.startswith("~$") or fn == ".DS_Store":
                         continue
                     fp = cur / fn
-                    if fp.resolve() == CONFIG_PATH.resolve() or fn.lower() in BLOCKED_FILENAMES:
+                    if fp.resolve() == CONFIG_PATH.resolve() or _is_sensitive_filename(fn):
                         continue
                     if pat_low and pat_low not in fn.lower():
                         continue
@@ -958,6 +1208,8 @@ def win_search(
                 cmd.extend(["--glob", glob.strip()])
             for ig in IGNORE_DIRS:
                 cmd.extend(["--glob", f"!{ig}/**"])
+            for sg in SENSITIVE_FILE_GLOBS:
+                cmd.extend(["--glob", f"!{sg}"])
             cmd.extend(["--glob", "!~$*", query, str(base)])
             res = subprocess.run(
                 cmd,
@@ -968,10 +1220,16 @@ def win_search(
                 timeout=20,
                 creationflags=CREATE_NO_WINDOW,
             )
-            out_lines = res.stdout.splitlines()[:max_results]
+            out_lines = res.stdout.splitlines()
             cleaned = []
             prefix = str(DEFAULT_ROOT)
             for ln in out_lines:
+                if len(cleaned) >= max_results:
+                    break
+                # Post-filter sensitive filenames in case of custom globs (Windows drive-letter safe)
+                m_fp = re.match(r"^((?:[A-Za-z]:)?[^:]+):\d+:", ln)
+                if m_fp and _is_sensitive_filename(Path(m_fp.group(1)).name):
+                    continue
                 if ln.lower().startswith(prefix.lower()):
                     ln = ln[len(prefix):].lstrip("\\/").replace("\\", "/")
                 ln = _scrub_secrets(ln)
@@ -984,16 +1242,17 @@ def win_search(
         glob_pat = glob.strip()
 
         for root, dirs, files in os.walk(base):
-            dirs[:] = [d for d in dirs if d not in IGNORE_DIRS and not d.startswith("~$")]
+            cur_r = Path(root)
+            dirs[:] = [d for d in dirs if d not in IGNORE_DIRS and d.lower() not in SENSITIVE_DIRS and not d.startswith("~$") and not (cur_r / d).is_symlink()]
             for fn in files:
                 if fn.startswith("~$"):
                     continue
                 if glob_pat and not fnmatch.fnmatch(fn, glob_pat):
                     continue
-                fp = Path(root) / fn
+                fp = cur_r / fn
                 if fp.suffix.lower() in BINARY_EXTS:
                     continue
-                if fp.resolve() == CONFIG_PATH.resolve() or fn.lower() in BLOCKED_FILENAMES:
+                if fp.resolve() == CONFIG_PATH.resolve() or _is_sensitive_filename(fn):
                     continue
                 try:
                     if fp.stat().st_size > 5 * 1024 * 1024:
@@ -1266,6 +1525,171 @@ def win_read_batch(items: list[dict[str, Any]]) -> str:
         return f"Error: {exc}"
 
 
+def _prepare_exec_plan(
+    cmd_str: str,
+    work_dir: Path,
+    *,
+    action_label: str = "win_exec",
+    approval_prefix: str = "",
+) -> tuple[bool, dict[str, Any] | str]:
+    """Validate security profile, writes_paused, dangerous patterns, and pure-sleep before execution.
+
+    Returns (True, plan_dict) or (False, blocked_message).
+    """
+    if _is_writes_paused():
+        _audit(f"{action_label}_BLOCKED", f"writes_paused cmd={cmd_str[:140]}")
+        return False, "Blocked (Emergency Write Pause): writes/exec are currently paused in WinControl tray."
+
+    for pat in DANGEROUS_CMD_PATTERNS:
+        if pat.search(cmd_str):
+            _audit(f"{action_label}_BLOCKED", cmd_str[:300])
+            return False, "Blocked: potentially destructive or obfuscated system command detected."
+
+    if log_compactor.is_pure_sleep_command(cmd_str):
+        _audit(f"{action_label}_BLOCKED", f"sleep_rejected cmd={cmd_str[:120]}")
+        return False, (
+            "Blocked (sleep_rejected): Do not waste a shell call sleeping. "
+            "Use win_task_status(task_id='...', action='status', wait_sec=15, offset=0) "
+            "to wait event-driven for a background task."
+        )
+
+    prof, allowlist = _get_security_state()
+
+    def _build_ps_plan() -> dict[str, Any]:
+        wrapped = (
+            "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"{cmd_str}"
+        )
+        return {
+            "mode": "argv",
+            "argv": ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapped],
+        }
+
+    if prof in {"L0", "L1"}:
+        if prof == "L1":
+            ro_argvs = _try_readonly_auto_exec(cmd_str)
+            if ro_argvs is not None:
+                return True, {"mode": "readonly_chain", "argvs": ro_argvs, "auto_ro_profile": "L1"}
+        detail = f"{approval_prefix}[{_rel_display(work_dir)}] {cmd_str}"
+        ok, msg = _request_desktop_approval(action_label, detail)
+        if not ok:
+            _audit(f"{action_label}_BLOCKED", f"profile={prof} ({msg}) cmd={cmd_str[:120]}")
+            return False, f"Blocked (profile {prof}): {msg}"
+        return True, _build_ps_plan()
+
+    if prof == "L2":
+        ro_argvs = _try_readonly_auto_exec(cmd_str)
+        if ro_argvs is not None:
+            return True, {"mode": "readonly_chain", "argvs": ro_argvs, "auto_ro_profile": "L2"}
+        need_approval = False
+        reason = ""
+        if SHELL_META_RE.search(cmd_str):
+            need_approval = True
+            reason = "shell chaining/redirection"
+        else:
+            tokens = shlex.split(cmd_str, posix=False)
+            if not tokens:
+                return False, "Error: invalid command"
+            clean_argv = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t for t in tokens]
+            exe_name = Path(clean_argv[0]).stem.lower()
+            if exe_name not in allowlist:
+                need_approval = True
+                reason = f"'{exe_name}' not in L2 allowlist"
+            else:
+                unsafe_reason = _l2_unsafe_arg_reason(exe_name, clean_argv[1:])
+                if unsafe_reason:
+                    need_approval = True
+                    reason = unsafe_reason
+                else:
+                    if exe_name == "rg" and RG_PATH:
+                        clean_argv[0] = RG_PATH
+                    elif exe_name == "adb":
+                        adb_exe = adb_bridge.resolve_adb_exe(_load_config())
+                        if adb_exe:
+                            clean_argv[0] = adb_exe
+                    return True, {"mode": "argv", "argv": clean_argv}
+        if need_approval:
+            detail = f"{approval_prefix}[{reason}] {cmd_str}"
+            ok, msg = _request_desktop_approval(action_label, detail)
+            if not ok:
+                _audit(f"{action_label}_BLOCKED", f"profile=L2 ({reason}: {msg}) cmd={cmd_str[:160]}")
+                return False, f"Blocked (profile L2, {reason}): {msg}"
+            return True, _build_ps_plan()
+
+    return True, _build_ps_plan()
+
+
+def _run_verify_sync(
+    plan: dict[str, Any],
+    work_dir: Path,
+    cmd_str: str,
+    timeout_sec: int,
+    compact: bool,
+) -> tuple[bool, int, str]:
+    """Run inline verify command synchronously with process-tree cleanup on timeout."""
+    t_sec = max(5, min(int(timeout_sec), 45))
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    if plan.get("mode") == "readonly_chain":
+        argvs: list[list[str]] = plan["argvs"]
+        chunks: list[str] = []
+        last_rc = 0
+        for argv in argvs:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(work_dir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            try:
+                raw_out, _ = proc.communicate(timeout=t_sec)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(proc.pid, proc)
+                try:
+                    raw_out, _ = proc.communicate(timeout=2)
+                except Exception:
+                    raw_out = b""
+                cleaned = _scrub_secrets(_clean_terminal_output((raw_out or b"").decode("utf-8", errors="replace")))
+                return False, -1, f"verify timed out after {t_sec}s\n{cleaned[:1500]}"
+            last_rc = int(proc.returncode or 0)
+            chunks.append((raw_out or b"").decode("utf-8", errors="replace"))
+            if last_rc != 0:
+                break
+        cleaned = _scrub_secrets(_clean_terminal_output("\n".join(chunks)))
+    else:
+        proc = subprocess.Popen(
+            plan["argv"],
+            cwd=str(work_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        try:
+            raw_out, _ = proc.communicate(timeout=t_sec)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc.pid, proc)
+            try:
+                raw_out, _ = proc.communicate(timeout=2)
+            except Exception:
+                raw_out = b""
+            time.sleep(0.15)  # Allow Windows file handles from killed child tree to release before rollback
+            cleaned = _scrub_secrets(_clean_terminal_output((raw_out or b"").decode("utf-8", errors="replace")))
+            return False, -1, f"verify timed out after {t_sec}s (process tree terminated)\n{cleaned[:1500]}"
+        last_rc = int(proc.returncode or 0)
+        cleaned = _scrub_secrets(_clean_terminal_output((raw_out or b"").decode("utf-8", errors="replace")))
+
+    if compact:
+        out_txt = log_compactor.compact_command_output(cleaned, last_rc, hint_cmd=cmd_str, max_chars=3600)
+    else:
+        out_txt = _truncate_output(cleaned, 4500)
+    return (last_rc == 0), last_rc, out_txt
+
+
 @mcp.tool(annotations=WRITE_OP)
 def win_edit(
     path: str,
@@ -1273,64 +1697,155 @@ def win_edit(
     replacement: str = "",
     replace_all: bool = False,
     edits: list[dict[str, str]] | None = None,
+    verify: str = "",
+    verify_cwd: str = "",
+    verify_timeout_sec: int = 25,
+    rollback_on_fail: bool = False,
+    compact: bool = True,
 ) -> str:
-    """Exact text replacement: pass single (target, replacement) or atomic multi-hunk `edits` list."""
+    """Exact text replacement (single or atomic multi-hunk `edits`) with auto checkpoint, EOL/BOM preservation, fuzzy mismatch hints, and optional inline `verify` + `rollback_on_fail`."""
     try:
-        prof, _ = _get_security_state()
-        if prof == "L0":
-            ok, msg = _request_desktop_approval("win_edit", f"Edit file: {path}")
-            if not ok:
-                _audit("win_edit_BLOCKED", f"profile=L0 path={path} ({msg})")
-                return f"Blocked (profile L0): {msg}"
+        if _is_writes_paused():
+            _audit("win_edit_BLOCKED", f"writes_paused path={path}")
+            return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
+
         fp = _safe_path(path)
         if not fp.is_file():
             return f"File not found: {path}"
 
-        text = fp.read_bytes().decode("utf-8")
+        raw_bytes = fp.read_bytes()
+        text, has_bom, dominant_eol = checkpoints.detect_bom_and_eol(raw_bytes)
 
+        # 1. Validate matches BEFORE touching disk or asking approval
         if edits:
-            # Validate all hunks first so multi-edit is atomic
             errors: list[str] = []
+            resolved_hunks: list[tuple[str, str]] = []
             for idx, h in enumerate(edits, 1):
-                t = str(h.get("target", ""))
-                if not t:
+                t_raw = str(h.get("target", ""))
+                r_raw = str(h.get("replacement", ""))
+                if not t_raw:
                     errors.append(f"hunk #{idx}: empty target")
                     continue
-                cnt = text.count(t)
+                t_eff, r_eff = checkpoints.adapt_patch_eol(text, t_raw, r_raw, dominant_eol)
+                cnt = text.count(t_eff)
                 if cnt == 0:
-                    errors.append(f"hunk #{idx}: target not found")
+                    hint = log_compactor.find_closest_patch_hint(text, t_raw)
+                    errors.append(f"hunk #{idx}: target not found{hint}")
                 elif cnt > 1:
                     errors.append(f"hunk #{idx}: target matched {cnt} times (ambiguous)")
+                else:
+                    resolved_hunks.append((t_eff, r_eff))
             if errors:
                 return f"Atomic edit aborted (0 changes applied): {'; '.join(errors)}"
             new_text = text
-            for h in edits:
-                new_text = new_text.replace(str(h["target"]), str(h.get("replacement", "")), 1)
-            fp.write_bytes(new_text.encode("utf-8"))
-            _audit("win_edit", f"path={_rel_display(fp)} atomic_hunks={len(edits)}")
-            return f"Edited {_rel_display(fp)} ({len(edits)} atomic hunk(s) applied)."
+            for t_eff, r_eff in resolved_hunks:
+                new_text = new_text.replace(t_eff, r_eff, 1)
+            summary_ops = f"{len(resolved_hunks)} atomic hunk(s)"
+        else:
+            if not target:
+                return "Error: provide either (target, replacement) or edits list"
+            t_eff, r_eff = checkpoints.adapt_patch_eol(text, target, replacement, dominant_eol)
+            count = text.count(t_eff)
+            if count == 0:
+                hint = log_compactor.find_closest_patch_hint(text, target)
+                return f"Edit failed: target text not found in {_rel_display(fp)}{hint}"
+            if count > 1 and not replace_all:
+                return f"Edit failed: target matched {count} times; provide more context or set replace_all=True"
+            new_text = text.replace(t_eff, r_eff) if replace_all else text.replace(t_eff, r_eff, 1)
+            summary_ops = f"{count if replace_all else 1} replacement(s)"
 
-        if not target:
-            return "Error: provide either (target, replacement) or edits list"
+        # 2. Pre-flight verify validation + single combined approval BEFORE mutating disk
+        verify_cmd = (verify or "").strip()
+        verify_plan: dict[str, Any] | None = None
+        verify_dir: Path = DEFAULT_ROOT
+        prof, _ = _get_security_state()
 
-        count = text.count(target)
-        if count == 0:
-            return f"Edit failed: target text not found in {_rel_display(fp)}"
-        if count > 1 and not replace_all:
-            return f"Edit failed: target matched {count} times; provide more context or set replace_all=True"
+        if verify_cmd:
+            v_cwd_str = (verify_cwd or "").strip()
+            verify_dir = _safe_path(v_cwd_str) if v_cwd_str else fp.parent
+            if not verify_dir.is_dir():
+                return f"Edit aborted (0 changes applied): verify_cwd not found: {verify_cwd}"
+            ok_plan, plan_or_msg = _prepare_exec_plan(
+                verify_cmd,
+                verify_dir,
+                action_label="win_edit+verify",
+                approval_prefix=f"Edit {_rel_display(fp)} + verify: ",
+            )
+            if not ok_plan:
+                return f"Edit aborted before write (0 changes applied): {plan_or_msg}"
+            assert isinstance(plan_or_msg, dict)
+            verify_plan = plan_or_msg
+        elif prof == "L0":
+            ok, msg = _request_desktop_approval("win_edit", f"Edit file: {_rel_display(fp)}")
+            if not ok:
+                _audit("win_edit_BLOCKED", f"profile=L0 path={path} ({msg})")
+                return f"Blocked (profile L0): {msg}"
 
-        new_text = text.replace(target, replacement) if replace_all else text.replace(target, replacement, 1)
-        fp.write_bytes(new_text.encode("utf-8"))
-        _audit("win_edit", f"path={_rel_display(fp)} replacements={count if replace_all else 1}")
-        return f"Edited {_rel_display(fp)} ({count if replace_all else 1} replacement(s) applied)."
+        # 3. Pre-mutation checkpoint (fail-closed if rollback_on_fail=True)
+        cp_id = ""
+        cp_note = ""
+        try:
+            cp_id, cp_note = CHECKPOINT_STORE.create_checkpoint(
+                fp,
+                display_path=_rel_display(fp),
+                action="win_edit",
+                client=_current_client_label(),
+            )
+        except Exception as cp_exc:
+            cp_note = f"checkpoint_error: {cp_exc}"
+            logger.warning("Checkpoint creation failed for %s: %s", _rel_display(fp), cp_exc)
+
+        if rollback_on_fail and verify_cmd and not cp_id:
+            return f"Edit aborted (0 changes applied): rollback_on_fail=True requires a valid checkpoint ({cp_note or 'unavailable'})."
+
+        # 4. Atomic write preserving BOM and untouched EOLs
+        out_bytes = checkpoints.encode_preserving_bom(new_text, has_bom)
+        checkpoints._atomic_write_bytes(fp, out_bytes, retries=3)
+        if cp_id:
+            try:
+                CHECKPOINT_STORE.finalize_checkpoint(cp_id, fp)
+            except Exception as exc:
+                logger.warning("Checkpoint finalize failed for %s: %s", cp_id, exc)
+
+        _audit("win_edit", f"path={_rel_display(fp)} ops={summary_ops} cp={cp_id or '-'}")
+        cp_tag = f" checkpoint_id={cp_id}" if cp_id else (f" ({cp_note})" if cp_note else "")
+
+        if not verify_cmd or verify_plan is None:
+            return f"Edited {_rel_display(fp)} ({summary_ops} applied).{cp_tag}"
+
+        # 5. Inline verify + optional atomic rollback of the edited target file
+        v_ok, v_rc, v_out = _run_verify_sync(verify_plan, verify_dir, verify_cmd, verify_timeout_sec, compact)
+        _audit("win_edit_verify", f"path={_rel_display(fp)} rc={v_rc} rollback_on_fail={rollback_on_fail}")
+        if v_ok:
+            return (
+                f"Edited {_rel_display(fp)} ({summary_ops} applied).{cp_tag}\n"
+                f"verify=PASSED (exit_code=0)\n{v_out}"
+            )
+
+        rb_line = "rolled_back=False"
+        if rollback_on_fail and cp_id:
+            rb_res = CHECKPOINT_STORE.restore_checkpoint(cp_id, _safe_path, force=False)
+            if rb_res.get("ok"):
+                rb_line = f"rolled_back=True ({rb_res.get('message', '')}; note: only target file was rolled back)"
+            else:
+                rb_line = f"rolled_back=FAILED ({rb_res.get('error', 'unknown error')})"
+
+        return (
+            f"Error: Edited {_rel_display(fp)} ({summary_ops}) but verify FAILED (exit_code={v_rc}).{cp_tag}\n"
+            f"{rb_line}\n{v_out}"
+        )
     except Exception as exc:
         return f"Error: {exc}"
 
 
 @mcp.tool(annotations=WRITE_OP)
 def win_write(path: str, content: str, overwrite: bool = False, append: bool = False) -> str:
-    """Create, overwrite (overwrite=True), or append (append=True) a UTF-8 file."""
+    """Create, overwrite (overwrite=True), or append (append=True) a UTF-8 file (auto checkpoint + EOL/BOM preservation on overwrite)."""
     try:
+        if _is_writes_paused():
+            _audit("win_write_BLOCKED", f"writes_paused path={path}")
+            return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
+
         prof, _ = _get_security_state()
         if prof == "L0":
             ok, msg = _request_desktop_approval("win_write", f"Write file: {path}")
@@ -1342,101 +1857,150 @@ def win_write(path: str, content: str, overwrite: bool = False, append: bool = F
         if existed and not overwrite and not append:
             return f"Refused: {_rel_display(fp)} already exists. Pass overwrite=True or append=True."
         fp.parent.mkdir(parents=True, exist_ok=True)
+
+        has_bom = False
+        dominant_eol = "\n"
+        if existed and fp.is_file():
+            try:
+                _, has_bom, dominant_eol = checkpoints.detect_bom_and_eol(fp.read_bytes())
+            except Exception:
+                has_bom = False
+                dominant_eol = "\n"
+
+        cp_id = ""
+        cp_note = ""
+        try:
+            cp_id, cp_note = CHECKPOINT_STORE.create_checkpoint(
+                fp,
+                display_path=_rel_display(fp),
+                action="win_write",
+                client=_current_client_label(),
+            )
+        except Exception as cp_exc:
+            cp_note = f"checkpoint_error: {cp_exc}"
+            logger.warning("Checkpoint creation failed for %s: %s", _rel_display(fp), cp_exc)
+
         if append:
             with fp.open("a", encoding="utf-8", newline="\n") as f:
                 f.write(content)
             mode = "appended"
         else:
-            fp.write_text(content, encoding="utf-8", newline="\n")
+            body_txt = content
+            if existed and dominant_eol == "\r\n" and "\r\n" not in body_txt and "\n" in body_txt:
+                body_txt = body_txt.replace("\n", "\r\n")
+            checkpoints._atomic_write_bytes(fp, checkpoints.encode_preserving_bom(body_txt, has_bom), retries=3)
             mode = "overwritten" if existed else "created"
-        _audit("win_write", f"path={_rel_display(fp)} mode={mode} bytes={len(content.encode('utf-8'))}")
-        return f"File {mode}: {_rel_display(fp)} ({len(content)} chars)."
+
+        if cp_id:
+            try:
+                CHECKPOINT_STORE.finalize_checkpoint(cp_id, fp)
+            except Exception as exc:
+                logger.warning("Checkpoint finalize failed for %s: %s", cp_id, exc)
+
+        _audit("win_write", f"path={_rel_display(fp)} mode={mode} bytes={len(content.encode('utf-8'))} cp={cp_id or '-'}")
+        cp_tag = f" checkpoint_id={cp_id}" if cp_id else (f" ({cp_note})" if cp_note else "")
+        return f"File {mode}: {_rel_display(fp)} ({len(content)} chars).{cp_tag}"
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=WRITE_OP)
+def win_checkpoints(
+    action: str = "list",
+    checkpoint_id: str = "",
+    path: str = "",
+    limit: int = 20,
+    force: bool = False,
+) -> str:
+    """Inspect or restore automatic pre-mutation file checkpoints: action='list'|'diff'|'restore'."""
+    try:
+        act = (action or "list").strip().lower()
+        if act == "list":
+            rows = CHECKPOINT_STORE.list_checkpoints(path_filter=path, limit=limit)
+            if not rows:
+                return "No file checkpoints recorded yet."
+            lines = [f"File checkpoints ({len(rows)}):"]
+            for r in rows:
+                ts = datetime.datetime.fromtimestamp(r["created_at"]).strftime("%m-%d %H:%M:%S")
+                kind = "edit" if r["existed"] else "new_file"
+                cli = f" by={r['client']}" if r["client"] else ""
+                lines.append(
+                    f"{r['id']} | {ts} | {r['action']}({kind}) | {r['display_path']} "
+                    f"({r['before_size']}B->{r['after_size']}B){cli}"
+                )
+            return "\n".join(lines)
+
+        if act == "diff":
+            if not checkpoint_id.strip():
+                return "Error: checkpoint_id is required for action='diff'"
+            res = CHECKPOINT_STORE.diff_checkpoint(checkpoint_id.strip(), _safe_path)
+            if not res.get("ok"):
+                return f"Error: {res.get('error', 'diff failed')}"
+            return str(res["diff"])
+
+        if act == "restore":
+            if _is_writes_paused():
+                _audit("win_checkpoints_BLOCKED", f"writes_paused cp={checkpoint_id}")
+                return "Blocked (Emergency Write Pause): writes/restore are currently paused in WinControl tray."
+            if not checkpoint_id.strip():
+                return "Error: checkpoint_id is required for action='restore'"
+            prof, _ = _get_security_state()
+            if prof == "L0":
+                ok, msg = _request_desktop_approval("win_checkpoints", f"Restore checkpoint {checkpoint_id.strip()}")
+                if not ok:
+                    _audit("win_checkpoints_BLOCKED", f"profile=L0 cp={checkpoint_id} ({msg})")
+                    return f"Blocked (profile L0): {msg}"
+            res = CHECKPOINT_STORE.restore_checkpoint(checkpoint_id.strip(), _safe_path, force=force)
+            if not res.get("ok"):
+                return f"Error: {res.get('error', 'restore failed')}"
+            _audit("win_checkpoints_restore", f"cp={checkpoint_id.strip()} path={res.get('display_path', '')} force={force}")
+            return str(res["message"])
+
+        return f"Error: unknown action '{action}'. Use 'list', 'diff', or 'restore'."
     except Exception as exc:
         return f"Error: {exc}"
 
 
 @mcp.tool(annotations=EXEC_OP)
-def win_exec(command: str, cwd: str = ".", timeout_sec: int = 20) -> str:
-    """Run a command (UTF-8, ANSI-cleaned, secret-scrubbed). Respects L0-L3 security profile."""
+def win_exec(command: str, cwd: str = ".", timeout_sec: int = 20, compact: bool = False) -> str:
+    """Run a command (UTF-8, ANSI-cleaned, secret-scrubbed, optional compact=True). Respects L0-L3 & writes_paused."""
     try:
-        prof, allowlist = _get_security_state()
         cmd_str = (command or "").strip()
         if not cmd_str:
             return "Error: command cannot be empty"
-        for pat in DANGEROUS_CMD_PATTERNS:
-            if pat.search(cmd_str):
-                _audit("win_exec_BLOCKED", cmd_str[:300])
-                return "Blocked: potentially destructive or obfuscated system command detected."
-
         work_dir = _safe_path(cwd)
         if not work_dir.is_dir():
             return f"Working directory not found: {cwd}"
 
         wait_sec = max(1, min(int(timeout_sec), MAX_SYNC_TIMEOUT))
+        ok_plan, plan_or_msg = _prepare_exec_plan(cmd_str, work_dir, action_label="win_exec")
+        if not ok_plan:
+            return str(plan_or_msg)
+        assert isinstance(plan_or_msg, dict)
 
-        if prof in {"L0", "L1"}:
-            if prof == "L1":
-                ro_argvs = _try_readonly_auto_exec(cmd_str)
-                if ro_argvs is not None:
-                    _audit("win_exec_auto_ro", f"profile=L1 cmd={cmd_str[:160]}")
-                    return _run_readonly_chain(ro_argvs, work_dir, cmd_str, wait_sec)
-            ok, msg = _request_desktop_approval("win_exec", f"[{_rel_display(work_dir)}] {cmd_str}")
-            if not ok:
-                _audit("win_exec_BLOCKED", f"profile={prof} ({msg}) cmd={cmd_str[:120]}")
-                return f"Blocked (profile {prof}): {msg}"
-            # Approved once by user -> run as requested
-        elif prof == "L2":
-            ro_argvs = _try_readonly_auto_exec(cmd_str)
-            if ro_argvs is not None:
-                _audit("win_exec_auto_ro", f"profile=L2 cmd={cmd_str[:160]}")
-                return _run_readonly_chain(ro_argvs, work_dir, cmd_str, wait_sec)
-            need_approval = False
-            reason = ""
-            if SHELL_META_RE.search(cmd_str):
-                need_approval = True
-                reason = "shell chaining/redirection"
-            else:
-                tokens = shlex.split(cmd_str, posix=False)
-                if not tokens:
-                    return "Error: invalid command"
-                clean_argv = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"') else t for t in tokens]
-                exe_name = Path(clean_argv[0]).stem.lower()
-                if exe_name not in allowlist:
-                    need_approval = True
-                    reason = f"'{exe_name}' not in L2 allowlist"
-                else:
-                    unsafe_reason = _l2_unsafe_arg_reason(exe_name, clean_argv[1:])
-                    if unsafe_reason:
-                        need_approval = True
-                        reason = unsafe_reason
-                    else:
-                        if exe_name == "rg" and RG_PATH:
-                            clean_argv[0] = RG_PATH
-                        elif exe_name == "adb":
-                            adb_exe = adb_bridge.resolve_adb_exe(_load_config())
-                            if adb_exe:
-                                clean_argv[0] = adb_exe
-                        return _launch_managed_process(clean_argv, work_dir, cmd_str, wait_sec)
-            if need_approval:
-                ok, msg = _request_desktop_approval("win_exec", f"[{reason}] {cmd_str}")
-                if not ok:
-                    _audit("win_exec_BLOCKED", f"profile=L2 ({reason}: {msg}) cmd={cmd_str[:160]}")
-                    return f"Blocked (profile L2, {reason}): {msg}"
+        if plan_or_msg.get("mode") == "readonly_chain":
+            _audit("win_exec_auto_ro", f"profile={plan_or_msg.get('auto_ro_profile', 'L1')} cmd={cmd_str[:160]}")
+            out = _run_readonly_chain(plan_or_msg["argvs"], work_dir, cmd_str, wait_sec)
+            if compact:
+                rc_m = re.search(r"exit_code=(-?\d+)", out.splitlines()[0] if out else "")
+                rc_val = int(rc_m.group(1)) if rc_m else 0
+                hdr, _, body = out.partition("\n")
+                return f"{hdr}\n{log_compactor.compact_command_output(body, rc_val, hint_cmd=cmd_str)}"
+            return out
 
-        wrapped = (
-            "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            f"{cmd_str}"
-        )
-        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", wrapped]
-        return _launch_managed_process(argv, work_dir, cmd_str, wait_sec)
+        return _launch_managed_process(plan_or_msg["argv"], work_dir, cmd_str, wait_sec, compact=compact)
     except Exception as exc:
         return f"Error: {exc}"
 
 
 @mcp.tool(annotations=EXEC_OP)
-def win_run_python(code: str, cwd: str = ".", timeout_sec: int = 20) -> str:
+def win_run_python(code: str, cwd: str = ".", timeout_sec: int = 20, compact: bool = False) -> str:
     """Execute a multi-line Python 3 script cleanly (avoids PowerShell quoting issues; auto-backgrounds on timeout)."""
     try:
+        if _is_writes_paused():
+            _audit("win_run_python_BLOCKED", "writes_paused")
+            return "Blocked (Emergency Write Pause): writes/exec are currently paused in WinControl tray."
+
         prof, _ = _get_security_state()
         src = (code or "").strip()
         if not src:
@@ -1455,14 +2019,28 @@ def win_run_python(code: str, cwd: str = ".", timeout_sec: int = 20) -> str:
         tmp_script.write_text(src + "\n", encoding="utf-8", newline="\n")
         py_bin = shutil.which("py") or sys.executable
         argv = [py_bin, "-3", str(tmp_script)] if Path(py_bin).name.lower().startswith("py.") or Path(py_bin).name.lower() == "py" else [py_bin, str(tmp_script)]
-        return _launch_managed_process(argv, work_dir, f"python:{tmp_script.name}", wait_sec, cleanup_file=tmp_script)
+        return _launch_managed_process(
+            argv,
+            work_dir,
+            f"python:{tmp_script.name}",
+            wait_sec,
+            cleanup_file=tmp_script,
+            compact=compact,
+        )
     except Exception as exc:
         return f"Error: {exc}"
 
 
 @mcp.tool(annotations=READ_ONLY)
-def win_task_status(task_id: str = "", action: str = "list", tail_lines: int = 50) -> str:
-    """Manage background tasks launched by win_exec/win_run_python: action='list'|'status'|'kill'."""
+def win_task_status(
+    task_id: str = "",
+    action: str = "list",
+    tail_lines: int = 50,
+    wait_sec: int = 0,
+    offset: int = -1,
+    compact: bool = False,
+) -> str:
+    """Manage background tasks: action='list'|'status'|'kill'. Supports event-driven wait_sec (0-20) and monotonic byte offset (>=0)."""
     try:
         act = action.strip().lower()
         tail_lines = max(5, min(int(tail_lines), 200))
@@ -1483,22 +2061,60 @@ def win_task_status(task_id: str = "", action: str = "list", tail_lines: int = 5
                 return f"Task not found: {task_id}"
 
         if act == "kill":
+            if _is_writes_paused():
+                _audit("win_task_kill_BLOCKED", f"writes_paused task={rec.task_id}")
+                return "Blocked (Emergency Write Pause): task termination is paused in WinControl tray."
             prof, _ = _get_security_state()
             if prof in {"L0", "L1"}:
                 return f"Blocked: security profile {prof} prohibits killing processes."
             if rec.exit_code is None:
-                subprocess.run(
-                    ["taskkill", "/PID", str(rec.pid), "/T", "/F"],
-                    capture_output=True,
-                    creationflags=CREATE_NO_WINDOW,
-                )
+                _kill_process_tree(rec.pid, rec.proc)
                 _audit("win_task_kill", f"task={rec.task_id} pid={rec.pid}")
                 return f"Kill signal sent to task {rec.task_id} (PID {rec.pid})."
             return f"Task {rec.task_id} already exited with code {rec.exit_code}."
 
+        # Event-driven wait (0..20s) for running tasks: wakes immediately on exit or (with offset>=0) new bytes
+        w_sec = max(0, min(int(wait_sec), 20))
+        use_offset = int(offset) >= 0
+        if w_sec > 0 and rec.exit_code is None:
+            deadline = time.monotonic() + float(w_sec)
+            with rec.cond:
+                while rec.exit_code is None:
+                    if use_offset and rec.bytes_written > int(offset):
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    rec.cond.wait(timeout=rem)
+
         elapsed = int((rec.finished_at or time.time()) - rec.started_at)
         state = "running" if rec.exit_code is None else f"finished (exit_code={rec.exit_code})"
-        tail = _read_log_tail(rec.log_path, tail_lines=tail_lines, max_chars=6000)
+
+        if use_offset:
+            chunk_txt, next_off, total_bytes = _read_log_chunk_from_offset(rec.log_path, int(offset))
+            if compact and rec.exit_code is not None and chunk_txt:
+                chunk_txt = log_compactor.compact_command_output(
+                    chunk_txt,
+                    int(rec.exit_code),
+                    hint_cmd=rec.command,
+                    max_chars=4500,
+                )
+            return (
+                f"task_id={rec.task_id} | state={state} | elapsed={elapsed}s | pid={rec.pid} | "
+                f"offset={int(offset)} next_offset={next_off} total_bytes={total_bytes}\n{chunk_txt}"
+            )
+
+        if compact and rec.exit_code is not None and rec.log_path.is_file():
+            raw = rec.log_path.read_bytes().decode("utf-8", errors="replace")
+            cleaned = _scrub_secrets(_clean_terminal_output(raw))
+            tail = log_compactor.compact_command_output(
+                cleaned,
+                int(rec.exit_code),
+                hint_cmd=rec.command,
+                max_chars=4500,
+            )
+        else:
+            tail = _read_log_tail(rec.log_path, tail_lines=tail_lines, max_chars=6000)
         return f"task_id={rec.task_id} | state={state} | elapsed={elapsed}s | pid={rec.pid}\n{tail}"
     except Exception as exc:
         return f"Error: {exc}"
@@ -1593,8 +2209,10 @@ def win_ui_screen(
     fmt: str = "jpeg",
     save_path: str = "",
     capture_mode: str = "auto",
+    ocr: bool | None = None,
+    vision_question: str = "",
 ) -> list[TextContent | ImageContent]:
-    """On-demand compressed desktop/window screenshot (auto PrintWindow/screen). Returns metadata + ImageContent."""
+    """On-demand compressed desktop/window screenshot (auto PrintWindow/screen). Returns metadata, optional OCR/Vision text with clickable image centers, + ImageContent."""
     try:
         ui_state = _get_ui_remote_state()
         if ui_state == "off":
@@ -1612,6 +2230,22 @@ def win_ui_screen(
         )
         if save_fp is not None:
             meta += f"\nsaved_to={_rel_display(save_fp)}"
+        img_bytes = base64.b64decode(b64)
+        extra_txt = vision_helper.analyze_image_bytes(
+            img_bytes,
+            mime,
+            _get_vision_cfg(),
+            LOG_DIR,
+            ocr_override=ocr,
+            question=vision_question,
+            include_coords=True,
+            coord_space_label="image",
+            scale_x=1.0,
+            scale_y=1.0,
+            scrub_fn=_scrub_secrets,
+        )
+        if extra_txt:
+            meta += extra_txt
         return [
             TextContent(type="text", text=meta),
             ImageContent(type="image", data=b64, mimeType=mime),
@@ -1639,6 +2273,9 @@ def win_ui_act(
 ) -> str:
     """Execute desktop UI action (UIA background-first in auto/background mode): focus|click|double_click|right_click|move|scroll|type|set_value|uia_invoke|hotkey."""
     try:
+        if _is_writes_paused():
+            _audit("win_ui_act_BLOCKED", f"writes_paused action={action}")
+            return "Blocked (Emergency Write Pause): desktop UI actions are paused in WinControl tray."
         prof, _ = _get_security_state()
         if prof == "L0":
             return "Blocked (profile L0): read-only mode forbids UI input."
@@ -1703,8 +2340,10 @@ def win_read_image(
     quality: int = 75,
     fmt: str = "jpeg",
     crop: str = "",
+    ocr: bool | None = None,
+    vision_question: str = "",
 ) -> list[TextContent | ImageContent]:
-    """Read a workspace image (.png/.jpg/.webp/.bmp) with optional pixel crop='x1,y1,x2,y2' and compression."""
+    """Read a workspace image (.png/.jpg/.webp/.bmp) with optional crop, compression, and offline OCR / Vision text fallback."""
     try:
         fp = _safe_path(path)
         if not fp.is_file():
@@ -1750,6 +2389,18 @@ def win_read_image(
         b64 = base64.b64encode(raw_bytes).decode("ascii")
         _audit("win_read_image", f"path={_rel_display(fp)} crop={crop_s!r} out=[{out_w},{out_h}]")
         meta = f"path={_rel_display(fp)} orig=[{orig_w},{orig_h}] image_size=[{out_w},{out_h}] format={mime} bytes={len(raw_bytes)}"
+        extra_txt = vision_helper.analyze_image_bytes(
+            raw_bytes,
+            mime,
+            _get_vision_cfg(),
+            LOG_DIR,
+            ocr_override=ocr,
+            question=vision_question,
+            include_coords=False,
+            scrub_fn=_scrub_secrets,
+        )
+        if extra_txt:
+            meta += extra_txt
         return [
             TextContent(type="text", text=meta),
             ImageContent(type="image", data=b64, mimeType=mime),
@@ -1768,8 +2419,10 @@ def win_adb(
     max_width: int = 1080,
     quality: int = 75,
     timeout_sec: int = 20,
+    ocr: bool | None = None,
+    vision_question: str = "",
 ) -> list[TextContent | ImageContent]:
-    """Android ADB bridge. Read-only: devices|logcat|dumpsys|getprop|ui_tree|screen. Controlled: tap|swipe|keyevent|text|pull|push|install|shell."""
+    """Android ADB bridge. Read-only: devices|logcat|dumpsys|getprop|ui_tree|screen (with OCR/Vision coordinates). Controlled: tap|swipe|keyevent|text|pull|push|install|shell."""
     try:
         cfg = _load_config()
         adb_exe = adb_bridge.resolve_adb_exe(cfg)
@@ -1782,6 +2435,9 @@ def win_adb(
 
         prof, allowlist = _get_security_state()
         if act in adb_bridge.WRITE_ACTIONS:
+            if _is_writes_paused():
+                _audit("win_adb_BLOCKED", f"writes_paused action={act}")
+                return [TextContent(type="text", text="Blocked (Emergency Write Pause): ADB device control/transfer is paused in WinControl tray.")]
             if prof == "L0":
                 return [TextContent(type="text", text="Blocked (profile L0): read-only mode forbids ADB device control/transfer.")]
             need_approval = False
@@ -1818,6 +2474,29 @@ def win_adb(
             )
             if save_fp is not None:
                 meta += f"\nsaved_to={_rel_display(save_fp)}"
+            sx, sy = 1.0, 1.0
+            m_orig = re.search(r"orig=\[(\d+),\s*(\d+)\]", meta)
+            m_out = re.search(r"image_size=\[(\d+),\s*(\d+)\]", meta)
+            if m_orig and m_out:
+                ow, oh = max(1, int(m_out.group(1))), max(1, int(m_out.group(2)))
+                sx = float(int(m_orig.group(1))) / float(ow)
+                sy = float(int(m_orig.group(2))) / float(oh)
+            img_bytes = base64.b64decode(b64)
+            extra_txt = vision_helper.analyze_image_bytes(
+                img_bytes,
+                mime,
+                _get_vision_cfg(),
+                LOG_DIR,
+                ocr_override=ocr,
+                question=vision_question,
+                include_coords=True,
+                coord_space_label="adb_device_px",
+                scale_x=sx,
+                scale_y=sy,
+                scrub_fn=_scrub_secrets,
+            )
+            if extra_txt:
+                meta += extra_txt
             return [
                 TextContent(type="text", text=meta),
                 ImageContent(type="image", data=b64, mimeType=mime),
@@ -1876,6 +2555,7 @@ _TOOL_META: dict[str, tuple[str, str, str]] = {
     "win_create_transfer_url": ("files", "文件读写", "生成临时下载链接"),
     "win_edit": ("files", "文件读写", "局部编辑文件"),
     "win_write": ("files", "文件读写", "写入/创建文件"),
+    "win_checkpoints": ("files", "文件读写", "管理文件快照"),
     "win_exec": ("exec", "命令与脚本", "执行系统命令"),
     "win_run_python": ("exec", "命令与脚本", "运行 Python 脚本"),
     "win_task_status": ("exec", "命令与脚本", "查看/管理后台任务"),
@@ -1950,6 +2630,14 @@ def _describe_action(rpc_method: str, tool_name: str, arguments: Any) -> tuple[s
                     act_zh = "查看后台任务日志"
                 else:
                     act_zh = "列出后台任务"
+            elif tool_name == "win_checkpoints":
+                sub = str(arguments.get("action", "list") or "list").strip().lower()
+                if sub == "restore":
+                    act_zh = "回滚文件快照"
+                elif sub == "diff":
+                    act_zh = "对比文件改动 Diff"
+                else:
+                    act_zh = "查看文件快照列表"
         return skey, slabel, act_zh
     m_zh = _RPC_METHOD_ZH.get(rpc_method, rpc_method or "协议交互")
     return "mcp", "连接同步", m_zh
@@ -2559,6 +3247,8 @@ def _build_clients_snapshot() -> dict[str, Any]:
         "accounts": account_rows,
         "clients": client_rows,
         "running_tasks": running_tasks,
+        "writes_paused": _is_writes_paused(),
+        "checkpoint_count": len(CHECKPOINT_STORE.list_checkpoints(limit=80)),
     }
 
 
@@ -2691,6 +3381,10 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             "/_internal/clients/clear",
             "/_internal/clients/alias",
             "/_internal/clients/remove",
+            "/_internal/checkpoints",
+            "/_internal/checkpoints/diff",
+            "/_internal/checkpoints/restore",
+            "/_internal/security/pause",
         ):
             headers = dict(scope.get("headers", []))
             if not _is_strict_local_request(scope, headers):
@@ -2749,6 +3443,40 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 targets = [str(x).strip() for x in cids if str(x).strip()] if isinstance(cids, list) else ([cid] if cid else [])
                 removed = _remove_clients(targets, local_only=local_only)
                 resp = JSONResponse({"ok": True, "removed": removed})
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/checkpoints":
+                rows = CHECKPOINT_STORE.list_checkpoints(limit=40)
+                resp = JSONResponse({"ok": True, "checkpoints": rows})
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/checkpoints/diff" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                cp_id = str(body.get("id", "") or "").strip()
+                try:
+                    res = CHECKPOINT_STORE.diff_checkpoint(cp_id, _safe_path)
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
+                resp = JSONResponse(res, status_code=200 if res.get("ok") else 400)
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/checkpoints/restore" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                cp_id = str(body.get("id", "") or "").strip()
+                force_flag = bool(body.get("force", False))
+                try:
+                    res = CHECKPOINT_STORE.restore_checkpoint(cp_id, _safe_path, force=force_flag)
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
+                if res.get("ok"):
+                    _audit("local_checkpoint_restore", f"cp={cp_id} path={res.get('display_path', '')} force={force_flag}")
+                resp = JSONResponse(res, status_code=200 if res.get("ok") else 400)
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/security/pause" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                paused = _set_writes_paused(bool(body.get("paused", False)))
+                resp = JSONResponse({"ok": True, "writes_paused": paused})
                 await resp(scope, receive, send)
                 return
             resp = JSONResponse(_build_clients_snapshot())

@@ -4,7 +4,7 @@
 
 ---
 
-`WinControl_MCP` 共暴露 **17 个精心设计的 MCP 工具**，围绕 **低 Token 消耗**、**安全可控** 与 **高信噪比输出** 优化。以下按功能域逐一列出完整签名、权限门槛与推荐用法。
+`WinControl_MCP` 共暴露 **18 个精心设计的 MCP 工具**，围绕 **低 Token 消耗**、**安全可控** 与 **高信噪比输出** 优化。以下按功能域逐一列出完整签名、权限门槛与推荐用法。
 
 ---
 
@@ -36,8 +36,8 @@
 - **参数**：`items=[{"path": "a.py", "start_line": 1, "end_line": 60}, ...]`
 
 ### 6. `win_read_image`
-读取工作区本地图片（`.png/.jpg/.jpeg/.webp/.bmp/.gif`），支持像素区域裁剪与高质量缩放压缩，直接返回多模态 `ImageContent`。
-- **参数**：`path`, `max_width=1280` (200–1920), `quality=75` (40–92), `fmt="jpeg"` (`"jpeg"` | `"png"`), `crop=""` (`"x1,y1,x2,y2"`)
+读取工作区本地图片（`.png/.jpg/.jpeg/.webp/.bmp/.gif`），支持像素区域裁剪与高质量缩放压缩，返回多模态 `ImageContent` 并按配置附带 **Windows 原生离线 OCR** 或可选 **Vision API** 文字描述。
+- **参数**：`path`, `max_width=1280` (200–1920), `quality=75` (40–92), `fmt="jpeg"` (`"jpeg"` | `"png"`), `crop=""` (`"x1,y1,x2,y2"`), `ocr=None` (`True`/`False`/`None`), `vision_question=""`
 - **推荐用法**：先低分辨率看全图，需要辨认局部小字时再用 `crop="x1,y1,x2,y2"` 放大局部细节。
 
 ### 7. `win_create_transfer_url`
@@ -50,33 +50,37 @@
 ## 二、工作区写入与局部编辑（写入类 · L1 起直通，L0 需审批）
 
 ### 8. `win_edit`
-精确文本替换，支持**单处替换**或**原子多段替换（`edits`）**；原子模式下若任一 hunk 匹配失败或有歧义，则 0 修改回滚，绝不破坏文件。
-- **参数**：`path`, `target=""`, `replacement=""`, `replace_all=False`, `edits=[{"target": "...", "replacement": "..."}]`
+精确文本替换，支持**单处替换**或**原子多段替换（`edits`）**：局部适配 CRLF/LF 并保留原文件 UTF-8 BOM、修改前自动留存快照、失配时附带 `difflib` 最相近行号提示；支持单轮 **内联验证（`verify`）+ 失败自动回滚（`rollback_on_fail`）+ 日志智能压缩**（修改前先做权限预检与合并单次审批）。
+- **参数**：`path`, `target=""`, `replacement=""`, `replace_all=False`, `edits=[{"target": "...", "replacement": "..."}]`, `verify=""`, `verify_cwd=""`, `verify_timeout_sec=25`, `rollback_on_fail=False`, `compact=True`
 
 ### 9. `win_write`
-创建、覆盖或追加 UTF-8 文件（已存在文件默认拒绝覆盖，需显式传 `overwrite=True` 或 `append=True`）。
+创建、覆盖或追加 UTF-8 文件（自动留存修改前快照，覆盖时保留原有 CRLF/BOM；已存在文件默认拒绝覆盖，需显式传 `overwrite=True` 或 `append=True`）。
 - **参数**：`path`, `content`, `overwrite=False`, `append=False`
+
+### 10. `win_checkpoints` *(v0.2.15 新增)*
+查询、对比 Diff 或回滚 `win_edit` / `win_write` 生成的自动文件快照（还原受 `writes_paused`、当前白名单路径复检及 SHA-256 并发修改守卫保护）。
+- **参数**：`action="list"` (`"list"` | `"diff"` | `"restore"`), `checkpoint_id=""`, `path=""`, `limit=20`, `force=False`
 
 ---
 
 ## 三、命令、脚本与系统观测
 
-### 10. `win_exec`
-执行受控命令（强制 UTF-8 编码、清洗 ANSI 色彩与进度条 `\r` 噪音、自动密钥脱敏；超过同步等待时间自动转入后台任务）。
-- **参数**：`command`, `cwd="."`, `timeout_sec=20` (1–`max_sync_timeout_sec`)
-- **权限**：L1 自动放行纯只读白名单命令；L2 放行 `l2_allowlist` 安全命令；其余触发 30s 桌面审批；L3 直通（毁灭性命令始终拦截）。
+### 11. `win_exec`
+执行受控命令（强制 UTF-8 编码、清洗 ANSI/进度条、密钥脱敏、自动拦截无意义的纯 `sleep` 空等命令；支持 `compact=True` 框架感知日志压缩；超时自动转后台）。
+- **参数**：`command`, `cwd="."`, `timeout_sec=20` (1–`max_sync_timeout_sec`), `compact=False`
+- **权限**：受 `writes_paused` 熔断；L1 自动放行纯只读白名单命令；L2 放行 `l2_allowlist` 安全命令；其余触发 30s 桌面审批；L3 直通（毁灭性命令始终拦截）。
 
-### 11. `win_run_python`
-执行多行 Python 3 脚本（自动写入 `.logs/_py_*.py` 执行并在结束后清理，彻底规避 PowerShell 引号转义地狱；超时自动转后台）。
-- **参数**：`code`, `cwd="."`, `timeout_sec=20`
-- **权限**：L3 直通；L0/L1/L2 触发 30s 桌面审批。
+### 12. `win_run_python`
+执行多行 Python 3 脚本（自动写入 `.logs/_py_*.py` 执行并在结束后清理；支持 `compact=True`；超时自动转后台）。
+- **参数**：`code`, `cwd="."`, `timeout_sec=20`, `compact=False`
+- **权限**：受 `writes_paused` 熔断；L3 直通；L0/L1/L2 触发 30s 桌面审批。
 
-### 12. `win_task_status`
-管理由 `win_exec` / `win_run_python` 转入后台的异步任务。
-- **参数**：`task_id=""`, `action="list"` (`"list"` | `"status"` | `"kill"`), `tail_lines=50` (5–200)
-- **权限**：`list`/`status` 只读；`kill` 需 L2 及以上档位（会调用 `taskkill /PID <pid> /T /F` 终止整棵进程树）。
+### 13. `win_task_status`
+管理后台异步任务，支持 **事件驱动长等待（`wait_sec` 0–20s，退出或新输出瞬间唤醒）** 与 **严格单调字节游标（`offset >= 0`，含 UTF-8 尾字节保护）**。
+- **参数**：`task_id=""`, `action="list"` (`"list"` | `"status"` | `"kill"`), `tail_lines=50` (5–200), `wait_sec=0` (0–20), `offset=-1`, `compact=False`
+- **权限**：`list`/`status` 只读；`kill` 受 `writes_paused` 熔断且需 L2 及以上档位（调用 `taskkill /PID <pid> /T /F` 终止整棵进程树）。
 
-### 13. `win_sysinfo`
+### 14. `win_sysinfo`
 快速获取主机 CPU、内存、各磁盘剩余空间、按内存排序的 Top 进程（支持名称过滤）以及可选的监听 TCP 端口列表，同时回报当前权限档位、`rg` 与 `adb` 可用状态。
 - **参数**：`include_ports=False`, `process_filter=""`
 
@@ -84,17 +88,17 @@
 
 ## 四、双轨桌面遥控（独立受 `ui_remote_mode` 控制）
 
-### 14. `win_ui_inspect`
+### 15. `win_ui_inspect`
 低 Token 首选桌面探测工具：枚举可见窗口列表，或抓取指定窗口的 UIAutomation (UIA) 控件树并分配短期元素 ID（`e1`, `e2`, ...）及支持的后台 Pattern（`invoke`/`toggle`/`value` 等）。
 - **参数**：`mode="windows"` (`"windows"` | `"tree"`), `hwnd=0`, `title_contains=""`, `max_depth=3`, `limit=60`
 - **权限**：需 `Observe` 或 `Control`。
 
-### 15. `win_ui_screen`
-按需截取桌面或指定窗口图像（`auto` 模式下优先尝试后台 `PrintWindow`，若黑屏自动回退前台区域截图），返回坐标元信息 + `capture_id` + 压缩图像 `ImageContent`。
-- **参数**：`hwnd=0`, `title_contains=""`, `max_width=1280`, `quality=75`, `fmt="jpeg"`, `save_path=""`, `capture_mode="auto"`
+### 16. `win_ui_screen`
+按需截取桌面或指定窗口图像（`auto` 模式下优先后台 `PrintWindow`），返回坐标元信息 + `capture_id` + **Word 间隙切分的坐标级 OCR（`image` 坐标系）** + `ImageContent`。
+- **参数**：`hwnd=0`, `title_contains=""`, `max_width=1280`, `quality=75`, `fmt="jpeg"`, `save_path=""`, `capture_mode="auto"`, `ocr=None`, `vision_question=""`
 - **权限**：需 `Observe` 或 `Control`。
 
-### 16. `win_ui_act`
+### 17. `win_ui_act`
 执行桌面 UI 动作。在 `mode="auto"` 或 `"background"` 下优先通过 UIA Pattern 或 `PostMessageW` 静默操作目标窗口，**不抢占用户鼠标与焦点**；仅在必要时回退前台 `SendInput`。
 - **参数**：
   - `action`：`focus` | `click` | `double_click` | `right_click` | `move` | `scroll` | `type` | `set_value` | `uia_invoke` | `hotkey`
@@ -106,19 +110,19 @@
 
 ## 五、Android ADB 桥接
 
-### 17. `win_adb`
+### 18. `win_adb`
 安全封装的 Android 设备调试桥，分为**只读动作**与**受控动作**：
 - **只读动作（L0 起直通）**：
   - `devices`：列出已连接设备（`-l`）
   - `logcat`：导出最近日志（自动强制 `-d`，禁止 `-c` 清空日志）
   - `dumpsys` / `getprop`：读取系统服务状态与属性
   - `ui_tree`：通过 `uiautomator dump` 提取精简 XML 控件树与中心坐标
-  - `screen`：截取手机屏幕并压缩返回 `ImageContent`（可选 `local_path` 落盘）
-- **受控动作（L0 禁止；L1 需审批；L2 需 `adb` 在白名单且拦截 `su`；L3 直通）**：
+  - `screen`：截取手机屏幕并压缩返回 `ImageContent`，并自动附带换算回手机真实像素坐标的坐标级 OCR 文本
+- **受控动作（受 `writes_paused` 熔断；L0 禁止；L1 需审批；L2 需 `adb` 在白名单且拦截 `su`；L3 直通）**：
   - `tap`、`swipe`、`keyevent`、`text`：模拟触控与输入
   - `pull` / `push` / `install`：在受控 `allowed_roots` 与设备间传输文件或安装 APK
   - `shell`：执行受控设备命令（硬拦截 `rm -rf /`、`dd` 写分区、`reboot bootloader` 等毁灭命令）
-- **参数**：`action`, `serial=""`, `args=""`, `local_path=""`, `remote_path=""`, `max_width=1080`, `quality=75`, `timeout_sec=20`
+- **参数**：`action`, `serial=""`, `args=""`, `local_path=""`, `remote_path=""`, `max_width=1080`, `quality=75`, `timeout_sec=20`, `ocr=None`, `vision_question=""`
 
 ---
 

@@ -34,8 +34,17 @@
 ## 4. Gemini 回复 `Blocked` / 提示没有权限
 这是 WinControl 的安全守卫在保护你的电脑，看提示前缀就能一眼知道要开哪个开关：
 - **`Blocked (profile L0 / L1 / L2)`**：当前档位不允许自动运行该命令，且 30 秒审批弹窗未通过或被关掉了 → 去控制台点一下 **「L3 临时 15分」**，或确保勾选了 **「提权操作需桌面 30s 弹窗确认」**。
+- **`Blocked (Emergency Write Pause)`**：顶部的 **「已冻结写入」** 急停开关处于开启状态 → 再点一下该红色按钮（或取消托盘右键菜单勾选）即可恢复写入。
+- **`Blocked (sleep_rejected)`**：AI 试图用 `sleep` 傻等后台任务 → 它会自动改用 `win_task_status(wait_sec=15)` 事件驱动等待，无需人工干预。
 - **`Blocked: UI Remote is OFF`**：桌面遥控默认关闭 → 想让它看屏幕切 **只读观察**，想让它操作点 **遥控 15分**。
+- **`Access denied to protected credential file / sensitive directory`**：WinControl 主动拦截了 `.env`、`.ssh`、私钥证书（`.pem`/`.key`）等高敏凭据文件保护隐私（`.env.example` 等安全模板正常放行）。
 - **`Path outside allowed workspace roots`**：你要访问的文件不在白名单目录内 → 去 **「连接与安全设置 → 白名单工作区目录」** 点 **`+ 浏览添加`** 把那个文件夹加进去，然后点 **「保存并重启」**。
+
+---
+
+## 4.5 Gemini 截屏或看图时说“看不到图”怎么办？
+- Gemini 网页端目前会剥离 MCP 的二进制图片块。WinControl v0.2.15 默认开启了 **Windows 原生离线 OCR**，会自动把图片文字和桌面/手机按钮坐标转成文本附在结果里。
+- 如果你想让它看懂更复杂的视觉画面，打开 **「连接与安全设置 → 图片识图兜底」**，选 **本地 Ollama / LM Studio** 或 **云端 Gemini API** 并点 **「保存配置」** 即可热生效。
 
 ---
 

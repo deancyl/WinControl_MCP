@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 .logs/
+.checkpoints/
 bin/
 config.json
 audit.log

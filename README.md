@@ -1,6 +1,6 @@
 # WinControl_MCP
 
-[![Version](https://img.shields.io/badge/version-v0.2.14-0284c7.svg)](docs/README.md)
+[![Version](https://img.shields.io/badge/version-v0.2.15-0284c7.svg)](docs/README.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0f172a.svg)](docs/setup-and-gemini.md)
 [![Protocol](https://img.shields.io/badge/MCP-Streamable%20HTTP-22c55e.svg)](docs/architecture.md)
 
@@ -14,10 +14,10 @@
 
 | 能力域 | 亮点说明 | 对应工具 |
 | :--- | :--- | :--- |
-| **工作区文件与检索** | 目录智能折叠、内置 `ripgrep` 极速搜索、代码/Office/PDF 大纲提取、分页读取、`.zip` 压缩包直接诊断、原子多段局部编辑 | `win_list`, `win_search`, `win_outline`, `win_read`, `win_read_batch`, `win_edit`, `win_write` |
-| **命令与脚本托管** | UTF-8 强制编码、ANSI 清洗、密钥脱敏、超时自动转后台异步任务并可随时查日志/强杀 | `win_exec`, `win_run_python`, `win_task_status`, `win_sysinfo` |
-| **双轨桌面遥控 (Remote)** | 默认关闭；`Observe` 只读、`Control` 租约连贯操作；**UIA 后台模式优先不抢鼠标焦点**，支持 `PrintWindow` 截图与 `norm1000` 坐标映射 | `win_ui_inspect`, `win_ui_screen`, `win_ui_act` |
-| **图像与安全传档** | 任意工作区图片按区域裁剪与压缩读取；生成带有效期的 HMAC 签名临时下载链接 | `win_read_image`, `win_create_transfer_url` |
+| **工作区文件与检索** | 目录智能折叠、内置 `ripgrep` 极速搜索、代码/Office/PDF 大纲、分页读取、`.zip` 诊断、原子编辑（保留 CRLF/BOM、自动快照回滚、内联验证） | `win_list`, `win_search`, `win_outline`, `win_read`, `win_read_batch`, `win_edit`, `win_write`, `win_checkpoints` |
+| **命令与脚本托管** | UTF-8 强制编码、ANSI 清洗、密钥脱敏、框架感知日志压缩、事件驱动长等待（`wait_sec`）与单调字节游标、纯 `sleep` 拦截 | `win_exec`, `win_run_python`, `win_task_status`, `win_sysinfo` |
+| **双轨桌面遥控 (Remote)** | 默认关闭；`Observe` 只读、`Control` 租约连贯操作；**UIA 后台优先** + `PrintWindow` 截图 + **坐标级 WinRT 离线 OCR / 可选视觉代看** | `win_ui_inspect`, `win_ui_screen`, `win_ui_act` |
+| **图像与安全传档** | 任意工作区图片裁剪压缩读取，**破解 Gemini Web 屏蔽图片块（默认离线 WinRT OCR，可选 Ollama/Gemini 视觉代看）**；HMAC 签名临时下载 | `win_read_image`, `win_create_transfer_url` |
 | **Android ADB 桥接** | 只读态直接查看设备/`logcat`/`dumpsys`/UI 树/截屏；写入/控制操作受 L0–L3 与 `su` 防护门禁约束 | `win_adb` |
 | **按账号实时监控** | 按 **Gemini Web 账号**分组展示在线状态、已使用的中文服务模块（手机调试/文件读写/命令脚本/桌面遥控）、正在执行的动作与最近命令流水；老连接支持一键「绑定账号」，新账号支持生成专属 URL | 原生控制台 **「活跃连接」** 页签 |
 
@@ -39,7 +39,7 @@ flowchart LR
 
     subgraph Host["本地 Windows 主机 (127.0.0.1)"]
         CFD["bin/cloudflared.exe<br/>HTTP/2 加密出站隧道"]
-        SRV["server.py (8767)<br/>ASGI 鉴权 / 速率封禁 / 客户端追踪<br/>17 个 MCP Tools + 审计脱敏"]
+        SRV["server.py (8767)<br/>ASGI 鉴权 / 速率封禁 / 客户端追踪<br/>18 个 MCP Tools + 坐标OCR + 自动快照"]
         TRAY["tray_app.py (原生托盘 GUI)<br/>权限热切换 / 30s 审批弹窗<br/>活跃连接面板 / 实时日志"]
         CFG[("config.json<br/>.logs/ & audit.log")]
     end
@@ -76,7 +76,7 @@ flowchart LR
 | **[02. 安装部署与 Gemini 接入指南](docs/setup-and-gemini.md)** | 环境准备、Cloudflare Tunnel 配置、Gemini Web Task 接入步骤与专属 URL 命名 |
 | **[03. 安全模型与纵深防御](docs/security-model.md)** | L0–L3 四档权限、L3 临时租约、L2 命令守卫、30s 桌面审批弹窗、脱敏与防爆破 |
 | **[04. 多客户端连接监控指南](docs/multi-client-monitor.md)** | 三层身份识别机制、4 态状态机、多 Task 扩展策略与已知协议边界 |
-| **[05. MCP 工具参考手册](docs/tools-reference.md)** | 全部 17 个工具的完整参数、权限要求与 Token 优化最佳实践 |
+| **[05. MCP 工具参考手册](docs/tools-reference.md)** | 全部 18 个工具的完整参数、权限要求与 Token 优化最佳实践 |
 | **[06. 日常运维、日志与排障 FAQ](docs/operations-and-troubleshooting.md)** | 托盘控制台操作、日志轮转与过滤、隧道自愈机制与高频问题排查 |
 
 ---
