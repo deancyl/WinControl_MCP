@@ -1,6 +1,6 @@
 # WinControl_MCP
 
-[![Version](https://img.shields.io/badge/version-v0.2.15-0284c7.svg)](docs/README.md)
+[![Version](https://img.shields.io/badge/version-v0.2.16-0284c7.svg)](docs/README.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0f172a.svg)](docs/setup-and-gemini.md)
 [![Protocol](https://img.shields.io/badge/MCP-Streamable%20HTTP-22c55e.svg)](docs/architecture.md)
 

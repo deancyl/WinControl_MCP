@@ -14,7 +14,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DOCS_DIR = BASE_DIR / "docs"
 MANUAL_DIR = DOCS_DIR / "manual"
 ICON_PNG = BASE_DIR / "assets" / "wincontrol.png"
-VERSION = "v0.2.15"
+VERSION = "v0.2.16"
 
 MANUAL_CHAPTERS: list[tuple[str, str, Path]] = [
     ("start", "一、认识界面与 3 分钟上手", MANUAL_DIR / "01-quick-start.md"),

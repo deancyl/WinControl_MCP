@@ -808,6 +808,89 @@ def main() -> int:
         assert w_elapsed < 5.0, f"Event-driven wait took too long: {w_elapsed:.2f}s"
         assert "state=finished" in combined_st and "中文事件唤醒完成" in combined_st, combined_st
         print(f"[PASS] v0.2.15 pure-sleep guard, event-driven wait ({w_elapsed:.2f}s) & monotonic byte offset verified")
+
+        # 24. v0.2.16 ETag 304 + UA-category default grouping + session_tag
+        req_c1 = urllib.request.Request(
+            f"{URL}/_internal/clients",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            method="GET",
+        )
+        with OPENER.open(req_c1, timeout=5) as r_c1:
+            etag1 = r_c1.headers.get("ETag", "")
+            snap1 = json.loads(r_c1.read().decode("utf-8"))
+        assert etag1 and "server_now" in snap1 and "version" in snap1, (etag1, snap1.keys())
+
+        req_c304 = urllib.request.Request(
+            f"{URL}/_internal/clients",
+            headers={"Authorization": f"Bearer {TOKEN}", "If-None-Match": etag1},
+            method="GET",
+        )
+        got_304 = False
+        try:
+            with OPENER.open(req_c304, timeout=5) as _:
+                pass
+        except urllib.error.HTTPError as he:
+            assert he.code == 304, f"Expected 304 Not Modified, got {he.code}"
+            got_304 = True
+        assert got_304, "If-None-Match should return 304 Not Modified"
+
+        def _set_pause_flag(flag: bool) -> None:
+            req_p = urllib.request.Request(
+                f"{URL}/_internal/security/pause",
+                data=json.dumps({"paused": flag}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with OPENER.open(req_p, timeout=5) as rp:
+                assert json.loads(rp.read().decode("utf-8")).get("ok") is True
+
+        # Break 304 via writes_paused toggle then restore
+        _set_pause_flag(True)
+        try:
+            with OPENER.open(req_c304, timeout=5) as r_c2:
+                assert r_c2.status == 200
+                etag2 = r_c2.headers.get("ETag", "")
+                assert etag2 and etag2 != etag1, (etag1, etag2)
+        finally:
+            _set_pause_flag(False)
+
+        # Unit-verify UA-category default grouping across rotating Google IPs & stateless tools/call
+        import server as _srv
+        assert _srv._resolve_default_group_key("Google", "")[0] == "default:gemini"
+        assert _srv._resolve_default_group_key("", "GeminiTask 1.0")[0] == "default:gemini"
+        assert _srv._resolve_default_group_key("curl/8.5.0", "")[0] == "default:cli:curl"
+        test_cids = ["sess:aaaa1111", "net:108.177.69.*", "net:192.178.10.*"]
+        try:
+            cid1 = _srv._client_track_begin(
+                "sess:aaaa1111", "GeminiTask [aaaa11] (66.249.82.*)", False, "", "", False,
+                "66.249.82.*", "66.249.82.5", "Google", "initialize", "GeminiTask 1.0",
+                "", "", "mcp", "连接同步", "建立 MCP 连接", False,
+            )
+            _srv._client_track_end("sess:aaaa1111", cid1, "initialize", "", "", "mcp", "连接同步", "建立 MCP 连接", time.time(), True, False)
+
+            cid2 = _srv._client_track_begin(
+                "net:108.177.69.*", "Google (108.177.69.*)", False, "", "", False,
+                "108.177.69.*", "108.177.69.9", "Google", "tools/call", "",
+                "win_sysinfo", "", "sys", "系统信息", "查看系统状态", False,
+            )
+            _srv._client_track_end("net:108.177.69.*", cid2, "tools/call", "win_sysinfo", "", "sys", "系统信息", "查看系统状态", time.time(), True, False)
+
+            cid3 = _srv._client_track_begin(
+                "net:192.178.10.*", "Google (192.178.10.*)", False, "", "", False,
+                "192.178.10.*", "192.178.10.2", "Google", "tools/list", "",
+                "", "", "mcp", "连接同步", "同步工具列表", False,
+            )
+            _srv._client_track_end("net:192.178.10.*", cid3, "tools/list", "", "", "mcp", "连接同步", "同步工具列表", time.time(), True, False)
+
+            snap_u = _srv._build_clients_snapshot()
+            gem_cards = [a for a in snap_u["accounts"] if a["group_key"] == "default:gemini"]
+            assert len(gem_cards) == 1, [a["group_key"] for a in snap_u["accounts"]]
+            gcard = gem_cards[0]
+            assert set(test_cids).issubset(set(gcard["client_ids"])), gcard["client_ids"]
+            assert any(r.get("session_tag") == "aaaa" for r in gcard["recent_actions"]), gcard["recent_actions"]
+        finally:
+            _srv._remove_clients(test_cids)
+        print("[PASS] v0.2.16 ETag 304, UA-category default grouping & session_tag verified")
     finally:
         # Clean up all localhost smoke-test client records so live GUI stays clean
         try:

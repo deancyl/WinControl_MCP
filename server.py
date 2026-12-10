@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.15: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.16: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ImageContent, TextContent, ToolAnnotations
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, Response
 
 import adb_bridge
 import checkpoints
@@ -293,6 +293,7 @@ def _set_writes_paused(paused: bool) -> bool:
         except Exception:
             pass
     _audit("writes_paused", f"paused={val}")
+    _bump_clients_version()
     return val
 
 
@@ -2688,6 +2689,7 @@ def _save_client_alias(client_id: str, account: str, task: str = "") -> tuple[st
         if rec is not None and not rec.is_named:
             rec.account = acc
             rec.task_name = tsk
+    _bump_clients_version()
     return acc, tsk
 
 
@@ -2700,6 +2702,7 @@ class InFlightCall:
     service_label: str
     action_zh: str
     started_at: float
+    session_tag: str = ""
 
 
 @dataclass
@@ -2713,6 +2716,7 @@ class ActionRecord:
     duration_ms: int
     ok: bool
     task_name: str = ""
+    session_tag: str = ""
 
 
 @dataclass
@@ -2746,6 +2750,38 @@ class ClientSessionInfo:
 
 _CLIENTS: dict[str, ClientSessionInfo] = {}
 _CLIENTS_LOCK = threading.Lock()
+_CLIENTS_VERSION: int = 1
+
+
+def _bump_clients_version() -> int:
+    global _CLIENTS_VERSION
+    with _CLIENTS_LOCK:
+        _CLIENTS_VERSION += 1
+        return _CLIENTS_VERSION
+
+
+_CLI_UA_PATTERNS = (
+    ("curl", re.compile(r"^curl/", re.I)),
+    ("python", re.compile(r"^(python-urllib|python-requests|httpx|aiohttp)/", re.I)),
+    ("postman", re.compile(r"^PostmanRuntime/", re.I)),
+)
+
+
+def _resolve_default_group_key(user_agent: str, client_info: str) -> tuple[str, str]:
+    """Normalize unassigned remote clients into stable UA-category buckets."""
+    ua = (user_agent or "").strip()
+    ci = (client_info or "").strip()
+    for tool_tag, pat in _CLI_UA_PATTERNS:
+        if pat.search(ua):
+            return f"default:cli:{tool_tag}", f"未命名 {tool_tag.upper()} 工具 (默认入口)"
+    if (
+        not ua
+        or ua.lower() == "google"
+        or ua.lower().startswith("gemini")
+        or ci.lower().startswith("gemini")
+    ):
+        return "default:gemini", "未命名 Gemini 账号 (默认入口)"
+    return "default:remote", "未命名远程客户端 (默认入口)"
 
 
 def _effective_account_for(rec: ClientSessionInfo) -> tuple[str, str, bool]:
@@ -2923,8 +2959,10 @@ def _client_track_begin(
     action_zh: str,
     is_sse: bool,
 ) -> str:
+    global _CLIENTS_VERSION
     now = time.time()
     call_id = ""
+    sess_tag = client_id.split(":", 1)[1][:4] if client_id.startswith("sess:") else ""
     with _CLIENTS_LOCK:
         rec = _CLIENTS.get(client_id)
         if rec is None:
@@ -2979,7 +3017,9 @@ def _client_track_begin(
                 service_label=service_label,
                 action_zh=action_zh,
                 started_at=now,
+                session_tag=sess_tag,
             )
+        _CLIENTS_VERSION += 1
     return call_id
 
 
@@ -2996,8 +3036,10 @@ def _client_track_end(
     ok: bool,
     is_sse: bool,
 ) -> None:
+    global _CLIENTS_VERSION
     now = time.time()
     dur_ms = max(0, int((now - started_at) * 1000))
+    sess_tag = client_id.split(":", 1)[1][:4] if client_id.startswith("sess:") else ""
     with _CLIENTS_LOCK:
         rec = _CLIENTS.get(client_id)
         if rec is None:
@@ -3026,6 +3068,7 @@ def _client_track_end(
                     duration_ms=dur_ms,
                     ok=ok,
                     task_name=rec.task_name,
+                    session_tag=sess_tag,
                 ),
             )
             if len(rec.recent_actions) > MAX_RECENT_ACTIONS:
@@ -3044,6 +3087,7 @@ def _client_track_end(
                         duration_ms=dur_ms,
                         ok=ok,
                         task_name=rec.task_name,
+                        session_tag=sess_tag,
                     ),
                 )
                 if len(rec.recent_actions) > MAX_RECENT_ACTIONS:
@@ -3052,6 +3096,7 @@ def _client_track_end(
                 rec.recent_actions[0].ts = now
                 rec.recent_actions[0].duration_ms = dur_ms
                 rec.recent_actions[0].ok = ok
+        _CLIENTS_VERSION += 1
 
 
 def _compute_client_status(rec: ClientSessionInfo, bg_count: int, now: float) -> str:
@@ -3101,6 +3146,8 @@ def _build_clients_snapshot() -> dict[str, Any]:
                     "service_label": c.service_label,
                     "action_zh": c.action_zh,
                     "task_name": eff_task,
+                    "session_tag": c.session_tag,
+                    "started_at": c.started_at,
                     "elapsed_sec": round(max(0.0, now - c.started_at), 1),
                 }
                 for c in sorted(rec.in_flight.values(), key=lambda x: x.started_at)
@@ -3117,6 +3164,7 @@ def _build_clients_snapshot() -> dict[str, Any]:
                     "duration_ms": a.duration_ms,
                     "ok": a.ok,
                     "task_name": eff_task or a.task_name,
+                    "session_tag": a.session_tag,
                 }
                 for a in rec.recent_actions
             ]
@@ -3152,13 +3200,15 @@ def _build_clients_snapshot() -> dict[str, Any]:
             }
             client_rows.append(row)
 
-            # Group into account bucket
+            # Group into account bucket (view-layer normalization prevents IP-rotation card splits)
             if is_assigned:
                 bkey = f"acc:{eff_acc}"
                 display_name = eff_acc
+            elif rec.is_local:
+                bkey = "local:localhost"
+                display_name = "本机调试 (localhost)"
             else:
-                bkey = f"unassigned:{rec.client_id}"
-                display_name = f"本机调试 ({rec.label})" if rec.is_local else f"未命名 Gemini 账号 ({rec.ip_group})"
+                bkey, display_name = _resolve_default_group_key(rec.user_agent, rec.client_info)
 
             b = account_buckets.get(bkey)
             if b is None:
@@ -3212,6 +3262,8 @@ def _build_clients_snapshot() -> dict[str, Any]:
     remote_counts = {"executing": 0, "active": 0, "idle": 0, "offline": 0}
     for b in account_buckets.values():
         b["ago_sec"] = round(max(0.0, now - float(b["last_seen"])), 1)
+        in_flight_starts = [float(c["started_at"]) for c in b["current_calls"] if c.get("started_at")]
+        b["in_flight_started_at"] = min(in_flight_starts) if in_flight_starts else 0.0
         b["recent_actions"].sort(key=lambda x: -float(x["ts"]))
         b["recent_actions"] = b["recent_actions"][:10]
         b["used_services_sorted"] = sorted(
@@ -3228,6 +3280,8 @@ def _build_clients_snapshot() -> dict[str, Any]:
 
     return {
         "now": now,
+        "server_now": now,
+        "version": _CLIENTS_VERSION,
         "summary": {
             "total": len(client_rows),
             "executing": counts["executing"],
@@ -3269,6 +3323,8 @@ def _clear_offline_clients() -> int:
         for cid in to_del:
             del _CLIENTS[cid]
             removed += 1
+    if removed:
+        _bump_clients_version()
     return removed
 
 
@@ -3283,6 +3339,8 @@ def _remove_clients(client_ids: list[str] | None = None, local_only: bool = Fals
         for cid in to_del:
             del _CLIENTS[cid]
             removed += 1
+    if removed:
+        _bump_clients_version()
     return removed
 
 
@@ -3479,7 +3537,23 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 resp = JSONResponse({"ok": True, "writes_paused": paused})
                 await resp(scope, receive, send)
                 return
-            resp = JSONResponse(_build_clients_snapshot())
+            snap = _build_clients_snapshot()
+            status_sig = [[a["group_key"], a["status"]] for a in snap["accounts"]]
+            etag_payload = json.dumps(
+                {
+                    "v": snap.get("version", _CLIENTS_VERSION),
+                    "s": status_sig,
+                    "wp": bool(snap.get("writes_paused", False)),
+                    "cc": int(snap.get("checkpoint_count", 0) or 0),
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            etag = f'W/"{hashlib.blake2b(etag_payload, digest_size=8).hexdigest()}"'
+            inm = headers.get(b"if-none-match", b"").decode("latin-1", errors="ignore").strip()
+            if inm and inm == etag:
+                resp = Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-store"})
+            else:
+                resp = JSONResponse(snap, headers={"ETag": etag, "Cache-Control": "no-store"})
             await resp(scope, receive, send)
             return
 
