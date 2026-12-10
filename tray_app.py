@@ -69,7 +69,7 @@ VISION_MODES = {
 VISION_LABEL_TO_CODE = {v: k for k, v in VISION_MODES.items()}
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-_TRAY_ICON_CACHE: dict[tuple[bool, bool, str, str], Image.Image] = {}
+_TRAY_ICON_CACHE: dict[tuple[bool, bool, str, str, bool], Image.Image] = {}
 _BASE_TRAY_IMG: Image.Image | None = None
 _WIN_HICON_BIG: int | None = None
 _WIN_HICON_SMALL: int | None = None
@@ -256,14 +256,22 @@ def _get_base_tray_image() -> Image.Image:
     return _BASE_TRAY_IMG
 
 
-def _make_tray_icon(mcp_ok: bool, cf_ok: bool, profile: str, ui_mode: str = "off") -> Image.Image:
-    key = (mcp_ok, cf_ok, profile, ui_mode)
+def _make_tray_icon(
+    mcp_ok: bool,
+    cf_ok: bool,
+    profile: str,
+    ui_mode: str = "off",
+    writes_paused: bool = False,
+) -> Image.Image:
+    key = (mcp_ok, cf_ok, profile, ui_mode, writes_paused)
     cached = _TRAY_ICON_CACHE.get(key)
     if cached is not None:
         return cached
 
     if not mcp_ok:
         dot = "#ef4444"  # Red: offline
+    elif writes_paused:
+        dot = "#f97316"  # Orange-Red: emergency writes paused
     elif not cf_ok:
         dot = "#f59e0b"  # Amber: local only
     elif ui_mode == "control":
@@ -304,7 +312,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.14")
+        self.root.title("WinControl MCP 控制台 v0.2.15")
         self.root.geometry("940x690")
         self.root.minsize(860, 620)
         self._tk_icon_photo: Any = None
@@ -326,6 +334,7 @@ class WinControlDesktopApp:
         self._log_sig: tuple[str, int, int] | None = None
         self._stop_event = threading.Event()
         self._tray: pystray.Icon | None = None
+        self._tray_ready: bool = False
         self._tray_lock = threading.Lock()
         self._last_tray_sig: tuple[Any, ...] | None = None
         self._last_state: dict[str, Any] = {}
@@ -845,15 +854,19 @@ class WinControlDesktopApp:
         if v_prov not in VISION_MODES:
             v_prov = "ocr"
         self.opt_vision.set(VISION_MODES[v_prov])
-        self.ent_vis_url.delete(0, "end")
-        if cfg.get("vision_base_url"):
-            self.ent_vis_url.insert(0, str(cfg.get("vision_base_url", "")))
-        self.ent_vis_model.delete(0, "end")
-        if cfg.get("vision_model"):
-            self.ent_vis_model.insert(0, str(cfg.get("vision_model", "")))
-        self.ent_vis_key.delete(0, "end")
-        if cfg.get("vision_api_key"):
-            self.ent_vis_key.insert(0, str(cfg.get("vision_api_key", "")))
+
+        def _set_entry_preserve_placeholder(ent: ctk.CTkEntry, val: str) -> None:
+            cur = ent.get()
+            if val:
+                if cur != val:
+                    ent.delete(0, "end")
+                    ent.insert(0, val)
+            elif cur:
+                ent.delete(0, "end")
+
+        _set_entry_preserve_placeholder(self.ent_vis_url, str(cfg.get("vision_base_url", "") or "").strip())
+        _set_entry_preserve_placeholder(self.ent_vis_model, str(cfg.get("vision_model", "") or "").strip())
+        _set_entry_preserve_placeholder(self.ent_vis_key, str(cfg.get("vision_api_key", "") or "").strip())
 
         self.var_approval.set(bool(cfg.get("interactive_approval", True)))
         prof = _get_profile(cfg)
@@ -2021,9 +2034,15 @@ class WinControlDesktopApp:
         n_live = n_exec + int(c_sum.get("active", 0))
         is_paused = bool(st.get("writes_paused", False))
         tray_sig = (bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")), n_live, n_exec, is_paused)
-        if self._tray is not None and tray_sig != self._last_tray_sig:
+        if self._tray is not None and self._tray_ready and tray_sig != self._last_tray_sig:
             self._last_tray_sig = tray_sig
-            self._tray.icon = _make_tray_icon(bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")))
+            self._tray.icon = _make_tray_icon(
+                bool(st["mcp_ok"]),
+                bool(st["cf_ok"]),
+                str(st["profile"]),
+                str(st.get("ui_mode", "off")),
+                is_paused,
+            )
             c_txt = f" | 账号:{n_live}在线({n_exec}执行中)" if n_exec > 0 else f" | 账号:{n_live}在线"
             p_txt = " [已冻结写入]" if is_paused else ""
             self._tray.title = (
@@ -2101,6 +2120,7 @@ class WinControlDesktopApp:
         with self._tray_lock:
             old = self._tray
             self._tray = None
+            self._tray_ready = False
         if old is not None:
             try:
                 old.stop()
@@ -2225,10 +2245,18 @@ class WinControlDesktopApp:
             pystray.MenuItem("退出托盘", lambda icon, item: self.quit_app()),
         )
         cfg = _read_cfg()
-        sig = (False, False, _get_profile(cfg), _get_ui_mode(cfg))
-        self._last_tray_sig = sig
+        sig = (False, False, _get_profile(cfg), _get_ui_mode(cfg), bool(cfg.get("writes_paused", False)))
+        self._last_tray_sig = None
+        self._tray_ready = False
         self._tray = pystray.Icon("WinControl_MCP", _make_tray_icon(*sig), "WinControl MCP", menu)
-        threading.Thread(target=self._tray.run, daemon=True).start()
+
+        def _on_tray_setup(icon: Any) -> None:
+            icon.visible = True
+            self._tray_ready = True
+            self._last_tray_sig = None
+            threading.Thread(target=self._refresh_once, daemon=True).start()
+
+        threading.Thread(target=lambda: self._tray.run(setup=_on_tray_setup), daemon=True).start()
 
     def run(self) -> None:
         self.root.mainloop()
