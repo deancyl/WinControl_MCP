@@ -153,18 +153,67 @@ def _acquire_singleton() -> bool:
     return bool(handle) and err != 183  # ERROR_ALREADY_EXISTS = 183
 
 
+def _get_top_win32_hwnd(widget: Any) -> int:
+    """Resolve the outer top-level Win32 HWND for a Tk/CTk widget."""
+    if os.name != "nt":
+        return 0
+    try:
+        wid = int(widget.winfo_id())
+        user32 = ctypes.windll.user32
+        user32.GetAncestor.argtypes = [ctypes.c_void_p, _wintypes.UINT]
+        user32.GetAncestor.restype = ctypes.c_void_p
+        GA_ROOT = 2
+        root_hwnd = user32.GetAncestor(wid, GA_ROOT)
+        return int(root_hwnd or wid)
+    except Exception:
+        return 0
+
+
+def _enable_win32_composited(win: Any) -> None:
+    """Enable Win32 WS_EX_COMPOSITED double-buffered child-HWND compositing on the main window."""
+    if os.name != "nt":
+        return
+    try:
+        win.update_idletasks()
+        hwnd = _get_top_win32_hwnd(win)
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        GWL_EXSTYLE = -20
+        WS_EX_COMPOSITED = 0x02000000
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            get_wl = user32.GetWindowLongPtrW
+            set_wl = user32.SetWindowLongPtrW
+            get_wl.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            get_wl.restype = ctypes.c_ssize_t
+            set_wl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+            set_wl.restype = ctypes.c_ssize_t
+        else:
+            get_wl = user32.GetWindowLongW
+            set_wl = user32.SetWindowLongW
+            get_wl.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            get_wl.restype = ctypes.c_long
+            set_wl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+            set_wl.restype = ctypes.c_long
+        cur_style = int(get_wl(hwnd, GWL_EXSTYLE))
+        if not (cur_style & WS_EX_COMPOSITED):
+            set_wl(hwnd, GWL_EXSTYLE, cur_style | WS_EX_COMPOSITED)
+    except Exception:
+        pass
+
+
 @contextlib.contextmanager
 def _win32_freeze_redraw(widget: Any):
-    """Freeze Win32 WM_PAINT on `widget`'s HWND during layout swaps, then flush atomically in one frame.
+    """Freeze Win32 WM_PAINT on the top-level HWND during layout swaps, then flush atomically in one frame.
 
-    Eliminates multi-HWND tearing, white-block flashes, and partial-frame ghosting when
-    switching between heavy CustomTkinter pages containing nested CTkScrollableFrames.
+    Targeting GA_ROOT (top-level HWND) instead of a child frame ensures nested
+    CTkScrollableFrame / Canvas child HWNDs cannot leak intermediate paints mid-switch.
     """
     hwnd = 0
     user32 = None
     if os.name == "nt":
         try:
-            hwnd = int(widget.winfo_id())
+            hwnd = _get_top_win32_hwnd(widget)
             user32 = ctypes.windll.user32
             user32.SendMessageW.argtypes = [ctypes.c_void_p, _wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
             user32.SendMessageW.restype = ctypes.c_ssize_t
@@ -202,15 +251,13 @@ def _win32_freeze_redraw(widget: Any):
 class SmoothTabContainer(ctk.CTkFrame):
     """Tear-free replacement for `CTkTabview` on Windows.
 
-    Fixes 3 root causes of `CTkTabview` tab-switch tearing:
-    1. Removes CTkTabview's 100ms overlapping `after(100, _grid_forget_all_tabs)` window
-       where old and new Win32 child HWNDs overlap and bleed through each other.
-    2. Wraps synchronous `grid_remove()` + `grid()` + `update_idletasks()` inside
-       Win32 `WM_SETREDRAW(0/1)` + `RedrawWindow(RDW_ALLCHILDREN | RDW_UPDATENOW)` so
-       DWM composites the complete target tab in a single atomic frame.
-    3. Defers the user's `command` callback via `after_idle` so heavy data refreshes
-       never stall the tab-switch paint frame.
+    Uses offscreen `place(x=-10000)` parking instead of `grid_forget`/`grid_remove` so
+    Win32 child HWNDs (`CTkScrollableFrame` / `Canvas`) are NEVER unmapped/remapped or
+    forced to re-run `<Configure>` rounded-corner redraws during tab switches, combined
+    with top-level `WM_SETREDRAW` atomic flushing + `WS_EX_COMPOSITED` double buffering.
     """
+
+    OFFSCREEN_XY = -10000
 
     def __init__(
         self,
@@ -243,8 +290,6 @@ class SmoothTabContainer(ctk.CTkFrame):
 
         self._content_host = ctk.CTkFrame(self, corner_radius=8, fg_color="#1f232b")
         self._content_host.grid(row=1, column=0, padx=6, pady=(2, 6), sticky="nsew")
-        self._content_host.grid_columnconfigure(0, weight=1)
-        self._content_host.grid_rowconfigure(0, weight=1)
 
     def add(self, name: str) -> ctk.CTkFrame:
         if name in self._tab_dict:
@@ -256,11 +301,11 @@ class SmoothTabContainer(ctk.CTkFrame):
         if len(self._name_list) == 1:
             self._current_name = name
             self._segmented_button.set(name)
-            frame.grid(row=0, column=0, sticky="nsew")
+            frame.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+            frame.tkraise()
         else:
-            # Pre-register grid geometry once, then immediately unmap (zero overlap)
-            frame.grid(row=0, column=0, sticky="nsew")
-            frame.grid_remove()
+            # Keep mapped at full size offscreen: zero Unmap/Map flash & zero wheel bleed-through
+            frame.place(x=self.OFFSCREEN_XY, y=self.OFFSCREEN_XY, relwidth=1.0, relheight=1.0)
         return frame
 
     def tab(self, name: str) -> ctk.CTkFrame:
@@ -286,11 +331,12 @@ class SmoothTabContainer(ctk.CTkFrame):
         old_name = self._current_name
         self._current_name = name
 
-        with _win32_freeze_redraw(self._content_host):
+        with _win32_freeze_redraw(self.winfo_toplevel()):
             if old_name and old_name in self._tab_dict:
-                self._tab_dict[old_name].grid_remove()
-            self._tab_dict[name].grid(row=0, column=0, sticky="nsew")
-            self._content_host.update_idletasks()
+                self._tab_dict[old_name].place(x=self.OFFSCREEN_XY, y=self.OFFSCREEN_XY, relwidth=1.0, relheight=1.0)
+            target = self._tab_dict[name]
+            target.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+            target.tkraise()
 
         if fire_command and self._command:
             if self._pending_cb_id is not None:
@@ -559,8 +605,8 @@ class WinControlDesktopApp:
 
         self.root = ctk.CTk()
         self.root.title("WinControl MCP 控制台 v0.3.6")
-        self.root.geometry("940x690")
-        self.root.minsize(860, 620)
+        self.root.geometry("980x730")
+        self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
         if ICON_PNG.is_file():
             try:
@@ -570,8 +616,9 @@ class WinControlDesktopApp:
             except Exception:
                 pass
         _apply_win32_window_icon(self.root)
+        _enable_win32_composited(self.root)
         # Re-apply after 260ms to override CustomTkinter's internal 200ms default icon reset
-        self.root.after(260, lambda: _apply_win32_window_icon(self.root))
+        self.root.after(260, lambda: (_apply_win32_window_icon(self.root), _enable_win32_composited(self.root)))
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
         self.root.report_callback_exception = self._report_tk_exception
 
@@ -674,9 +721,11 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.3.6 · 零撕裂原生切页 + Gemini Web Skills 管理 + 物理只读锁 + Stop-Hook",
+            text="统一双工桌面引擎 v0.3.6 · Gemini 控本机 + 省额委派 + Skills 管理",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
+            anchor="w",
+            justify="left",
         )
         self.lbl_sub.pack(anchor="w")
 
@@ -1687,7 +1736,7 @@ class WinControlDesktopApp:
             self._refresh_logs()
         elif tab in ("总览与控制", "账号与接入"):
             if self._last_state:
-                with _win32_freeze_redraw(self.tabs._content_host):
+                with _win32_freeze_redraw(self.root):
                     self._render_unified_views(
                         self._last_state.get("cfg") or _read_cfg(),
                         self._last_state,

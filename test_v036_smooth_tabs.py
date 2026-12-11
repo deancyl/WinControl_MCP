@@ -39,6 +39,7 @@ def main() -> None:
             return 123456
 
     fake_u32 = mock.MagicMock()
+    fake_u32.GetAncestor.return_value = 999999
     fake_u32.SendMessageW.side_effect = lambda h, msg, wp, lp: calls.append((msg, wp)) or 0
     with mock.patch("tray_app.ctypes.windll.user32", fake_u32):
         try:
@@ -49,7 +50,7 @@ def main() -> None:
     check("freeze_redraw_always_restores_on_exception", calls == [(0x000B, 0), (0x000B, 1)], f"calls={calls}")
     check("freeze_redraw_flushes_redrawwindow", fake_u32.RedrawWindow.called)
 
-    # 3. Live offscreen Tk test of SmoothTabContainer 4-tab switching (zero overlap, idempotent, deferred callback)
+    # 3. Live offscreen Tk test of SmoothTabContainer 4-tab switching (offscreen place, 0 overlap, idempotent)
     root = ctk.CTk()
     root.withdraw()
     try:
@@ -60,14 +61,17 @@ def main() -> None:
         frames = {n: tabs.add(n) for n in names}
         root.update_idletasks()
 
-        check("initial_tab_is_first", tabs.get() == "总览与控制")
-        check("only_first_tab_mapped_initially", bool(frames["总览与控制"].grid_info()) and all(not frames[n].grid_info() for n in names[1:]))
+        def _onscreen_tabs() -> list[str]:
+            return [n for n in names if str(frames[n].place_info().get("x", "")) == "0"]
 
-        # Switch across all 4 tabs and verify strict single-tab visibility (0ms overlap)
+        check("initial_tab_is_first", tabs.get() == "总览与控制")
+        check("only_first_tab_onscreen_initially", _onscreen_tabs() == ["总览与控制"])
+
+        # Switch across all 4 tabs and verify strict single-tab onscreen (0ms overlap, no unmap)
         for target in ("账号与接入", "实时日志", "系统设置", "总览与控制"):
             tabs.set(target)
-            mapped = [n for n in names if frames[n].grid_info()]
-            check(f"single_mapped_on_{target}", mapped == [target], f"mapped={mapped}")
+            on = _onscreen_tabs()
+            check(f"single_onscreen_on_{target}", on == [target], f"onscreen={on}")
 
         # Idempotent re-select does not schedule redundant callback
         root.update()
