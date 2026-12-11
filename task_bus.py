@@ -263,6 +263,9 @@ class TaskBus:
             "patch_path": "",
             "attach_files": list(attach_files or []),
             "verify_cmd": verify_cmd or "",
+            "verify_gate_rejects": 0,
+            "verify_gate_tripped": False,
+            "last_verify_gate_output": "",
             "worker_pid": int(worker_pid) if worker_pid else os.getpid(),
             "created_at": now,
             "updated_at": now,
@@ -375,6 +378,32 @@ class TaskBus:
             self._cond.notify_all()
             return dict(target)
 
+    def record_verify_gate_reject(
+        self,
+        task_id: str,
+        *,
+        output: str,
+        exit_code: int,
+        max_rejects: int = 5,
+    ) -> dict[str, Any] | None:
+        """Record a failed Stop-Hook verify gate attempt without closing the task."""
+        red_out, c_red = self.redactor.redact_text((output or "")[:6000])
+        now = time.time()
+        with self._lock:
+            t = self._tasks.get(task_id)
+            if not t:
+                return None
+            cnt = int(t.get("verify_gate_rejects", 0) or 0) + 1
+            tripped = cnt >= max(1, int(max_rejects))
+            t["verify_gate_rejects"] = cnt
+            t["verify_gate_tripped"] = tripped
+            t["last_verify_gate_output"] = red_out
+            t["last_verify_gate_exit_code"] = int(exit_code)
+            t["updated_at"] = now
+            t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + c_red
+            self._save_tasks_locked()
+            return dict(t)
+
     def report_task_done(
         self,
         task_id: str,
@@ -392,8 +421,12 @@ class TaskBus:
         norm_status = status if status in TERMINAL_STATES else "completed"
         now = time.time()
         report_file = self.reports_dir / f"{task_id}.md"
+        max_full_bytes = 256 * 1024
+        raw_full = full_markdown or summary
+        if raw_full and len(raw_full.encode("utf-8", errors="replace")) > max_full_bytes:
+            raw_full = raw_full.encode("utf-8", errors="replace")[: max_full_bytes - 64].decode("utf-8", errors="ignore") + "\n\n... [truncated at 256KB cap] ..."
         red_summary, c1 = self.redactor.redact_text(summary)
-        red_full, c2 = self.redactor.redact_text(full_markdown or summary)
+        red_full, c2 = self.redactor.redact_text(raw_full)
         red_error, c3 = self.redactor.redact_text(error)
         red_next, c4 = self.redactor.redact_text(next_steps)
 

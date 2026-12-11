@@ -630,7 +630,7 @@ def main() -> int:
     proj_r = delegate_cli._render_rule("antigravity", BASE_DIR / "wincontrol.bat", scope="project")
     check(
         "skill_v034_template_clean_and_honors_console_default",
-        'version: "0.3.4"' in sk
+        f'version: "{delegate_cli.SKILL_VERSION}"' in sk
         and "{cli_str}" not in sk
         and "report_read_hint" in sk
         and "NotificationTimeoutSeconds" in sk

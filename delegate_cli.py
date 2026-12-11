@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.4 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
+"""WinControl_MCP v0.3.5 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
 
 Gives Antigravity, Codex, Claude Code, Cursor, and any terminal/scripted agent a
 0-token-wait delegation workflow powered by Gemini Web (Mode 2A: Live MCP Duplex,
@@ -22,9 +22,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.3.4"
+APP_VERSION = "0.3.5"
 SKILL_NAME = "wincontrol"
-SKILL_VERSION = "0.3.4"
+SKILL_VERSION = "0.3.5"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 
 SESSION_PRESETS: dict[str, dict[str, Any]] = {
@@ -942,6 +942,11 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         res = {"ok": False, "status": "failed", "exit_code": 2, "error": "必须提供 --task 或 --task-file"}
         _print_result(res, args.format)
         return 2
+
+    req_skills = [str(s).strip().lstrip("/") for s in (getattr(args, "skill", None) or []) if str(s).strip()]
+    if req_skills:
+        skill_prefix = " ".join(f"/{s}" for s in req_skills)
+        prompt = f"{skill_prefix}\n请按已安装的 {', '.join(req_skills)} skill 规范执行以下任务：\n{prompt}"
 
     model_cands = [x.strip() for x in (args.model or "").split(",") if x.strip()]
     ok_c, c_res = gw.create_task({
@@ -2003,6 +2008,130 @@ def cmd_uninstall_rule(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_account_from_cfg(cfg: dict[str, Any], account_hint: str) -> dict[str, Any]:
+    accs = get_accounts(cfg)
+    if not accs:
+        raise ValueError("config.json 中尚未配置任何 Gemini 账号。")
+    hint = (account_hint or "").strip().lower()
+    if not hint or hint == "auto":
+        return accs[0]
+    for a in accs:
+        if str(a.get("id", "")).lower() == hint or str(a.get("label", "")).lower() == hint:
+            return a
+    raise ValueError(f"未找到匹配的 Gemini 账号: '{account_hint}'")
+
+
+def cmd_skills(args: argparse.Namespace) -> int:
+    import gemini_skills
+
+    sub_cmd = str(getattr(args, "skills_cmd", "") or "").strip().lower()
+    cfg = load_config()
+    chrome_path = str((cfg.get("delegate") or {}).get("chrome_path", "") or "")
+    fmt = getattr(args, "format", "json") or "json"
+
+    try:
+        if sub_cmd == "presets":
+            items = gemini_skills.list_presets()
+            _print_result({"ok": True, "count": len(items), "presets": items}, fmt)
+            return 0
+
+        if sub_cmd == "list":
+            acc = _resolve_account_from_cfg(cfg, getattr(args, "account", "auto"))
+            res = gemini_skills.list_account_skills(
+                acc, chrome_path=chrome_path, use_cache=(not bool(getattr(args, "refresh", False)))
+            )
+            _print_result(res, fmt)
+            return 0 if res.get("ok") else 1
+
+        if sub_cmd == "inspect":
+            acc = _resolve_account_from_cfg(cfg, getattr(args, "account", "auto"))
+            res = gemini_skills.inspect_account_skill(acc, args.name, chrome_path=chrome_path)
+            _print_result(res, fmt)
+            return 0 if res.get("ok") else 1
+
+        if sub_cmd == "export":
+            acc = _resolve_account_from_cfg(cfg, getattr(args, "account", "auto"))
+            res = gemini_skills.export_account_skill_zip(acc, args.name, args.out, chrome_path=chrome_path)
+            _print_result(res, fmt)
+            return 0 if res.get("ok") else 1
+
+        if sub_cmd == "install":
+            acc = _resolve_account_from_cfg(cfg, getattr(args, "account", "auto"))
+            on_conflict = getattr(args, "on_conflict", "skip") or "skip"
+            rename_to = getattr(args, "rename_to", "") or ""
+            if getattr(args, "all_presets", False):
+                results = []
+                for pr in gemini_skills.list_presets():
+                    if pr["scope"] != "builtin":
+                        continue
+                    pkg = gemini_skills.load_skill_source(Path(pr["path"]))
+                    r = gemini_skills.install_skill_to_account(acc, pkg, on_conflict=on_conflict, chrome_path=chrome_path)
+                    results.append(r)
+                ok_all = all(r.get("ok") for r in results)
+                _print_result({"ok": ok_all, "account_id": acc.get("id", ""), "results": results}, fmt)
+                return 0 if ok_all else 1
+
+            src_path = getattr(args, "file", "") or getattr(args, "dir", "") or getattr(args, "zip", "")
+            preset_name = getattr(args, "preset", "") or ""
+            if preset_name:
+                pkg = gemini_skills.load_preset(preset_name)
+            elif src_path:
+                pkg = gemini_skills.load_skill_source(Path(src_path))
+            else:
+                raise ValueError("必须指定 --preset、--all-presets、--file、--dir 或 --zip 之一。")
+            res = gemini_skills.install_skill_to_account(
+                acc, pkg, on_conflict=on_conflict, rename_to=rename_to, chrome_path=chrome_path
+            )
+            _print_result(res, fmt)
+            return 0 if res.get("ok") else 1
+
+        if sub_cmd == "delete":
+            acc = _resolve_account_from_cfg(cfg, getattr(args, "account", "auto"))
+            mode = "uninstall" if getattr(args, "uninstall_only", False) else "delete"
+            res = gemini_skills.remove_account_skill(acc, args.name, mode=mode, chrome_path=chrome_path)
+            _print_result(res, fmt)
+            return 0 if res.get("ok") else 1
+
+        if sub_cmd == "save-preset":
+            src_path = getattr(args, "file", "") or getattr(args, "dir", "") or getattr(args, "zip", "")
+            from_acc = getattr(args, "from_account", "") or ""
+            if from_acc:
+                import tempfile
+                acc = _resolve_account_from_cfg(cfg, from_acc)
+                with tempfile.TemporaryDirectory(prefix="wc_cli_sp_") as td:
+                    ex = gemini_skills.export_account_skill_zip(acc, args.name, td, chrome_path=chrome_path)
+                    if not ex.get("ok") or not ex.get("zip_path"):
+                        _print_result(ex, fmt)
+                        return 1
+                    pkg = gemini_skills.load_skill_source(Path(ex["zip_path"]))
+            elif src_path:
+                pkg = gemini_skills.load_skill_source(Path(src_path))
+            else:
+                raise ValueError("必须指定 --file/--dir/--zip 或 --from-account。")
+            res = gemini_skills.save_user_preset(
+                pkg,
+                title_zh=getattr(args, "title_zh", "") or "",
+                summary_zh=getattr(args, "summary_zh", "") or "",
+            )
+            _print_result(res, fmt)
+            return 0
+
+        if sub_cmd == "clone":
+            src = _resolve_account_from_cfg(cfg, getattr(args, "from_account", ""))
+            dst = _resolve_account_from_cfg(cfg, getattr(args, "to_account", ""))
+            res = gemini_skills.clone_skills_between_accounts(
+                src, dst, [args.name], on_conflict=getattr(args, "on_conflict", "skip") or "skip", chrome_path=chrome_path
+            )
+            _print_result(res, fmt)
+            return 0 if res.get("ok") else 1
+
+        _print_result({"ok": False, "error": f"Unknown skills subcommand: {sub_cmd}"}, fmt)
+        return 2
+    except Exception as exc:
+        _print_result({"ok": False, "error": str(exc)}, fmt)
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="wincontrol", description=f"WinControl_MCP v{APP_VERSION} Unified Duplex CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2019,6 +2148,7 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--preset", choices=["inherit", "balanced", "chat_high", "task_neon", "chat_fast"], default="inherit", help="Session preset override (default: inherit console config)")
     pd.add_argument("--ui-mode", choices=["inherit", "auto", "chat", "task"], default="inherit", help="Gemini Web mode override (default: inherit console preset)")
     pd.add_argument("--thinking-level", choices=["inherit", "auto", "low", "medium", "high"], default="inherit", help="Chat 4 Neon thinking level override (default: inherit console preset)")
+    pd.add_argument("--skill", action="append", default=[], help="Optional Gemini Web skill name to invoke (repeatable)")
     pd.add_argument("--attach", action="append", default=[], help="Attach local image/PDF/file (repeatable)")
     pd.add_argument("--attach-any", action="store_true", help="Allow attaching files outside workspace roots")
     pd.add_argument("--context-file", action="append", default=[], help="Context file to bundle on fallback mode")
@@ -2089,6 +2219,71 @@ def build_parser() -> argparse.ArgumentParser:
     pur.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")
     pur.add_argument("--format", choices=["json", "text"], default="json")
     pur.set_defaults(func=cmd_uninstall_rule)
+
+    # skills (v0.3.5 Gemini Web native Skills management)
+    psk = sub.add_parser("skills", help="Manage Gemini Web native Skills & WinControl preset library")
+    sk_sub = psk.add_subparsers(dest="skills_cmd", required=True)
+
+    sk_list = sk_sub.add_parser("list", help="List installed & gallery skills for a Gemini account")
+    sk_list.add_argument("--account", default="auto")
+    sk_list.add_argument("--refresh", action="store_true", help="Force live CDP fetch instead of cache")
+    sk_list.add_argument("--format", choices=["json", "text"], default="json")
+    sk_list.set_defaults(func=cmd_skills)
+
+    sk_insp = sk_sub.add_parser("inspect", help="Read-only inspect a skill's full SKILL.md from an account")
+    sk_insp.add_argument("--account", default="auto")
+    sk_insp.add_argument("--name", required=True)
+    sk_insp.add_argument("--format", choices=["json", "text"], default="json")
+    sk_insp.set_defaults(func=cmd_skills)
+
+    sk_exp = sk_sub.add_parser("export", help="Download a skill as official .zip from an account")
+    sk_exp.add_argument("--account", default="auto")
+    sk_exp.add_argument("--name", required=True)
+    sk_exp.add_argument("--out", required=True)
+    sk_exp.add_argument("--format", choices=["json", "text"], default="json")
+    sk_exp.set_defaults(func=cmd_skills)
+
+    sk_pre = sk_sub.add_parser("presets", help="List built-in and user custom Gemini Web skill presets")
+    sk_pre.add_argument("--format", choices=["json", "text"], default="json")
+    sk_pre.set_defaults(func=cmd_skills)
+
+    sk_ins = sk_sub.add_parser("install", help="Install a preset or local SKILL.md/dir/.zip onto a Gemini account")
+    sk_ins.add_argument("--account", default="auto")
+    sk_ins.add_argument("--preset", default="")
+    sk_ins.add_argument("--all-presets", action="store_true")
+    sk_ins.add_argument("--file", default="")
+    sk_ins.add_argument("--dir", default="")
+    sk_ins.add_argument("--zip", default="")
+    sk_ins.add_argument("--on-conflict", choices=["skip", "replace", "rename"], default="skip")
+    sk_ins.add_argument("--rename-to", default="")
+    sk_ins.add_argument("--format", choices=["json", "text"], default="json")
+    sk_ins.set_defaults(func=cmd_skills)
+
+    sk_del = sk_sub.add_parser("delete", help="Delete or uninstall a skill from a Gemini account")
+    sk_del.add_argument("--account", default="auto")
+    sk_del.add_argument("--name", required=True)
+    sk_del.add_argument("--uninstall-only", action="store_true")
+    sk_del.add_argument("--format", choices=["json", "text"], default="json")
+    sk_del.set_defaults(func=cmd_skills)
+
+    sk_sp = sk_sub.add_parser("save-preset", help="Save a local skill or account skill into user custom presets")
+    sk_sp.add_argument("--name", default="")
+    sk_sp.add_argument("--file", default="")
+    sk_sp.add_argument("--dir", default="")
+    sk_sp.add_argument("--zip", default="")
+    sk_sp.add_argument("--from-account", default="")
+    sk_sp.add_argument("--title-zh", default="")
+    sk_sp.add_argument("--summary-zh", default="")
+    sk_sp.add_argument("--format", choices=["json", "text"], default="json")
+    sk_sp.set_defaults(func=cmd_skills)
+
+    sk_cl = sk_sub.add_parser("clone", help="Clone a skill from one Gemini account to another")
+    sk_cl.add_argument("--from", dest="from_account", required=True)
+    sk_cl.add_argument("--to", dest="to_account", required=True)
+    sk_cl.add_argument("--name", required=True)
+    sk_cl.add_argument("--on-conflict", choices=["skip", "replace", "rename"], default="skip")
+    sk_cl.add_argument("--format", choices=["json", "text"], default="json")
+    sk_cl.set_defaults(func=cmd_skills)
 
     return p
 

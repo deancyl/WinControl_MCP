@@ -167,6 +167,7 @@ class CheckpointStore:
         display_path: str,
         action: str,
         client: str = "",
+        batch_id: str = "",
     ) -> tuple[str, str]:
         """Capture pre-mutation file state. Returns (checkpoint_id, note)."""
         with self._lock:
@@ -192,6 +193,7 @@ class CheckpointStore:
 
             entry = {
                 "id": cp_id,
+                "batch_id": (batch_id or "").strip(),
                 "created_at": time.time(),
                 "path": str(fp.resolve()),
                 "display_path": display_path,
@@ -239,6 +241,7 @@ class CheckpointStore:
             out.append(
                 {
                     "id": e.get("id", ""),
+                    "batch_id": str(e.get("batch_id", "") or ""),
                     "created_at": float(e.get("created_at", 0.0) or 0.0),
                     "display_path": dp or ap,
                     "path": ap,
@@ -252,6 +255,48 @@ class CheckpointStore:
             if len(out) >= lim:
                 break
         return out
+
+    def restore_batch(
+        self,
+        batch_id: str,
+        safe_path_fn: Callable[[str], Path],
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically restore all checkpoints belonging to `batch_id` in reverse order."""
+        bid = (batch_id or "").strip()
+        if not bid:
+            return {"ok": False, "error": "batch_id is required"}
+        with self._lock:
+            entries = self._load_index_locked()
+            matched = [e for e in entries if str(e.get("batch_id", "") or "") == bid]
+        if not matched:
+            return {"ok": False, "error": f"Batch checkpoint not found: {bid}"}
+
+        restored: list[str] = []
+        errors: list[str] = []
+        for entry in reversed(matched):
+            cid = str(entry.get("id", ""))
+            res = self.restore_checkpoint(cid, safe_path_fn, force=force)
+            dp = str(entry.get("display_path") or entry.get("path") or cid)
+            if res.get("ok"):
+                restored.append(dp)
+            else:
+                errors.append(f"{dp}: {res.get('error', 'restore failed')}")
+        if errors:
+            return {
+                "ok": False,
+                "batch_id": bid,
+                "restored": restored,
+                "errors": errors,
+                "error": f"Batch restore partially failed ({len(restored)}/{len(matched)}): {'; '.join(errors)}",
+            }
+        return {
+            "ok": True,
+            "batch_id": bid,
+            "restored": restored,
+            "message": f"Restored batch {bid} ({len(restored)} file(s): {', '.join(restored)}).",
+        }
 
     def _find_entry_locked(self, cp_id: str) -> dict[str, Any] | None:
         cid = (cp_id or "").strip()

@@ -1,0 +1,7 @@
+{
+  "name": "plan",
+  "category": "workflow",
+  "order": 10,
+  "title_zh": "先规划再动手 (/plan)",
+  "summary_zh": "零副作用只读探索、架构权衡与实施计划；连接 WinControl 时自动加载只读协议并支持 win_session_mode 物理只读锁。"
+}

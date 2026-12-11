@@ -1,0 +1,7 @@
+{
+  "name": "grill-me",
+  "category": "workflow",
+  "order": 60,
+  "title_zh": "苏格拉底需求拷问 (/grill-me)",
+  "summary_zh": "每次仅问 1 个高杠杆设计问题并附推荐答案，零副作用前置摸底后再对齐规格。"
+}

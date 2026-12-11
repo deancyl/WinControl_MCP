@@ -1,0 +1,7 @@
+{
+  "name": "watch",
+  "category": "workflow",
+  "order": 90,
+  "title_zh": "安全定时巡检 (/watch)",
+  "summary_zh": "带明确退出条件与自终止护栏的长任务定时监控与接力，无人值守严格防弹窗卡死。"
+}

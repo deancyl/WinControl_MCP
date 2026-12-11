@@ -1,0 +1,7 @@
+{
+  "name": "learn",
+  "category": "workflow",
+  "order": 70,
+  "title_zh": "经验沉淀 (/learn)",
+  "summary_zh": "从会话提炼可复用教训并先出评审提案；连接 WinControl 时严格隔离项目规则与全局配置，不污染全局。"
+}

@@ -1,0 +1,7 @@
+{
+  "name": "goal",
+  "category": "workflow",
+  "order": 20,
+  "title_zh": "自主端到端闭环 (/goal)",
+  "summary_zh": "锁定可验收标准、自主迭代修复并实证验收；连接 WinControl 时启用原子批量编辑、快检回滚与 Stop-Hook 证据门禁。"
+}

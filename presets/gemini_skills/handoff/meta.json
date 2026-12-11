@@ -1,0 +1,7 @@
+{
+  "name": "handoff",
+  "category": "workflow",
+  "order": 80,
+  "title_zh": "跨会话交接包 (/handoff)",
+  "summary_zh": "生成高保真、区分已验证与未验证的紧凑交接包；连接 WinControl 时支持单 RTT 快照与外置 win_workspace_note 落盘。"
+}

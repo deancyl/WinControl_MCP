@@ -1,4 +1,4 @@
-"""Pure-Python UI state aggregation for WinControl_MCP v0.3.4.
+"""Pure-Python UI state aggregation for WinControl_MCP v0.3.5.
 
 Single Source of Truth connecting:
 - Configured Gemini accounts (`delegate.accounts`)
@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 import delegate_cli
+import gemini_skills
 
 
 REASON_SHORT_ZH: dict[str, str] = {
@@ -101,6 +102,7 @@ def build_unified_accounts(
         }
     """
     configured = delegate_cli.get_accounts(cfg)
+    skills_cache = gemini_skills.load_skills_cache()
     probe_map: dict[str, dict[str, Any]] = {
         str(p.get("account_id", "")): p for p in (probes or []) if isinstance(p, dict)
     }
@@ -205,6 +207,15 @@ def build_unified_accounts(
         if is_executing:
             executing_count += 1
 
+        acc_skills_snap = skills_cache.get(aid) if isinstance(skills_cache, dict) else None
+        acc_installed_skills = (
+            [str(s.get("name", "")) for s in (acc_skills_snap.get("installed") or []) if isinstance(s, dict) and s.get("name")]
+            if isinstance(acc_skills_snap, dict)
+            else []
+        )
+        acc_skills_count = len(acc_installed_skills) if isinstance(acc_skills_snap, dict) else None
+        acc_skills_synced_at = float(acc_skills_snap.get("fetched_at", 0.0) or 0.0) if isinstance(acc_skills_snap, dict) else 0.0
+
         unified_list.append({
             "id": aid,
             "label": label,
@@ -232,6 +243,9 @@ def build_unified_accounts(
             "delegate_active_count": len(del_active),
             "is_ready": is_ready,
             "is_executing": is_executing,
+            "skills_count": acc_skills_count,
+            "skills_synced_at": acc_skills_synced_at,
+            "installed_skill_names": acc_installed_skills,
         })
 
     # Unclaimed active/executing remote sessions also contribute to global pill counts

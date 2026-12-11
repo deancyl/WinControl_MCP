@@ -1,0 +1,7 @@
+{
+  "name": "review",
+  "category": "workflow",
+  "order": 50,
+  "title_zh": "只读代码审查 (/review)",
+  "summary_zh": "按 P0/P1/P2 分级的严格只读审查与 Walkthrough；连接 WinControl 时先 --stat 后按文件切片防 8KB 截断漏审。"
+}

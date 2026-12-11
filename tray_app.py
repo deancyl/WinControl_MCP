@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.4 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.3.5 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 import cdp_driver
 import delegate_cli
+import skills_dialog
 import task_bus
 import ui_state
 
@@ -403,7 +404,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.3.4")
+        self.root.title("WinControl MCP 控制台 v0.3.5")
         self.root.geometry("940x690")
         self.root.minsize(860, 620)
         self._tk_icon_photo: Any = None
@@ -519,7 +520,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.3.4 · 4 档委派策略预设 + Chat High / Task 双工 + 运行时自愈",
+            text="统一双工桌面引擎 v0.3.5 · Gemini Web Skills 管理 + 物理只读锁 + Stop-Hook + 双工自愈",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -1601,6 +1602,7 @@ class WinControlDesktopApp:
             font=ctk.CTkFont(size=13, weight="bold"),
         ).pack(side="left")
         ctk.CTkButton(a_hdr, text="刷新状态", width=74, height=24, fg_color="#334155", command=self._refresh_delegate_async).pack(side="right", padx=(4, 0))
+        ctk.CTkButton(a_hdr, text="Web Skills", width=88, height=24, fg_color="#0f766e", hover_color="#115e59", command=lambda: self._open_skills_manager("")).pack(side="right", padx=4)
         ctk.CTkButton(a_hdr, text="+ 添加账号", width=88, height=24, fg_color="#1d4ed8", hover_color="#1e40af", command=lambda: self._open_account_editor(None)).pack(side="right", padx=4)
 
         self.delegate_acc_frame = ctk.CTkFrame(acc_card, fg_color="transparent", height=0)
@@ -1900,6 +1902,18 @@ class WinControlDesktopApp:
         ok = cdp_driver.bring_chrome_window_to_front("Gemini")
         if not ok:
             cdp_driver.bring_chrome_window_to_front("Chrome")
+
+    def _open_skills_manager(self, account_id: str = "") -> None:
+        cfg = _read_cfg()
+        accs = delegate_cli.get_accounts(cfg)
+        chrome_path = str((cfg.get("delegate") or {}).get("chrome_path", "") or "")
+        skills_dialog.GeminiSkillsDialog(
+            self.root,
+            accounts=accs,
+            initial_account_id=account_id,
+            chrome_path=chrome_path,
+            on_changed=self._refresh_delegate_async,
+        )
 
     def _open_account_editor(self, existing: dict[str, Any] | None) -> None:
         """Plain-language modal to add or edit a Gemini account slot."""
@@ -2335,6 +2349,7 @@ class WinControlDesktopApp:
                     a["mcp_ready"], a["downgrade_reason"], a["cooldown_sec"] // 10,
                     a["cooldown_task_sec"] // 10, a["cooldown_chat_sec"] // 10,
                     a["session_preset"], a["mcp_status"], a["mcp_tool_calls"], a["is_executing"],
+                    a.get("skills_count"),
                 )
                 for a in u_accs
             ],
@@ -2366,6 +2381,9 @@ class WinControlDesktopApp:
 
                 ctk.CTkButton(r1, text="删除", width=46, height=24, fg_color="#7f1d1d", hover_color="#991b1b", command=lambda aid=acc_id, lb=a["label"]: self._delete_account(aid, lb)).pack(side="right", padx=(4, 0))
                 ctk.CTkButton(r1, text="编辑", width=46, height=24, fg_color="#334155", hover_color="#475569", command=lambda ac=acc_cfg: self._open_account_editor(ac)).pack(side="right", padx=3)
+                sk_cnt = a.get("skills_count")
+                sk_lbl = f"Skills ({sk_cnt})" if isinstance(sk_cnt, int) else "Skills"
+                ctk.CTkButton(r1, text=sk_lbl, width=76, height=24, fg_color="#0f766e", hover_color="#115e59", command=lambda aid=acc_id: self._open_skills_manager(aid)).pack(side="right", padx=3)
                 ctk.CTkButton(r1, text="复制 URL", width=68, height=24, fg_color="#334155", hover_color="#475569", command=lambda aid=acc_id, lb=a["label"]: self._copy_account_mcp_url(aid, lb)).pack(side="right", padx=3)
                 ctk.CTkButton(r1, text="绑定 MCP", width=74, height=24, fg_color="#0284c7", hover_color="#0369a1", command=lambda ac=acc_cfg: self._open_account_devmode_guide(ac)).pack(side="right", padx=3)
                 ctk.CTkButton(
@@ -2405,6 +2423,8 @@ class WinControlDesktopApp:
                     rev_txt += f" · Chat冷却 {a['cooldown_chat_sec']}s(Task可用)"
                 elif a["cooldown_sec"] > 0:
                     rev_txt += f" · 冷却 {a['cooldown_sec']}s"
+                if isinstance(a.get("skills_count"), int):
+                    rev_txt += f" · Skills: {a['skills_count']}"
                 ctk.CTkLabel(r2, text=rev_txt, text_color=rev_col, font=ctk.CTkFont(size=11)).pack(side="left")
 
         # Unclaimed remote MCP connections banner (dynamically packed ONLY if anonymous remote connections exist)

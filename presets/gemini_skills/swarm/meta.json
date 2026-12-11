@@ -1,0 +1,7 @@
+{
+  "name": "swarm",
+  "category": "workflow",
+  "order": 30,
+  "title_zh": "多轨分工并行 (/swarm)",
+  "summary_zh": "将宽范围任务拆分为 2–4 条无重叠轨道并独立核验；连接 WinControl 时自动适配并发批量查询与文件所有权防锁。"
+}

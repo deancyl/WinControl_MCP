@@ -84,6 +84,12 @@ def gemini_devmode_url(authuser: int | None = None) -> str:
     return "https://gemini.google.com/devmode"
 
 
+def gemini_skills_url(authuser: int | None = None) -> str:
+    if authuser is not None and int(authuser) >= 0:
+        return f"https://gemini.google.com/u/{int(authuser)}/customize/skills"
+    return "https://gemini.google.com/customize/skills"
+
+
 def find_chrome_executable(custom_path: str = "") -> str:
     if custom_path and Path(custom_path).is_file():
         return str(Path(custom_path))
@@ -1440,25 +1446,102 @@ def _focus_and_clear_editor(cdp: Any, selectors: dict[str, list[str]]) -> dict[s
     return pt if isinstance(pt, dict) else None
 
 
-def _find_mention_option(cdp: Any, selectors: dict[str, list[str]], mention_app: str) -> dict[str, Any] | None:
+def _find_mention_option(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    mention_app: str,
+    *,
+    prefer_group: str = "connectors",
+) -> dict[str, Any] | None:
+    """Locate a mention dropdown option while preferring Connectors over Skills.
+
+    Gemini Web's `at-mentions-v2` dropdown lists Skills above Connectors and matches by
+    substring, so a Skill whose name contains `wincontrol` would otherwise hijack
+    `@WinControl`. Scoring prefers the target section (Connectors) and exact first-line
+    title matches.
+    """
     s_json = json.dumps(selectors["mention_options"], ensure_ascii=False)
     m_json = json.dumps(mention_app.strip().lstrip("@").lower(), ensure_ascii=False)
+    grp_json = json.dumps((prefer_group or "connectors").strip().lower(), ensure_ascii=False)
     js = f"""
 (() => {{
   const sels = {s_json};
   const needle = {m_json};
+  const preferGroup = {grp_json};
+
+  function classifyGroup(optEl) {{
+    // Walk up to find the nearest mention overlay container and inspect section headers above optEl
+    const container =
+      optEl.closest('.cdk-overlay-pane, [role="listbox"], .at-mentions-v2-menu, .at-mentions-menu') ||
+      optEl.parentElement;
+    if (!container) return 'unknown';
+    const optRect = optEl.getBoundingClientRect();
+    let bestY = -1;
+    let bestLabel = 'unknown';
+    const candidates = container.querySelectorAll('h1,h2,h3,h4,[role="presentation"],[class*="header"],[class*="title"],[class*="section"],[class*="category"],div,span');
+    for (const el of candidates) {{
+      if (el === optEl || el.contains(optEl) || optEl.contains(el)) continue;
+      if (el.children && el.children.length > 0) continue;
+      const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+      if (!t || t.length > 32) continue;
+      let grp = '';
+      if (t === 'connectors' || t === 'apps' || t === 'extensions' || t === '连接器' || t === '应用') grp = 'connectors';
+      else if (t === 'skills' || t === '技能') grp = 'skills';
+      else continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (r.top <= optRect.top + 4 && r.top >= bestY) {{
+        bestY = r.top;
+        bestLabel = grp;
+      }}
+    }}
+    return bestLabel;
+  }}
+
+  const seen = new Set();
+  const scored = [];
   for (const q of sels) {{
     const opts = Array.from(document.querySelectorAll(q));
     for (const o of opts) {{
+      if (seen.has(o)) continue;
+      seen.add(o);
       const r = o.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) continue;
-      const txt = (o.innerText || o.textContent || "").trim().toLowerCase();
-      if (txt && txt.includes(needle)) {{
-        return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, text: txt.slice(0, 80) }};
+      const rawTxt = (o.innerText || o.textContent || '').trim();
+      const txt = rawTxt.toLowerCase();
+      if (!txt || !txt.includes(needle)) continue;
+      const firstLine = (rawTxt.split(/\\r?\\n/)[0] || '').trim().toLowerCase();
+      const exact = firstLine === needle || txt === needle;
+      const grp = classifyGroup(o);
+
+      let score = 0;
+      if (preferGroup === 'connectors') {{
+        if (grp === 'connectors' && exact) score = 100;
+        else if (grp === 'connectors') score = 80;
+        else if (grp === 'unknown' && exact) score = 60;
+        else if (grp === 'unknown') score = 40;
+        else if (grp === 'skills') score = -100; // never hijack Connector with a Skill
+      }} else {{
+        if (grp === preferGroup && exact) score = 100;
+        else if (grp === preferGroup) score = 80;
+        else if (exact) score = 60;
+        else score = 40;
+      }}
+      if (score > 0) {{
+        scored.push({{
+          score,
+          x: r.left + r.width / 2,
+          y: r.top + r.height / 2,
+          text: firstLine.slice(0, 80) || txt.slice(0, 80),
+          group: grp,
+          exact,
+        }});
       }}
     }}
   }}
-  return null;
+  if (!scored.length) return null;
+  scored.sort((a, b) => b.score - a.score);
+  return scored[0];
 }})()
 """
     pt = cdp.eval_js(js, await_promise=False, timeout=4.0)

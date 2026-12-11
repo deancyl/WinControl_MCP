@@ -4,6 +4,25 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.3.5] - 2026-12-12
+
+### Gemini Web 原生 Skills 全生命周期管理、双核心零污染预设套件与 3 项网关硬增量 (`gemini_skills.py`, `skills_dialog.py`, `presets/gemini_skills/`, `server.py`, `checkpoints.py`, `task_bus.py`, `cdp_driver.py`, `delegate_cli.py`, `tray_app.py`, `ui_state.py`)
+- **Gemini Web 原生 Skills 自动化引擎 (`gemini_skills.py`)**：
+  - 完整实现 4 条实机验证的 Gemini Web `/customize/skills` 状态机：`Create → Upload` 两步弹窗 + `Zipping/Saving` 等待 + `<skill-editor-container>` 保存、`More options → Replace skill` 原位替换（保留 `card_id`）+ 5–15s 读后写传播退避轮询、`Edit manually → Save` 原位保存 + 显式 `Back to Skills`、`Download` 官方 `.zip` 导出；并引入 `__wc_reload_sentinel` + `customize-card` 优先水合等待消除 SPA 重载竞态。
+  - 纯离线校验器严格校验 kebab-case 命名、防 Zip Slip 路径穿越、平铺多文件包（`[SKILL.md, wincontrol.md]`）与交叉引用重命名；支持双层预设库（内置只读预设 + `%LOCALAPPDATA%\WinControl_MCP\user_skill_presets\` 本机自定义预设）及账号缓存（`.runtime/account_skills_cache.json`）。
+- **10 套经过 Gemini Web `4 Neon (High)` 3 轮对抗签收与 Task/Chat 双模式实机验证的内置预设 (`presets/gemini_skills/`)**：
+  - 兜底基座正式命名为 **`win-ops`**（不含 `wincontrol` 子串），同步加固 `cdp_driver.py:_find_mention_option` 仅优先匹配 `Connectors` 分组，双保险根治 `at-mentions-v2` 中 `Skills` 劫持 `@WinControl` 的 P0 缺陷。
+  - 9 个工作流（`plan`、`goal`、`swarm`、`boost`、`review`、`grill-me`、`learn`、`handoff`、`watch`）采用 **纯净化 `SKILL.md`（零 WinControl 术语）+ 平铺伴随文件 `wincontrol.md`（RO/RW 双核心分离）**：未挂载 `@WinControl` 时零术语泄露、不偷读伴随文件；挂载 `@WinControl` 后自动加载并精准路由 27 个真实工具。
+- **独立桌面 Skill 管理器 (`skills_dialog.py`) 与 CLI (`wincontrol skills`)**：
+  - 控制台 Tab 2 新增「`Web Skills`」总入口与每账号「`Skills (N)`」快捷按钮，支持同步列表、只读查看内容、导出 ZIP、存为本机预设、跨账号克隆、删除/卸载、本地 `.md`/文件夹/`.zip` 安装、手动新建及多选批量分发（默认开启「跳过同名」保护现有 Skill，可选「覆盖替换」或「加 `win-` 前缀另存共存」）。
+  - 新增 `wincontrol skills list|inspect|export|presets|install|delete|save-preset|clone` 命令组与 `wincontrol delegate --skill <name>` 触发联动。
+- **3 项高杠杆 WinControl 网关硬增量（MCP 工具总数 24 → 27）**：
+  - **`win_session_mode`（物理只读锁 — Hard Plan Lock）**：按 `mcp-session-id` 隔离并自动滑动续期，统一封堵全部 11 类写/执行/UI/ADB/Git/FS/剪贴板/任务强杀入口；`request_unlock` 即使在 L3 下也强制走桌面 30s 交互审批（fail-closed）。
+  - **`win_report_task_done` 升级**：补齐 `full_markdown`（256 KB 上限 + 脱敏）落盘，并新增同步 `verify_cmd` Stop-Hook 证据门禁（45s 超时、失败返回 `REJECTED_BY_VERIFY_GATE` 且不关闭 pending 任务、连拒 5 次自动熔断允许 `failed` 结单）。
+  - **`win_context_snapshot` + `win_workspace_note` + `batch_checkpoint_id`**：单 RTT 返回 ≤7 KB 分字段冷启动快照；工作区笔记隔离落盘于 `%LOCALAPPDATA%\WinControl_MCP\workspaces\`（0 业务仓库 Git 污染）；多文件 `win_edit(files=[...])` 生成 `batch_checkpoint_id` 支持 `win_checkpoints(action="restore_batch")` 一键整批原子回滚。
+
+---
+
 ## [v0.3.4] - 2026-12-11
 
 ### 4 档无歧义委派策略预设、Chat 4 Neon High / Task 原生双工与运行时自愈 (`cdp_driver.py`, `delegate_cli.py`, `task_bus.py`, `ui_state.py`, `tray_app.py`)

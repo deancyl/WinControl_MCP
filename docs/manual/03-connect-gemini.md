@@ -85,3 +85,23 @@
 1. 切回 **「总览与控制」**，确认 **「省额委派模式」** 开关已打开。
 2. 点击右侧绿色的 **`▶ 发测试任务`**。
 3. 观察下方 **「实时活动流」**：看到 `[反向 · ⚡ 完整模式]` 从「执行中」变为「已完成」，就代表整套双工引擎已经 100% 跑通！
+
+---
+
+## 五、管理与安装 Gemini Web 原生 Skills（v0.3.5 新特性）
+
+在 **「账号与接入」** 页面顶部点击 **`Web Skills`**，或直接点击任意账号卡片上的 **`Skills`** 按钮，即可打开独立管理窗口：
+
+1. **查看与备份账号已有 Skills**：
+   - 点击 **`🔄 同步账号 Skills`** 实时拉取该账号在 Gemini Web `/customize/skills` 中已安装的全部 Skill（同步后自动缓存，切页零延迟）。
+   - 支持 **`查看内容`**（纯只读预览全文）、**`导出 ZIP`**（官方无损导出）、**`存为预设`**（沉淀到本机自定义预设库，方便一键克隆给其他账号）、**`克隆到他号`** 与 **`删除`**。
+2. **一键安装 WinControl 内置 10 套预设 Skill（双 `.md` 零污染架构）**：
+   - 切换到 **「预设 Skill 库」**，内置 **`win-ops`**（核心必装）及 9 套 Antigravity 工作流（`plan`、`goal`、`swarm`、`boost`、`review`、`grill-me`、`learn`、`handoff`、`watch`）。
+   - **默认开启同名保护（跳过同名）**：若账号里已有同名 Skill（例如其他环境定制版），默认不会覆盖；可按需切换为 **`覆盖替换 (Replace)`** 或 **`加 win- 前缀另存共存`**（如 `win-plan`）。
+   - **纯 Web 零污染**：9 套工作流仅在会话挂载了 `@WinControl` 时自动加载伴随文件 `wincontrol.md`，普通纯网页对话零干扰。
+3. **命令行同样完整支持**：
+   ```powershell
+   wincontrol skills list --account deancyla --refresh
+   wincontrol skills presets
+   wincontrol skills install --account deancyla --preset win-ops --on-conflict skip
+   ```

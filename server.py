@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.4: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
+"""WinControl_MCP v0.3.5: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
 
 from __future__ import annotations
 
@@ -290,6 +290,95 @@ def _get_security_state() -> tuple[str, list[str]]:
 def _is_writes_paused() -> bool:
     _get_security_state()
     return bool(_PROFILE_CACHE.get("writes_paused", False))
+
+
+_CURRENT_SESSION_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_CURRENT_SESSION_ID", default="")
+_SESSION_RO_LOCK = threading.Lock()
+_SESSION_READONLY_LOCKS: dict[str, dict[str, Any]] = {}
+
+
+def _current_session_key() -> str:
+    sid = (_CURRENT_SESSION_ID.get() or "").strip()
+    if sid:
+        return f"sid:{sid}"
+    cid = (_CURRENT_CLIENT_ID.get() or "").strip() if "_CURRENT_CLIENT_ID" in globals() else ""
+    return f"cid:{cid}" if cid else "local:default"
+
+
+def _get_session_ro_lock(*, touch: bool = False) -> dict[str, Any] | None:
+    key = _current_session_key()
+    now = time.time()
+    with _SESSION_RO_LOCK:
+        entry = _SESSION_READONLY_LOCKS.get(key)
+        if not entry:
+            return None
+        if float(entry.get("expires_at", 0.0)) <= now:
+            _SESSION_READONLY_LOCKS.pop(key, None)
+            return None
+        if touch:
+            ttl = float(entry.get("ttl_sec", 1800.0) or 1800.0)
+            entry["expires_at"] = now + ttl
+            entry["last_seen"] = now
+        return dict(entry)
+
+
+def _check_mutation_blocked(action_label: str, detail: str = "") -> str | None:
+    """Unified write/exec fence: checks global writes_paused AND per-session Hard Read-Only Lock."""
+    if _is_writes_paused():
+        _audit(f"{action_label}_BLOCKED", f"writes_paused {detail}".strip())
+        return "Blocked (Emergency Write Pause): writes/exec are currently paused in WinControl tray."
+    lock = _get_session_ro_lock(touch=False)
+    if lock:
+        rem = max(1, int(float(lock["expires_at"]) - time.time()))
+        reason = str(lock.get("reason", "") or "")
+        r_tag = f" reason={reason}" if reason else ""
+        _audit(f"{action_label}_BLOCKED", f"session_readonly_lock {detail}".strip())
+        return (
+            f"Blocked (Session Read-Only Lock, {rem}s remaining{r_tag}): "
+            "this MCP session is locked in read-only planning/review mode. "
+            "Call `win_session_mode(action='request_unlock', reason=...)` for explicit desktop approval before mutating."
+        )
+    return None
+
+
+def _workspace_notes_base_dir() -> Path:
+    local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".cache")
+    return Path(local_app) / "WinControl_MCP" / "workspaces"
+
+
+def _resolve_workspace_note_dir(work_dir: Path) -> tuple[Path, str, str]:
+    """Compute an isolated external directory under %LOCALAPPDATA% keyed by git common dir + branch."""
+    git_common = ""
+    branch = "default"
+    try:
+        r_dir = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if r_dir.returncode == 0 and r_dir.stdout.strip():
+            gd = Path(r_dir.stdout.strip())
+            git_common = str((work_dir / gd).resolve() if not gd.is_absolute() else gd.resolve())
+        r_br = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(work_dir),
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if r_br.returncode == 0 and r_br.stdout.strip():
+            branch = r_br.stdout.strip()
+    except Exception:
+        pass
+    key_src = (git_common or str(work_dir.resolve())).lower()
+    repo_hash = hashlib.sha256(key_src.encode("utf-8", errors="ignore")).hexdigest()[:12]
+    branch_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", branch).strip("_")[:48] or "default"
+    out_dir = _workspace_notes_base_dir() / repo_hash / branch_slug
+    return out_dir, repo_hash, branch_slug
 
 
 def _set_writes_paused(paused: bool) -> bool:
@@ -1798,9 +1887,9 @@ def _prepare_exec_plan(
 
     Returns (True, plan_dict) or (False, blocked_message).
     """
-    if _is_writes_paused():
-        _audit(f"{action_label}_BLOCKED", f"writes_paused cmd={cmd_str[:140]}")
-        return False, "Blocked (Emergency Write Pause): writes/exec are currently paused in WinControl tray."
+    blk = _check_mutation_blocked(action_label, f"cmd={cmd_str[:140]}")
+    if blk:
+        return False, blk
 
     for pat in DANGEROUS_CMD_PATTERNS:
         if pat.search(cmd_str):
@@ -2057,9 +2146,10 @@ def win_edit(
 ) -> str:
     """Exact text replacement (single file or atomic multi-file `files`=[{path, hunks}]) with `dry_run`, compact diff, auto checkpoints, EOL/BOM preservation & inline `verify` + `rollback_on_fail`."""
     try:
-        if not dry_run and _is_writes_paused():
-            _audit("win_edit_BLOCKED", f"writes_paused path={path or '[batch]'}")
-            return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
+        if not dry_run:
+            blk = _check_mutation_blocked("win_edit", f"path={path or '[batch]'}")
+            if blk:
+                return blk
 
         # Build normalized plan list: [(fp, rel_disp, old_text, has_bom, new_text, ops_summary)]
         planned: list[tuple[Path, str, str, bool, str, str]] = []
@@ -2159,6 +2249,7 @@ def win_edit(
                 return f"Blocked (profile L0): {msg}"
 
         # 3. Pre-mutation checkpoints for every file (fail-closed if rollback_on_fail=True)
+        batch_cp_id = f"batch_{int(time.time())}_{uuid.uuid4().hex[:6]}" if len(planned) > 1 else ""
         cp_ids: list[tuple[Path, str, str]] = []
         for fp_i, rel_d, _, _, _, _ in planned:
             cp_id, cp_note = "", ""
@@ -2168,6 +2259,7 @@ def win_edit(
                     display_path=rel_d,
                     action="win_edit",
                     client=_current_client_label(),
+                    batch_id=batch_cp_id,
                 )
             except Exception as cp_exc:
                 cp_note = f"checkpoint_error: {cp_exc}"
@@ -2210,7 +2302,8 @@ def win_edit(
                 if d_txt:
                     res_lines.append(f"```diff\n{d_txt}\n```")
         else:
-            res_lines.append(f"Edited {len(planned)} files atomically:")
+            b_tag = f" batch_checkpoint_id={batch_cp_id}" if batch_cp_id else ""
+            res_lines.append(f"Edited {len(planned)} files atomically:{b_tag}")
             for idx, (_, rel_d, old_t, _, new_t, ops_p) in enumerate(planned):
                 cp_id = cp_ids[idx][2]
                 res_lines.append(f"- {rel_d} ({ops_p}) checkpoint_id={cp_id or '-'}")
@@ -2256,9 +2349,9 @@ def win_write(
 ) -> str:
     """Create, overwrite (overwrite=True), or append (append=True) a UTF-8 file (auto checkpoint, CAS expected_sha256, redaction guard & EOL/BOM preservation)."""
     try:
-        if _is_writes_paused():
-            _audit("win_write_BLOCKED", f"writes_paused path={path}")
-            return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
+        blk = _check_mutation_blocked("win_write", f"path={path}")
+        if blk:
+            return blk
 
         if redaction.contains_redacted_placeholder(content):
             return "Blocked (REDACTED_PLACEHOLDER_WRITEBACK): refused to write `[REDACTED` placeholder into file."
@@ -2365,25 +2458,29 @@ def win_checkpoints(
                 return f"Error: {res.get('error', 'diff failed')}"
             return str(res["diff"])
 
-        if act == "restore":
-            if _is_writes_paused():
-                _audit("win_checkpoints_BLOCKED", f"writes_paused cp={checkpoint_id}")
-                return "Blocked (Emergency Write Pause): writes/restore are currently paused in WinControl tray."
+        if act in ("restore", "restore_batch"):
+            blk = _check_mutation_blocked("win_checkpoints", f"cp={checkpoint_id}")
+            if blk:
+                return blk
             if not checkpoint_id.strip():
-                return "Error: checkpoint_id is required for action='restore'"
+                return f"Error: checkpoint_id (or batch_checkpoint_id) is required for action='{act}'"
             prof, _ = _get_security_state()
             if prof == "L0":
                 ok, msg = _request_desktop_approval("win_checkpoints", f"Restore checkpoint {checkpoint_id.strip()}")
                 if not ok:
                     _audit("win_checkpoints_BLOCKED", f"profile=L0 cp={checkpoint_id} ({msg})")
                     return f"Blocked (profile L0): {msg}"
-            res = CHECKPOINT_STORE.restore_checkpoint(checkpoint_id.strip(), _safe_path, force=force)
+            cid = checkpoint_id.strip()
+            if act == "restore_batch" or cid.startswith("batch_"):
+                res = CHECKPOINT_STORE.restore_batch(cid, _safe_path, force=force)
+            else:
+                res = CHECKPOINT_STORE.restore_checkpoint(cid, _safe_path, force=force)
             if not res.get("ok"):
                 return f"Error: {res.get('error', 'restore failed')}"
-            _audit("win_checkpoints_restore", f"cp={checkpoint_id.strip()} path={res.get('display_path', '')} force={force}")
+            _audit("win_checkpoints_restore", f"cp={cid} path={res.get('display_path', res.get('batch_id', ''))} force={force}")
             return str(res["message"])
 
-        return f"Error: unknown action '{action}'. Use 'list', 'diff', or 'restore'."
+        return f"Error: unknown action '{action}'. Use 'list', 'diff', 'restore', or 'restore_batch'."
     except Exception as exc:
         return f"Error: {exc}"
 
@@ -2490,9 +2587,9 @@ def win_exec(
 def win_run_python(code: str, cwd: str = ".", timeout_sec: int = 20, compact: bool = False) -> str:
     """Execute a multi-line Python 3 script cleanly (avoids PowerShell quoting issues; auto-backgrounds on timeout)."""
     try:
-        if _is_writes_paused():
-            _audit("win_run_python_BLOCKED", "writes_paused")
-            return "Blocked (Emergency Write Pause): writes/exec are currently paused in WinControl tray."
+        blk = _check_mutation_blocked("win_run_python")
+        if blk:
+            return blk
 
         prof, _ = _get_security_state()
         src = (code or "").strip()
@@ -2554,9 +2651,9 @@ def win_task_status(
                 return f"Task not found: {task_id}"
 
         if act == "kill":
-            if _is_writes_paused():
-                _audit("win_task_kill_BLOCKED", f"writes_paused task={rec.task_id}")
-                return "Blocked (Emergency Write Pause): task termination is paused in WinControl tray."
+            blk = _check_mutation_blocked("win_task_kill", f"task={rec.task_id}")
+            if blk:
+                return blk
             prof, _ = _get_security_state()
             if prof in {"L0", "L1"}:
                 return f"Blocked: security profile {prof} prohibits killing processes."
@@ -2821,9 +2918,9 @@ def win_ui_act(
 ) -> str:
     """Execute desktop UI action (UIA background-first in auto/background mode): focus|click|double_click|right_click|move|scroll|type|set_value|uia_invoke|hotkey|notify."""
     try:
-        if _is_writes_paused():
-            _audit("win_ui_act_BLOCKED", f"writes_paused action={action}")
-            return "Blocked (Emergency Write Pause): desktop UI actions are paused in WinControl tray."
+        blk = _check_mutation_blocked("win_ui_act", f"action={action}")
+        if blk:
+            return blk
         prof, _ = _get_security_state()
         if prof == "L0":
             return "Blocked (profile L0): read-only mode forbids UI input."
@@ -2986,9 +3083,9 @@ def win_adb(
 
         prof, allowlist = _get_security_state()
         if act in adb_bridge.WRITE_ACTIONS:
-            if _is_writes_paused():
-                _audit("win_adb_BLOCKED", f"writes_paused action={act}")
-                return [TextContent(type="text", text="Blocked (Emergency Write Pause): ADB device control/transfer is paused in WinControl tray.")]
+            blk = _check_mutation_blocked("win_adb", f"action={act}")
+            if blk:
+                return [TextContent(type="text", text=blk)]
             if prof == "L0":
                 return [TextContent(type="text", text="Blocked (profile L0): read-only mode forbids ADB device control/transfer.")]
             need_approval = False
@@ -3110,9 +3207,9 @@ def win_fs(
         act = (action or "").strip().lower()
         if act not in {"mkdir", "move", "copy", "delete"}:
             return "Error: action must be 'mkdir', 'move', 'copy', or 'delete'"
-        if _is_writes_paused():
-            _audit("win_fs_BLOCKED", f"writes_paused action={act} path={path}")
-            return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
+        blk = _check_mutation_blocked("win_fs", f"action={act} path={path}")
+        if blk:
+            return blk
 
         fp = _safe_path(path)
         prof, _ = _get_security_state()
@@ -3262,9 +3359,9 @@ def win_clipboard(action: str = "read", text: str = "") -> str:
             finally:
                 user32.CloseClipboard()
 
-        if _is_writes_paused():
-            _audit("win_clipboard_BLOCKED", "writes_paused action=write")
-            return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
+        blk = _check_mutation_blocked("win_clipboard", "action=write")
+        if blk:
+            return blk
         prof, _ = _get_security_state()
         if prof == "L0":
             ok, msg = _request_desktop_approval("win_clipboard", f"Write {len(text)} chars to clipboard")
@@ -3523,9 +3620,9 @@ def win_git(
 
         is_ro = act in _GIT_RO_ACTIONS or (act == "stash" and (mode or "push").strip().lower() == "list")
         if not is_ro:
-            if _is_writes_paused():
-                _audit("win_git_BLOCKED", f"writes_paused action={act}")
-                return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
+            blk = _check_mutation_blocked("win_git", f"action={act}")
+            if blk:
+                return blk
             prof, _ = _get_security_state()
             if prof == "L0":
                 if act in _GIT_GATED_ACTIONS:
@@ -3780,30 +3877,374 @@ def win_report_task_done(
     task_id: str,
     status: str = "completed",
     summary: str = "",
+    full_markdown: str = "",
     files_changed: list[str] | None = None,
     commands_run: list[str] | None = None,
     next_steps: str = "",
 ) -> str:
-    """Report completion of a delegated task back to the waiting local host agent (0-token-wait closure)."""
+    """Report completion of a delegated task back to the waiting local host agent (0-token-wait closure + Stop-Hook verify gate)."""
     try:
         tid = (task_id or "").strip()
         if not tid:
             return "Error: task_id is required"
+        norm_status = (status or "completed").strip().lower()
+        existing = TASK_BUS.get_task(tid)
+        if not existing:
+            return f"Error: unknown task_id '{tid}'"
+
+        # Stop-Hook Evidence Gate: when closing as `completed` on a task with `verify_cmd`, run it synchronously first
+        v_cmd = str(existing.get("verify_cmd", "") or "").strip()
+        max_rejects = 5
+        if norm_status == "completed" and v_cmd:
+            v_cwd_raw = str(existing.get("effective_cwd") or existing.get("cwd") or DEFAULT_ROOT)
+            v_dir = Path(v_cwd_raw)
+            if not v_dir.is_dir():
+                v_dir = DEFAULT_ROOT
+            env_u = os.environ.copy()
+            env_u["PYTHONIOENCODING"] = "utf-8"
+            env_u["PYTHONUTF8"] = "1"
+            try:
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", v_cmd],
+                    cwd=str(v_dir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=45,
+                    env=env_u,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                v_rc = int(proc.returncode)
+                raw_out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+            except subprocess.TimeoutExpired as te:
+                v_rc = 124
+                raw_out = f"verify_cmd timed out after 45s: {te}"
+            except Exception as ve:
+                v_rc = 1
+                raw_out = f"verify_cmd execution error: {ve}"
+
+            cleaned_out = _scrub_secrets(_clean_terminal_output(raw_out)).strip()[:4000]
+            if v_rc != 0:
+                rej = TASK_BUS.record_verify_gate_reject(
+                    tid,
+                    output=cleaned_out,
+                    exit_code=v_rc,
+                    max_rejects=max_rejects,
+                ) or {}
+                cnt = int(rej.get("verify_gate_rejects", 1) or 1)
+                tripped = bool(rej.get("verify_gate_tripped", False))
+                _audit("win_report_task_done_REJECTED", f"task_id={tid} rc={v_rc} rejects={cnt}/{max_rejects}")
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "code": "REJECTED_BY_VERIFY_GATE",
+                        "task_id": tid,
+                        "verify_cmd": v_cmd,
+                        "exit_code": v_rc,
+                        "reject_count": cnt,
+                        "max_rejects": max_rejects,
+                        "circuit_tripped": tripped,
+                        "output": cleaned_out,
+                        "hint": (
+                            "Circuit breaker tripped (5 failures): you may now call win_report_task_done with status='failed' and include diagnostics."
+                            if tripped
+                            else "Task remains open (not closed). Fix the failing verification check and call win_report_task_done again."
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
+
         updated = TASK_BUS.report_task_done(
             tid,
-            status=(status or "completed").strip().lower(),
+            status=norm_status,
             summary=summary or "",
+            full_markdown=full_markdown or "",
             files_changed=files_changed or [],
             commands_run=commands_run or [],
             next_steps=next_steps or "",
         )
         if not updated:
             return f"Error: unknown task_id '{tid}'"
-        _audit("win_report_task_done", f"task_id={tid} status={updated['status']}")
+        _audit("win_report_task_done", f"task_id={tid} status={updated['status']} full_len={len(full_markdown or '')}")
         return json.dumps(
-            {"ok": True, "task_id": tid, "status": updated["status"], "report_path": updated.get("report_path", "")},
+            {
+                "ok": True,
+                "task_id": tid,
+                "status": updated["status"],
+                "report_path": updated.get("report_path", ""),
+                "report_lines": int(updated.get("report_lines", 0) or 0),
+            },
             ensure_ascii=False,
         )
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=READ_ONLY)
+def win_session_mode(
+    action: str = "status",
+    ttl_sec: int = 1800,
+    reason: str = "",
+) -> str:
+    """Manage per-session Hard Read-Only Lock (Antigravity Hard Plan Lock): action='lock_readonly'|'status'|'request_unlock'."""
+    try:
+        act = (action or "status").strip().lower()
+        key = _current_session_key()
+        prof, _ = _get_security_state()
+        wp = _is_writes_paused()
+
+        if act == "status":
+            lock = _get_session_ro_lock(touch=True)
+            rem = max(0, int(float(lock["expires_at"]) - time.time())) if lock else 0
+            return json.dumps(
+                {
+                    "ok": True,
+                    "session_key": key,
+                    "readonly_locked": bool(lock),
+                    "remaining_sec": rem,
+                    "reason": str(lock.get("reason", "")) if lock else "",
+                    "security_profile": prof,
+                    "writes_paused": wp,
+                },
+                ensure_ascii=False,
+            )
+
+        if act == "lock_readonly":
+            ttl = max(60, min(int(ttl_sec or 1800), 7200))
+            now = time.time()
+            entry = {
+                "locked_at": now,
+                "last_seen": now,
+                "ttl_sec": ttl,
+                "expires_at": now + ttl,
+                "reason": (reason or "plan/review read-only lock").strip()[:200],
+            }
+            with _SESSION_RO_LOCK:
+                _SESSION_READONLY_LOCKS[key] = entry
+            _audit("win_session_mode", f"lock_readonly key={key} ttl={ttl}s reason={entry['reason'][:80]}")
+            return json.dumps(
+                {
+                    "ok": True,
+                    "session_key": key,
+                    "readonly_locked": True,
+                    "remaining_sec": ttl,
+                    "reason": entry["reason"],
+                },
+                ensure_ascii=False,
+            )
+
+        if act == "request_unlock":
+            lock = _get_session_ro_lock(touch=False)
+            if not lock:
+                return json.dumps({"ok": True, "session_key": key, "readonly_locked": False, "message": "Session is already unlocked."}, ensure_ascii=False)
+            # Always require explicit desktop confirmation even under L3
+            detail = f"Unlock session read-only lock ({key}): {(reason or 'user approved execution').strip()[:200]}"
+            ok, msg = _request_desktop_approval("win_session_mode", detail, timeout_sec=30.0)
+            if not ok:
+                _audit("win_session_mode_UNLOCK_DENIED", f"key={key} ({msg})")
+                return json.dumps(
+                    {"ok": False, "session_key": key, "readonly_locked": True, "error": f"Unlock denied: {msg}"},
+                    ensure_ascii=False,
+                )
+            with _SESSION_RO_LOCK:
+                _SESSION_READONLY_LOCKS.pop(key, None)
+            _audit("win_session_mode", f"unlocked key={key} decision={msg}")
+            return json.dumps(
+                {"ok": True, "session_key": key, "readonly_locked": False, "decision": msg},
+                ensure_ascii=False,
+            )
+
+        return json.dumps({"ok": False, "error": f"Unknown action '{action}'. Use 'status', 'lock_readonly', or 'request_unlock'."}, ensure_ascii=False)
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=READ_ONLY)
+def win_context_snapshot(
+    cwd: str = ".",
+    include_git: bool = True,
+    include_notes: bool = True,
+    include_checkpoints: bool = True,
+) -> str:
+    """Single-RTT cold-start workspace context snapshot (strictly <=7KB budgeted): rules, git state, external workspace notes, recent checkpoints, and security mode."""
+    try:
+        work_dir = _safe_path(cwd)
+        if not work_dir.is_dir():
+            return f"Error: directory not found: {cwd}"
+
+        prof, _ = _get_security_state()
+        lock = _get_session_ro_lock(touch=True)
+        out: dict[str, Any] = {
+            "cwd": _rel_display(work_dir),
+            "security": {
+                "profile": prof,
+                "writes_paused": _is_writes_paused(),
+                "session_readonly_locked": bool(lock),
+                "session_lock_remaining_sec": max(0, int(float(lock["expires_at"]) - time.time())) if lock else 0,
+            },
+        }
+
+        # 1. Project rules (budget <= 2000 chars)
+        rules_snippets: list[dict[str, Any]] = []
+        rules_budget = 2000
+        cand_rules: list[Path] = []
+        for name in ("GEMINI.md", "AGENTS.md", "CLAUDE.md"):
+            p = work_dir / name
+            if p.is_file():
+                cand_rules.append(p)
+        ag_rules = work_dir / ".agent" / "rules"
+        if ag_rules.is_dir():
+            cand_rules.extend(sorted(ag_rules.glob("*.md"))[:4])
+        for rp in cand_rules[:5]:
+            if rules_budget <= 120:
+                break
+            try:
+                raw = rp.read_text(encoding="utf-8", errors="replace")
+                snip = _scrub_secrets(raw[: min(rules_budget, 700)])
+                rules_snippets.append({"path": _rel_display(rp), "bytes": rp.stat().st_size, "preview": snip})
+                rules_budget -= len(snip)
+            except Exception:
+                pass
+        out["rules"] = rules_snippets
+
+        # 2. Git state (budget <= 1800 chars)
+        if include_git:
+            git_info: dict[str, Any] = {"is_repo": False}
+            try:
+                r_top = subprocess.run(
+                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=str(work_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                if r_top.returncode == 0:
+                    git_info["is_repo"] = True
+                    git_info["branch"] = r_top.stdout.strip()
+                    r_st = subprocess.run(
+                        ["git", "status", "-sb"],
+                        cwd=str(work_dir),
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                    git_info["status"] = _scrub_secrets(r_st.stdout.strip())[:700]
+                    r_log = subprocess.run(
+                        ["git", "log", "-n", "3", "--oneline"],
+                        cwd=str(work_dir),
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                    git_info["recent_commits"] = _scrub_secrets(r_log.stdout.strip())[:500]
+                    r_df = subprocess.run(
+                        ["git", "diff", "--stat"],
+                        cwd=str(work_dir),
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                    git_info["diff_stat"] = _scrub_secrets(r_df.stdout.strip())[:500]
+            except Exception:
+                pass
+            out["git"] = git_info
+
+        # 3. External workspace notes (budget <= 1800 chars)
+        if include_notes:
+            note_dir, repo_hash, branch_slug = _resolve_workspace_note_dir(work_dir)
+            notes_info: dict[str, Any] = {"workspace_key": f"{repo_hash}/{branch_slug}", "items": {}}
+            if note_dir.is_dir():
+                n_budget = 1600
+                for kind in ("plan", "goal", "handoff", "note"):
+                    nf = note_dir / f"{kind}.md"
+                    if nf.is_file() and n_budget > 80:
+                        txt = _scrub_secrets(nf.read_text(encoding="utf-8", errors="replace"))
+                        snip = txt[: min(n_budget, 420)]
+                        notes_info["items"][kind] = {"bytes": nf.stat().st_size, "preview": snip}
+                        n_budget -= len(snip)
+            out["notes"] = notes_info
+
+        # 4. Recent checkpoints (budget <= 800 chars)
+        if include_checkpoints:
+            cps = CHECKPOINT_STORE.list_checkpoints(limit=5)
+            out["checkpoints"] = [
+                {
+                    "id": c.get("id", ""),
+                    "batch_id": c.get("batch_id", ""),
+                    "path": c.get("display_path", ""),
+                    "action": c.get("action", ""),
+                }
+                for c in cps
+            ]
+
+        _audit("win_context_snapshot", f"cwd={_rel_display(work_dir)}")
+        return _truncate_output(json.dumps(out, ensure_ascii=False, indent=2), 7000)
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=WRITE_OP)
+def win_workspace_note(
+    action: str = "list",
+    kind: str = "note",
+    cwd: str = ".",
+    content: str = "",
+) -> str:
+    """Persist plan/goal/handoff/note markdown externally under %LOCALAPPDATA%\\WinControl_MCP\\workspaces\\ (zero Git repo pollution): action='list'|'read'|'write'|'clear'."""
+    try:
+        act = (action or "list").strip().lower()
+        k = (kind or "note").strip().lower()
+        allowed_kinds = {"plan", "goal", "handoff", "note"}
+        if k not in allowed_kinds:
+            return f"Error: invalid kind '{kind}'. Allowed: {sorted(allowed_kinds)}"
+        work_dir = _safe_path(cwd)
+        if not work_dir.is_dir():
+            return f"Error: directory not found: {cwd}"
+        note_dir, repo_hash, branch_slug = _resolve_workspace_note_dir(work_dir)
+        target_file = note_dir / f"{k}.md"
+
+        if act == "list":
+            items = []
+            if note_dir.is_dir():
+                for ak in sorted(allowed_kinds):
+                    fp = note_dir / f"{ak}.md"
+                    if fp.is_file():
+                        items.append({"kind": ak, "bytes": fp.stat().st_size, "mtime": fp.stat().st_mtime})
+            return json.dumps({"ok": True, "workspace_key": f"{repo_hash}/{branch_slug}", "notes": items}, ensure_ascii=False)
+
+        if act == "read":
+            if not target_file.is_file():
+                return json.dumps({"ok": True, "kind": k, "exists": False, "content": ""}, ensure_ascii=False)
+            txt = _scrub_secrets(target_file.read_text(encoding="utf-8", errors="replace"))
+            return _truncate_output(txt, MAX_OUTPUT_CHARS)
+
+        if act in ("write", "clear"):
+            blk = _check_mutation_blocked("win_workspace_note", f"action={act} kind={k}")
+            if blk:
+                return blk
+            if act == "clear":
+                if target_file.is_file():
+                    target_file.unlink(missing_ok=True)
+                _audit("win_workspace_note", f"clear key={repo_hash}/{branch_slug} kind={k}")
+                return json.dumps({"ok": True, "action": "clear", "kind": k}, ensure_ascii=False)
+            raw = content or ""
+            if len(raw.encode("utf-8", errors="replace")) > 65536:
+                return "Error: workspace note exceeds 64KB cap"
+            red_txt = _scrub_secrets(raw)
+            note_dir.mkdir(parents=True, exist_ok=True)
+            checkpoints._atomic_write_bytes(target_file, red_txt.encode("utf-8"), retries=3)
+            _audit("win_workspace_note", f"write key={repo_hash}/{branch_slug} kind={k} bytes={len(red_txt.encode('utf-8'))}")
+            return json.dumps(
+                {"ok": True, "action": "write", "kind": k, "workspace_key": f"{repo_hash}/{branch_slug}", "bytes": len(red_txt.encode("utf-8"))},
+                ensure_ascii=False,
+            )
+
+        return f"Error: unknown action '{action}'. Use 'list', 'read', 'write', or 'clear'."
     except Exception as exc:
         return f"Error: {exc}"
 
@@ -5211,6 +5652,9 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 await send(message)
 
             ctx_tok = _CURRENT_CLIENT_ID.set(client_id)
+            sid_tok = _CURRENT_SESSION_ID.set(mcp_sid or client_id)
+            if tool_name:
+                _get_session_ro_lock(touch=True)
             ok = True
             try:
                 await _mcp_app(scope, forward_receive, _tracking_send)
@@ -5222,6 +5666,7 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 ok = False
                 raise
             finally:
+                _CURRENT_SESSION_ID.reset(sid_tok)
                 _CURRENT_CLIENT_ID.reset(ctx_tok)
                 _client_track_end(
                     client_id=client_id,

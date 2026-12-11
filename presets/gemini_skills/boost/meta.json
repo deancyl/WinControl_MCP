@@ -1,0 +1,7 @@
+{
+  "name": "boost",
+  "category": "workflow",
+  "order": 40,
+  "title_zh": "多假设深度排障 (/boost)",
+  "summary_zh": "冻结现场、提出 2–4 个竞争假设并最小证伪；连接 WinControl 时结合端口/进程/日志与隔离 Python 复现。"
+}
