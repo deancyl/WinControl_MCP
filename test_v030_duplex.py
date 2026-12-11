@@ -230,23 +230,29 @@ def test_routing_and_install_rule() -> None:
     # DevMode URL helper for /u/7
     check("devmode_u7_url", cdp_driver.gemini_devmode_url(7) == "https://gemini.google.com/u/7/devmode")
 
-    # install-rule for Antigravity & Codex (including idempotency)
+    # install-rule for Antigravity & Codex (including idempotency) — isolated from real config.json
     with tempfile.TemporaryDirectory() as td:
-        rc_a = delegate_cli.main(["install-rule", "--agent", "antigravity", "--target", td, "--format", "json"])
-        rc_c1 = delegate_cli.main(["install-rule", "--agent", "codex", "--target", td, "--format", "json"])
-        rc_c2 = delegate_cli.main(["install-rule", "--agent", "codex", "--target", td, "--format", "json"])
-        ag_file = Path(td) / ".agent" / "rules" / "wincontrol-delegate.md"
-        cx_file = Path(td) / "AGENTS.md"
-        cx_txt = cx_file.read_text(encoding="utf-8") if cx_file.is_file() else ""
-        check(
-            "install_rule_antigravity_and_codex",
-            rc_a == 0
-            and rc_c1 == 0
-            and rc_c2 == 0
-            and ag_file.is_file()
-            and cx_file.is_file()
-            and cx_txt.count("<!-- WINCONTROL-DELEGATE:START -->") == 1,
-        )
+        orig_cfg_path = delegate_cli.CONFIG_PATH
+        delegate_cli.CONFIG_PATH = Path(td) / "test_config.json"
+        delegate_cli.CONFIG_PATH.write_text("{}", encoding="utf-8")
+        try:
+            rc_a = delegate_cli.main(["install-rule", "--agent", "antigravity", "--target", td, "--format", "json"])
+            rc_c1 = delegate_cli.main(["install-rule", "--agent", "codex", "--target", td, "--format", "json"])
+            rc_c2 = delegate_cli.main(["install-rule", "--agent", "codex", "--target", td, "--format", "json"])
+            ag_file = Path(td) / ".agent" / "rules" / "wincontrol-delegate.md"
+            cx_file = Path(td) / "AGENTS.md"
+            cx_txt = cx_file.read_text(encoding="utf-8") if cx_file.is_file() else ""
+            check(
+                "install_rule_antigravity_and_codex",
+                rc_a == 0
+                and rc_c1 == 0
+                and rc_c2 == 0
+                and ag_file.is_file()
+                and cx_file.is_file()
+                and cx_txt.count("<!-- WINCONTROL-DELEGATE:START -->") == 1,
+            )
+        finally:
+            delegate_cli.CONFIG_PATH = orig_cfg_path
 
 
 def test_mock_cdp_websocket() -> None:
@@ -376,20 +382,26 @@ def test_audit_hardening() -> None:
         lv = bus.get_last_verified_success()
         check("audit_last_verified_success", lv is not None and lv["task_id"] == t["task_id"])
 
-    # 3. Connected hosts scan + safe uninstall preserving unrelated AGENTS.md text
+    # 3. Connected hosts scan + safe uninstall preserving unrelated AGENTS.md text (isolated config)
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        agents_md = tmp / "AGENTS.md"
-        agents_md.write_text("# My Custom Project Rules\nKeep this line.\n", encoding="utf-8")
-        delegate_cli.main(["install-rule", "--agent", "codex", "--target", str(tmp), "--format", "json"])
-        found = delegate_cli.scan_connected_hosts({"allowed_roots": [str(tmp)], "delegate": {}})
-        check("audit_connected_hosts_autodiscover", any(h["agent"] == "codex" and h["valid"] for h in found))
-        delegate_cli.remove_host_rule("codex", tmp)
-        remain = agents_md.read_text(encoding="utf-8")
-        check(
-            "audit_uninstall_preserves_user_agents_md",
-            "Keep this line." in remain and "WINCONTROL-DELEGATE:START" not in remain,
-        )
+        orig_cfg_path = delegate_cli.CONFIG_PATH
+        delegate_cli.CONFIG_PATH = tmp / "test_config.json"
+        delegate_cli.CONFIG_PATH.write_text("{}", encoding="utf-8")
+        try:
+            agents_md = tmp / "AGENTS.md"
+            agents_md.write_text("# My Custom Project Rules\nKeep this line.\n", encoding="utf-8")
+            delegate_cli.main(["install-rule", "--agent", "codex", "--target", str(tmp), "--format", "json"])
+            found = delegate_cli.scan_connected_hosts({"allowed_roots": [str(tmp)], "delegate": {}})
+            check("audit_connected_hosts_autodiscover", any(h["agent"] == "codex" and h["valid"] for h in found))
+            delegate_cli.remove_host_rule("codex", tmp)
+            remain = agents_md.read_text(encoding="utf-8")
+            check(
+                "audit_uninstall_preserves_user_agents_md",
+                "Keep this line." in remain and "WINCONTROL-DELEGATE:START" not in remain,
+            )
+        finally:
+            delegate_cli.CONFIG_PATH = orig_cfg_path
 
     # 4. local_mcp_bridge loads cleanly with 3 lightweight tools
     import local_mcp_bridge
