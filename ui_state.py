@@ -1,4 +1,4 @@
-"""Pure-Python UI state aggregation for WinControl_MCP v0.3.1.
+"""Pure-Python UI state aggregation for WinControl_MCP v0.3.4.
 
 Single Source of Truth connecting:
 - Configured Gemini accounts (`delegate.accounts`)
@@ -23,6 +23,49 @@ REASON_SHORT_ZH: dict[str, str] = {
     "no_app_mention": "未填 @应用名",
     "account_rate_limited_fallback": "主力号冷却中",
 }
+
+MODE_EVENT_SHORT_ZH: dict[str, str] = {
+    "task_mode_cooling": "Task冷却已退Chat",
+    "task_quota_disabled": "Task额度受限已退Chat",
+    "task_button_missing": "账号无Task已退Chat",
+    "task_switch_unconfirmed": "Task切换未确认已退Chat",
+    "chat_pending_stall_to_task": "Chat假死已自愈升Task",
+    "chat_pending_stall_to_chat_auto": "Chat假死已兜底Auto",
+    "chat_refusal_to_task": "短拒答已自愈升Task",
+    "task_rate_limited_fallback_to_chat": "Task限流已回退Chat",
+}
+
+
+def _short_model_badge(resolved_model: str, ui_mode: str, thinking_level: str) -> str:
+    m_raw = str(resolved_model or "").strip()
+    ml = m_raw.lower()
+    if "neon" in ml or "deeper" in ml:
+        m_short = "Neon"
+    elif "hydrogen" in ml or "everyday" in ml:
+        m_short = "Hydrogen"
+    elif "auto" in ml:
+        m_short = "Auto"
+    else:
+        m_short = m_raw[:16] if m_raw else ""
+
+    um = str(ui_mode or "").strip().lower()
+    tl = str(thinking_level or "").strip().lower()
+    parts: list[str] = []
+    if um == "task":
+        parts.append("Task")
+        if m_short:
+            parts.append(m_short)
+    elif um == "chat":
+        parts.append("Chat")
+        if m_short and tl in ("low", "medium", "high"):
+            parts.append(f"{m_short}({tl.capitalize()})")
+        elif m_short:
+            parts.append(m_short)
+        elif tl in ("low", "medium", "high"):
+            parts.append(tl.capitalize())
+    elif m_short:
+        parts.append(m_short)
+    return " · ".join(parts)
 
 DELEGATE_STATUS_ZH: dict[str, str] = {
     "queued": "排队中",
@@ -132,7 +175,9 @@ def build_unified_accounts(
         bmode = str(rd.get("browser_mode", acc.get("browser_mode", "managed_profile")) or "managed_profile")
         authuser = int(rd.get("authuser", acc.get("authuser", 0)) or 0)
         cdp_port = int(rd.get("cdp_port", acc.get("cdp_port", 9222)) or 9222)
-        cd_rem = int((cooldowns.get(f"account:{aid}") or {}).get("remaining_sec", 0) or 0)
+        g_cd, c_cd, t_cd = delegate_cli.get_account_mode_cooldowns(cooldowns, aid)
+        cd_rem = max(g_cd, min(c_cd, t_cd))
+        acc_preset = delegate_cli.normalize_session_preset(acc.get("session_preset"), allow_inherit=True)
 
         mcp_buckets = matched_mcp.get(aid, [])
         mcp_status = "offline"
@@ -172,6 +217,14 @@ def build_unified_accounts(
             "downgrade_reason": downgrade_reason,
             "downgrade_short": REASON_SHORT_ZH.get(downgrade_reason, downgrade_reason),
             "cooldown_sec": cd_rem,
+            "cooldown_chat_sec": c_cd,
+            "cooldown_task_sec": t_cd,
+            "session_preset": acc_preset,
+            "session_preset_short": (
+                delegate_cli.SESSION_PRESETS[acc_preset]["short_label"]
+                if acc_preset in delegate_cli.SESSION_PRESETS
+                else ""
+            ),
             "mcp_status": mcp_status,
             "mcp_tool_calls": mcp_tool_calls,
             "mcp_last_seen": mcp_last_seen,
@@ -296,9 +349,27 @@ def build_unified_activity_feed(
             else:
                 mode_tag = "反向 · 省额委派"
 
+            sess_tag = _short_model_badge(
+                str(t.get("resolved_model", "") or ""),
+                str(t.get("resolved_ui_mode") or ("" if t.get("ui_mode") == "inherit" else t.get("ui_mode", "")) or ""),
+                str(t.get("resolved_thinking_level", "") or ""),
+            )
+            if sess_tag:
+                mode_tag = f"{mode_tag} · {sess_tag}"
+
             prompt = str(t.get("prompt", "") or "").replace("\n", " ").strip()
             summary = str(t.get("summary", "") or "").replace("\n", " ").strip()
             detail = summary[:140] if summary else str(t.get("downgrade_message", "") or "")[:140]
+            evt_tags: list[str] = []
+            esc_r = str(t.get("mode_escalated_reason", "") or "")
+            fb_r = str(t.get("ui_mode_fallback_reason", "") or "")
+            if esc_r:
+                evt_tags.append(MODE_EVENT_SHORT_ZH.get(esc_r, esc_r))
+            if fb_r:
+                evt_tags.append(MODE_EVENT_SHORT_ZH.get(fb_r, fb_r))
+            if evt_tags:
+                prefix = "[" + " / ".join(evt_tags) + "] "
+                detail = (prefix + detail)[:160]
             items.append({
                 "kind": "delegate",
                 "ts": ts,

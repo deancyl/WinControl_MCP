@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.3: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
+"""WinControl_MCP v0.3.4: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
 
 from __future__ import annotations
 
@@ -4919,7 +4919,9 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                     requested_mode=str(body.get("requested_mode", "auto") or "auto"),
                     account_id=str(body.get("account_id", "auto") or "auto"),
                     model_candidates=body.get("model_candidates") if isinstance(body.get("model_candidates"), list) else [],
-                    ui_mode=str(body.get("ui_mode", "auto") or "auto"),
+                    session_preset=str(body.get("session_preset", "inherit") or "inherit"),
+                    ui_mode=str(body.get("ui_mode", "inherit") or "inherit"),
+                    thinking_level=str(body.get("thinking_level", "inherit") or "inherit"),
                     allow_write=body.get("allow_write") if isinstance(body.get("allow_write"), list) else [],
                     forbid_write=body.get("forbid_write") if isinstance(body.get("forbid_write"), list) else [],
                     isolate=bool(body.get("isolate", False)),

@@ -393,6 +393,14 @@ class CdpClient:
             raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
         return res.get("result", {}).get("value")
 
+    def mouse_move(self, x: float, y: float) -> None:
+        """Trusted CDP mouse move (used for submenu hover such as Thinking level)."""
+        try:
+            self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=10.0)
+        except TimeoutError:
+            time.sleep(0.15)
+            self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=10.0)
+
     def mouse_click(self, x: float, y: float) -> None:
         """Trusted CDP mouse click with single non-mutating mouseMoved retry."""
         try:
@@ -434,7 +442,7 @@ class CdpClient:
 
 
 # ---------------------------------------------------------------------------
-# Pure-CSS Multi-Candidate Selectors & Gemini Web DOM Helpers (v0.3.3)
+# Pure-CSS Multi-Candidate Selectors & Gemini Web DOM Helpers (v0.3.4)
 # ---------------------------------------------------------------------------
 DEFAULT_SELECTORS: dict[str, list[str]] = {
     "prompt_input": [
@@ -456,6 +464,42 @@ DEFAULT_SELECTORS: dict[str, list[str]] = {
         "button[aria-label*='停止']",
         "button.stop-button",
         ".stop-icon",
+    ],
+    "ui_mode_buttons": [
+        "button.gem-segmented-button-action",
+        "button[role='tab']",
+    ],
+    "model_picker_button": [
+        "button[data-test-id='bard-mode-menu-button']",
+        "button[aria-label*='mode picker' i]",
+        "bard-mode-switcher button",
+        "button.mode-switcher",
+        "button[aria-label*='model' i]",
+        "button[aria-label*='模型']",
+    ],
+    "model_menu_items": [
+        ".cdk-overlay-pane gem-menu-item[role='menuitemradio']",
+        "gem-menu-item[role='menuitemradio']",
+        ".cdk-overlay-pane [role='menuitemradio']",
+        ".cdk-overlay-pane [role='menuitem']",
+        ".cdk-overlay-pane [role='option']",
+        "button.mat-mdc-menu-item",
+    ],
+    "thinking_level_triggers": [
+        ".cdk-overlay-pane gem-menu-item[role='menuitem']",
+        ".cdk-overlay-pane [role='menuitem']",
+        "gem-menu-item",
+    ],
+    "thinking_level_items": [
+        ".cdk-overlay-pane gem-menu-item[role='menuitemradio']",
+        ".cdk-overlay-pane [role='menuitemradio']",
+        "gem-menu-item[role='menuitemradio']",
+    ],
+    "copy_response_button": [
+        "button[aria-label='Copy response']",
+        "button[aria-label*='Copy response' i]",
+        "button[aria-label*='复制回答']",
+        "copy-button button",
     ],
     "response_containers": [
         "message-content",
@@ -481,16 +525,138 @@ DEFAULT_SELECTORS: dict[str, list[str]] = {
         "[data-test-id*='confirm']",
     ],
     "mention_options": [
+        ".cdk-overlay-pane button[role='menuitem']",
         "[role='listbox'] [role='option']",
         ".cdk-overlay-pane [role='option']",
         ".cdk-overlay-pane mat-option",
-        ".cdk-overlay-pane button[role='menuitem']",
         "mat-option",
     ],
 }
 
 _CONV_ID_RE = re.compile(r"/app/([a-zA-Z0-9_-]{8,})")
 _BLANK_HOME_RE = re.compile(r"^https://gemini\.google\.com(/u/\d+)?/app/?(\?.*)?$", re.IGNORECASE)
+
+_DOM_NOISE_LINE_RE = re.compile(
+    r"^(?:show thinking|hide thinking|thinking it through|working on it|creating plan|complete|done|zip|download|copy|copy code|gemini said|"
+    r"显示思考过程|隐藏思考过程|正在思考|正在规划|已完成|下载|复制)$",
+    re.IGNORECASE,
+)
+_DOM_TASK_STEP_RE = re.compile(
+    r"^(?:(?:unzipping|unpacking|extracting|inspecting|reading|analyzing|running|executing|creating|writing|editing|updating|checking|verifying|building|packaging|zipping|compressing|installing|testing|searching|listing|scanning|loading)\b.{0,180}(?:\.{3}|…)?|"
+    r"正在(?:解压|查看|读取|分析|检查|验证|运行|执行|创建|写入|更新|修改|修复|应用|整理|打包|压缩|安装|测试|搜索|列出|扫描|加载|构建|编译).{0,180}(?:\.{3}|…)?)$",
+    re.IGNORECASE,
+)
+_DOM_ARTIFACT_CARD_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,120}(?:\.[a-zA-Z0-9]{1,10}|[_-][a-zA-Z0-9_.-]+)$")
+_TASK_TRANSITIONAL_RE = re.compile(
+    r"^(?:thinking it through|working on it|planning|creating plan|running tools?|executing|正在思考|正在规划|正在执行)",
+    re.IGNORECASE,
+)
+_SHORT_REFUSAL_RE = re.compile(
+    r"(?:"
+    r"i(?:'m| am)\s+(?:sorry|unable|not able)|"
+    r"i\s+(?:cannot|can't)\s+(?:access|read|modify|execute|run|help with|fulfill|comply|assist with|directly access)|"
+    r"as an ai(?:\s+language model)?,?\s+i\s+(?:cannot|can't|don't have access)|"
+    r"don't have access to (?:your )?(?:local|computer|files|system|terminal)|"
+    r"无法(?:直接)?(?:访问|读取|操作|执行|修改)(?:您的?|你)?(?:本地|电脑|文件|系统|终端|目录)|"
+    r"作为(?:一个)?(?:人工智能|ai).*?(?:无法|不能)(?:访问|操作|执行)|"
+    r"抱歉[，,]?\s*我(?:无法|不能)(?:完成|访问|执行|处理)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def sanitize_gemini_dom_text(raw: str) -> str:
+    """Strip Task UI step chrome, Show thinking headers, ZIP badges, and trailing Complete labels
+    without mangling real Markdown prose or fenced code blocks."""
+    norm = str(raw or "").replace("\r\n", "\n")
+    if not norm.strip():
+        return ""
+    raw_lines = norm.split("\n")
+
+    # 1. Strip standalone `<artifact_name>\nZIP` download card badges outside fenced code blocks first
+    #    (must run before trailing noise trim, otherwise trailing `ZIP` gets trimmed leaving `<artifact_name>` orphaned).
+    no_zip_cards: list[str] = []
+    in_fence = False
+    removed_any = False
+    i = 0
+    while i < len(raw_lines):
+        line = raw_lines[i]
+        t = line.strip()
+        if re.match(r"^(?:`{3,}|~{3,})", t):
+            in_fence = not in_fence
+            no_zip_cards.append(line)
+            i += 1
+            continue
+        if not in_fence and _DOM_ARTIFACT_CARD_RE.match(t):
+            nxt = i + 1
+            while nxt < len(raw_lines) and nxt <= i + 2 and not raw_lines[nxt].strip():
+                nxt += 1
+            if nxt < len(raw_lines) and raw_lines[nxt].strip().upper() == "ZIP":
+                removed_any = True
+                i = nxt + 1
+                continue
+        no_zip_cards.append(line)
+        i += 1
+
+    # 2. Trim leading Task chrome & noise headers
+    start = 0
+    skipped_noise = 0
+    while start < len(no_zip_cards):
+        t = no_zip_cards[start].strip()
+        if not t:
+            start += 1
+            continue
+        if re.match(r"^#{1,6}\s+", t) or t.startswith("```") or t.startswith("<<<"):
+            break
+        if _DOM_NOISE_LINE_RE.match(t) or _DOM_TASK_STEP_RE.match(t):
+            start += 1
+            skipped_noise += 1
+            removed_any = True
+            continue
+        if skipped_noise > 0 and re.match(r"^[a-zA-Z0-9_.-]+\.(?:zip|md|txt|json|py|ts|js)$", t, re.IGNORECASE):
+            start += 1
+            removed_any = True
+            continue
+        break
+
+    # 3. Trim trailing UI labels (Complete / Done / Copy / ZIP)
+    end = len(no_zip_cards) - 1
+    while end >= start:
+        t = no_zip_cards[end].strip()
+        if not t:
+            end -= 1
+            continue
+        if _DOM_NOISE_LINE_RE.match(t):
+            end -= 1
+            removed_any = True
+            continue
+        break
+
+    if not removed_any:
+        return norm
+    return "\n".join(no_zip_cards[start : end + 1]).strip()
+
+
+def is_short_model_refusal(text: str) -> bool:
+    """Detect sporadic Chat short refusals (< 600 chars) suitable for single-shot Task escalation."""
+    cleaned = sanitize_gemini_dom_text(text)
+    if not cleaned or len(cleaned) >= 600:
+        return False
+    if "```" in cleaned:
+        return False
+    return bool(_SHORT_REFUSAL_RE.search(cleaned))
+
+
+def _is_task_transitional_reply(text: str, has_copy_btn: bool, task_step_count: int) -> bool:
+    """Guard against prematurely completing on Task planning placeholders before real output settles."""
+    if has_copy_btn:
+        return False
+    t = str(text or "").strip()
+    if not t:
+        return task_step_count > 0
+    if len(t) < 180 and _TASK_TRANSITIONAL_RE.search(t):
+        return True
+    return False
 
 
 def load_selectors() -> dict[str, list[str]]:
@@ -548,6 +714,14 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
   const inputEl = findFirst(S.prompt_input);
   const sendBtn = findFirst(S.send_button);
   const stopBtn = findFirst(S.stop_button);
+  const modePicker = findFirst(S.model_picker_button || []);
+  const uiModeBtn = findFirst(S.ui_mode_buttons || []);
+  const copyBtn = findFirst(S.copy_response_button || []);
+  let stopBtnPoint = null;
+  if (stopBtn) {{
+    const sr = stopBtn.getBoundingClientRect();
+    stopBtnPoint = {{ x: sr.left + sr.width / 2, y: sr.top + sr.height / 2 }};
+  }}
 
   const needsLogin =
     url.includes("accounts.google.com") ||
@@ -604,10 +778,14 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
   }}
 
   let thinkingTextLen = 0;
+  let taskStepCount = 0;
   for (const q of S.thinking_indicators) {{
     const nodes = Array.from(document.querySelectorAll(q));
     for (const n of nodes) {{
       thinkingTextLen += ((n.innerText || n.textContent || "").trim().length);
+      if (q === "remy-plan-pill" || q === "spark-thinking-steps") {{
+        taskStepCount += Math.max(1, n.querySelectorAll("li, [role='listitem'], .step, p").length);
+      }}
     }}
   }}
 
@@ -630,15 +808,20 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
     needsLogin,
     hasCaptcha,
     hasInput: Boolean(inputEl),
+    hasModePicker: Boolean(modePicker),
+    hasUiModeToggle: Boolean(uiModeBtn),
+    hasCopyBtn: Boolean(copyBtn),
     editorTextLen,
     hasSendBtn: Boolean(sendBtn),
     sendEnabled,
     isGenerating: Boolean(stopBtn),
+    stopBtnPoint,
     activeApprovalCard,
     rateLimited,
     responseCount,
     userCount,
     thinkingTextLen,
+    taskStepCount,
     lastReply,
   }};
 }})()
@@ -710,53 +893,373 @@ def capture_dom_diagnostics(
         return ""
 
 
-def _select_model_candidates_js(candidates: list[str]) -> str:
+def _select_model_candidates_js(candidates: list[str], picker_selectors: list[str] | None = None) -> str:
     cands_json = json.dumps([c.strip().lower() for c in candidates if c.strip()])
+    sels_json = json.dumps(picker_selectors or DEFAULT_SELECTORS["model_picker_button"], ensure_ascii=False)
     return f"""
 (() => {{
   const cands = {cands_json};
-  const picker = document.querySelector("[data-test-id='bard-mode-menu-button'], button.mode-switcher, button[aria-label*='model'], button[aria-label*='模型']");
+  const sels = {sels_json};
+  const isVis = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+  }};
+  let picker = null;
+  for (const q of sels) {{
+    picker = Array.from(document.querySelectorAll(q)).find(isVis);
+    if (picker) break;
+  }}
   if (!picker) return {{ ok: false, reason: "no_picker", visible: [] }};
   const r = picker.getBoundingClientRect();
   return {{
     ok: true,
     pickerPoint: {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }},
-    pickerText: (picker.innerText || "").trim(),
+    pickerText: (picker.innerText || picker.textContent || "").trim().replace(/\\s+/g, " "),
     cands
   }};
 }})()
 """
 
 
-def _list_model_options_js() -> str:
-    return r"""
-(() => {
-  const items = Array.from(document.querySelectorAll("[role='menuitem'], [role='option'], button.mat-mdc-menu-item"));
+def _list_model_options_js(item_selectors: list[str] | None = None) -> str:
+    sels_json = json.dumps(item_selectors or DEFAULT_SELECTORS["model_menu_items"], ensure_ascii=False)
+    return f"""
+(() => {{
+  const sels = {sels_json};
+  const isVis = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+  }};
   const seen = new Set();
   const out = [];
-  for (const el of items) {
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) continue;
-    const text = (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
-    if (!text || seen.has(text)) continue;
-    seen.add(text);
-    const disabled = Boolean(
-      el.disabled ||
-      el.getAttribute("aria-disabled") === "true" ||
-      el.classList.contains("mat-mdc-menu-item-disabled") ||
-      el.classList.contains("disabled") ||
-      el.querySelector("button[disabled], [aria-disabled='true']")
-    );
-    out.push({
-      text,
-      disabled,
-      x: rect.left + rect.width / 2,
-      y: rect.top + rect.height / 2
-    });
-  }
+  for (const q of sels) {{
+    const items = Array.from(document.querySelectorAll(q));
+    for (const el of items) {{
+      if (!isVis(el)) continue;
+      const text = (el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ");
+      if (!text || seen.has(text)) continue;
+      seen.add(text);
+      const rect = el.getBoundingClientRect();
+      const disabled = Boolean(
+        el.disabled ||
+        el.getAttribute("aria-disabled") === "true" ||
+        el.classList.contains("mat-mdc-menu-item-disabled") ||
+        el.classList.contains("disabled") ||
+        el.querySelector("button[disabled], [aria-disabled='true']")
+      );
+      const checked = el.getAttribute("aria-checked") === "true";
+      const role = el.getAttribute("role") || "";
+      out.push({{
+        text,
+        role,
+        checked,
+        disabled,
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2
+      }});
+    }}
+  }}
   return out;
-})()
+}})()
 """
+
+
+def _list_ui_mode_buttons_js(selectors: list[str] | None = None) -> str:
+    sels_json = json.dumps(selectors or DEFAULT_SELECTORS["ui_mode_buttons"], ensure_ascii=False)
+    return f"""
+(() => {{
+  const sels = {sels_json};
+  const isVis = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+  }};
+  const seen = new Set();
+  const out = [];
+  for (const q of sels) {{
+    for (const b of Array.from(document.querySelectorAll(q))) {{
+      if (!isVis(b)) continue;
+      const text = (b.innerText || b.textContent || "").trim().replace(/\\s+/g, " ");
+      if (!text || seen.has(text)) continue;
+      seen.add(text);
+      const r = b.getBoundingClientRect();
+      out.push({{
+        text,
+        pressed: b.getAttribute("aria-pressed") === "true" || b.getAttribute("aria-selected") === "true",
+        disabled: Boolean(b.disabled || b.getAttribute("aria-disabled") === "true"),
+        x: r.left + r.width / 2,
+        y: r.top + r.height / 2
+      }});
+    }}
+  }}
+  return out;
+}})()
+"""
+
+
+_MODEL_ALIAS_TOKENS: dict[str, tuple[str, ...]] = {
+    "neon": ("neon", "deeper analysis", "4 neon"),
+    "deeper analysis": ("deeper analysis", "neon", "4 neon"),
+    "hydrogen": ("hydrogen", "everyday help", "4 hydrogen"),
+    "everyday help": ("everyday help", "hydrogen", "4 hydrogen"),
+    "auto": ("auto", "adapts to your needs"),
+}
+
+_THINKING_LEVEL_PATTERNS: dict[str, re.Pattern[str]] = {
+    "low": re.compile(r"\b(?:low|fast and efficient)\b|低", re.IGNORECASE),
+    "medium": re.compile(r"\b(?:medium|balanced depth)\b|中", re.IGNORECASE),
+    "high": re.compile(r"\b(?:high|extra thorough)\b|高", re.IGNORECASE),
+}
+
+_THINKING_TRIGGER_RE = re.compile(r"thinking\s*level|思考等级|思考深度", re.IGNORECASE)
+
+
+def _match_model_candidate(option_text: str, cand: str) -> bool:
+    tl = option_text.strip().lower()
+    cl = cand.strip().lower()
+    if not tl or not cl:
+        return False
+    if _THINKING_TRIGGER_RE.search(tl):
+        return False
+    if any(pat.search(tl) for pat in _THINKING_LEVEL_PATTERNS.values()):
+        # Avoid accidentally matching Thinking level submenu items (Low/Medium/High) as models
+        if not any(tok in tl for tok in ("neon", "hydrogen", "auto", "gemini", "flash", "pro")):
+            return False
+    if cl in tl:
+        return True
+    for alias in _MODEL_ALIAS_TOKENS.get(cl, ()):
+        if alias in tl:
+            return True
+    return False
+
+
+def _wait_for_mode_controls(
+    cdp: Any,
+    probe_js: str,
+    *,
+    need_picker: bool = True,
+    need_toggle: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    timeout_sec: float = 8.0,
+    max_polls: int = 24,
+) -> dict[str, Any]:
+    """Wait briefly for bard-mode-menu-button and/or Chat|Task toggle hydration after ql-editor appears."""
+    deadline = time.time() + max(0.5, float(timeout_sec))
+    last_st: dict[str, Any] = {}
+    polls = 0
+    while time.time() < deadline and polls < max(1, int(max_polls)):
+        polls += 1
+        st = cdp.eval_js(probe_js, await_promise=False, timeout=5.0) or {}
+        last_st = st
+        picker_ok = (not need_picker) or bool(st.get("hasModePicker"))
+        toggle_ok = (not need_toggle) or bool(st.get("hasUiModeToggle"))
+        if picker_ok and toggle_ok:
+            return st
+        sleep_fn(0.35)
+    return last_st
+
+
+def _select_ui_mode_on_page(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    target_ui_mode: str,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[str, str]:
+    """Switch Gemini Chat | Task segmented control and verify aria-pressed.
+
+    Returns: (resolved_ui_mode, fallback_reason)
+    """
+    want = (target_ui_mode or "chat").strip().lower()
+    if want not in ("chat", "task"):
+        want = "chat"
+
+    btns = cdp.eval_js(_list_ui_mode_buttons_js(selectors.get("ui_mode_buttons")), await_promise=False, timeout=5.0) or []
+    if not isinstance(btns, list):
+        btns = []
+
+    def _find_btn(mode_name: str, items: list[dict[str, Any]]) -> dict[str, Any] | None:
+        pat = re.compile(r"\btask\b|任务", re.IGNORECASE) if mode_name == "task" else re.compile(r"\bchat\b|对话", re.IGNORECASE)
+        for b in items:
+            if pat.search(str(b.get("text", ""))):
+                return b
+        return None
+
+    target_btn = _find_btn(want, btns)
+    if want == "task":
+        if not target_btn:
+            return "chat", "task_button_missing"
+        if target_btn.get("disabled"):
+            return "chat", "task_quota_disabled"
+        if target_btn.get("pressed"):
+            return "task", ""
+        cdp.mouse_click(float(target_btn["x"]), float(target_btn["y"]))
+        verify_deadline = time.time() + 2.8
+        while time.time() < verify_deadline:
+            sleep_fn(0.35)
+            cur_btns = cdp.eval_js(_list_ui_mode_buttons_js(selectors.get("ui_mode_buttons")), await_promise=False, timeout=5.0) or []
+            tb = _find_btn("task", cur_btns if isinstance(cur_btns, list) else [])
+            if tb and tb.get("pressed"):
+                return "task", ""
+        return "chat", "task_switch_unconfirmed"
+
+    # want == "chat"
+    task_btn = _find_btn("task", btns)
+    if task_btn and task_btn.get("pressed") and target_btn and not target_btn.get("disabled"):
+        cdp.mouse_click(float(target_btn["x"]), float(target_btn["y"]))
+        sleep_fn(0.55)
+    return "chat", ""
+
+
+def _select_model_on_page(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    model_candidates: list[str],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    keep_menu_open: bool = False,
+) -> tuple[str, bool]:
+    """Select first available model matching model_candidates (supports gem-menu-item[role='menuitemradio']).
+
+    Returns: (resolved_model_text, menu_left_open)
+    """
+    sel_info = cdp.eval_js(
+        _select_model_candidates_js(model_candidates, selectors.get("model_picker_button")),
+        await_promise=False,
+        timeout=6.0,
+    ) or {}
+    if not sel_info.get("ok") or not sel_info.get("pickerPoint"):
+        return "", False
+
+    pt = sel_info["pickerPoint"]
+    picker_text = str(sel_info.get("pickerText", "") or "")
+
+    cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+    sleep_fn(0.55)
+    opts = cdp.eval_js(_list_model_options_js(selectors.get("model_menu_items")), await_promise=False, timeout=5.0) or []
+    if not isinstance(opts, list):
+        opts = []
+
+    for cand in model_candidates:
+        c = str(cand or "").strip()
+        if not c:
+            continue
+        matched = next(
+            (o for o in opts if not o.get("disabled") and _match_model_candidate(str(o.get("text", "")), c)),
+            None,
+        )
+        if matched:
+            resolved = str(matched.get("text", c))
+            if matched.get("checked"):
+                if not keep_menu_open:
+                    cdp.press_key("Escape", "Escape", 27)
+                    sleep_fn(0.2)
+                    return resolved, False
+                return resolved, True
+            cdp.mouse_click(float(matched["x"]), float(matched["y"]))
+            sleep_fn(0.45)
+            return resolved, False
+
+    cdp.press_key("Escape", "Escape", 27)
+    sleep_fn(0.25)
+    return picker_text, False
+
+
+def _select_thinking_level_on_page(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    level: str,
+    *,
+    menu_already_open: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> str:
+    """Select Thinking level (low/medium/high) under Gemini Chat model picker via hover + click fallback."""
+    lvl = (level or "").strip().lower()
+    if lvl not in _THINKING_LEVEL_PATTERNS:
+        if menu_already_open:
+            cdp.press_key("Escape", "Escape", 27)
+            sleep_fn(0.2)
+        return ""
+
+    pat = _THINKING_LEVEL_PATTERNS[lvl]
+    item_sels = selectors.get("thinking_level_items") or DEFAULT_SELECTORS["thinking_level_items"]
+    trig_sels = selectors.get("thinking_level_triggers") or DEFAULT_SELECTORS["thinking_level_triggers"]
+
+    if not menu_already_open:
+        sel_info = cdp.eval_js(
+            _select_model_candidates_js([], selectors.get("model_picker_button")),
+            await_promise=False,
+            timeout=6.0,
+        ) or {}
+        if not sel_info.get("ok") or not sel_info.get("pickerPoint"):
+            return ""
+        pt = sel_info["pickerPoint"]
+        cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+        sleep_fn(0.55)
+
+    def _try_pick_level() -> str:
+        items = cdp.eval_js(_list_model_options_js(item_sels), await_promise=False, timeout=5.0) or []
+        if not isinstance(items, list):
+            return ""
+        for it in items:
+            if it.get("disabled"):
+                continue
+            txt = str(it.get("text", "") or "")
+            if not pat.search(txt):
+                continue
+            if it.get("checked"):
+                cdp.press_key("Escape", "Escape", 27)
+                sleep_fn(0.2)
+                cdp.press_key("Escape", "Escape", 27)
+                sleep_fn(0.15)
+                return lvl
+            cdp.mouse_click(float(it["x"]), float(it["y"]))
+            sleep_fn(0.4)
+            cdp.press_key("Escape", "Escape", 27)
+            sleep_fn(0.15)
+            return lvl
+        return ""
+
+    # 1. Submenu may already be mounted directly in overlay
+    picked = _try_pick_level()
+    if picked:
+        return picked
+
+    # 2. Locate 'Thinking level' trigger, hover first (real Gemini opens submenu on mouseMoved), fallback to click
+    trigs = cdp.eval_js(_list_model_options_js(trig_sels), await_promise=False, timeout=5.0) or []
+    trigger = next(
+        (t for t in (trigs if isinstance(trigs, list) else []) if not t.get("disabled") and _THINKING_TRIGGER_RE.search(str(t.get("text", "")))),
+        None,
+    )
+    if trigger:
+        if hasattr(cdp, "mouse_move"):
+            cdp.mouse_move(float(trigger["x"]), float(trigger["y"]))
+        else:
+            cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": float(trigger["x"]), "y": float(trigger["y"])}, timeout=5.0)
+        sleep_fn(0.45)
+        picked = _try_pick_level()
+        if picked:
+            return picked
+
+        cdp.mouse_click(float(trigger["x"]), float(trigger["y"]))
+        sleep_fn(0.45)
+        picked = _try_pick_level()
+        if picked:
+            return picked
+
+    cdp.press_key("Escape", "Escape", 27)
+    sleep_fn(0.2)
+    cdp.press_key("Escape", "Escape", 27)
+    sleep_fn(0.15)
+    return ""
 
 
 def validate_attach_files(
@@ -802,33 +1305,39 @@ def open_or_reuse_gemini_tab(
     *,
     new_chat: bool = True,
     browser_mode: str = "managed_profile",
+    force_new_tab: bool = False,
 ) -> dict[str, Any]:
-    """Open or reuse a Gemini tab on the specified CDP port without leaking blank /app tabs."""
+    """Open or reuse a Gemini tab on the specified CDP port without leaking blank /app tabs.
+
+    When `force_new_tab=True` (used for cold-reset recovery after a stalled Chat turn),
+    always opens a clean `/app` tab instead of reusing a potentially dirty tab.
+    """
     target_url = gemini_app_url(authuser)
     slot_prefix = f"/u/{int(authuser)}/" if (authuser is not None and int(authuser) >= 0) else "/app"
-    targets = _http_get_json(f"http://127.0.0.1:{int(port)}/json/list", timeout=4.0)
-    if not isinstance(targets, list):
-        targets = []
+    if not force_new_tab:
+        targets = _http_get_json(f"http://127.0.0.1:{int(port)}/json/list", timeout=4.0)
+        if not isinstance(targets, list):
+            targets = []
 
-    if not new_chat:
+        if not new_chat:
+            for t in targets:
+                if t.get("type") == "page" and "gemini.google.com" in str(t.get("url", "")) and slot_prefix in str(t.get("url", "")):
+                    if t.get("webSocketDebuggerUrl"):
+                        return t
+
+        # Exact URL match first
         for t in targets:
-            if t.get("type") == "page" and "gemini.google.com" in str(t.get("url", "")) and slot_prefix in str(t.get("url", "")):
-                if t.get("webSocketDebuggerUrl"):
-                    return t
-
-    # Exact URL match first
-    for t in targets:
-        u = str(t.get("url", "")).rstrip("/")
-        if t.get("type") == "page" and u == target_url.rstrip("/") and t.get("webSocketDebuggerUrl"):
-            return t
-
-    # For dedicated managed_profile browsers, Google often redirects /u/1/app -> /u/0/app or /app;
-    # reuse any blank Gemini home tab instead of leaking endless blank tabs.
-    if browser_mode == "managed_profile":
-        for t in targets:
-            u = str(t.get("url", ""))
-            if t.get("type") == "page" and is_blank_gemini_home(u) and t.get("webSocketDebuggerUrl"):
+            u = str(t.get("url", "")).rstrip("/")
+            if t.get("type") == "page" and u == target_url.rstrip("/") and t.get("webSocketDebuggerUrl"):
                 return t
+
+        # For dedicated managed_profile browsers, Google often redirects /u/1/app -> /u/0/app or /app;
+        # reuse any blank Gemini home tab instead of leaking endless blank tabs.
+        if browser_mode == "managed_profile":
+            for t in targets:
+                u = str(t.get("url", ""))
+                if t.get("type") == "page" and is_blank_gemini_home(u) and t.get("webSocketDebuggerUrl"):
+                    return t
 
     enc = urllib.parse.quote(target_url, safe=":/?&=%")
     created = _http_put_json(f"http://127.0.0.1:{int(port)}/json/new?{enc}", timeout=5.0)
@@ -1001,8 +1510,9 @@ def _insert_mention_and_prompt(
     mention_clean = (mention_app or "").strip().lstrip("@")
     chip_confirmed = False
     if mention_clean:
+        # Attempt 1: single insert '@WinControl' (fast path in Chat)
         cdp.insert_text(f"@{mention_clean}")
-        opt_deadline = time.time() + 3.5
+        opt_deadline = time.time() + 1.4
         while time.time() < opt_deadline:
             opt_pt = _find_mention_option(cdp, selectors, mention_clean)
             if opt_pt:
@@ -1011,6 +1521,26 @@ def _insert_mention_and_prompt(
                 chip_confirmed = True
                 break
             sleep_fn(0.25)
+
+        # Attempt 2: two-beat '@' + pause + 'WinControl' (reliably triggers Connectors popup in Task & Chat)
+        if not chip_confirmed:
+            pt2 = _focus_and_clear_editor(cdp, selectors)
+            if pt2:
+                cdp.mouse_click(float(pt2["x"]), float(pt2["y"]))
+                sleep_fn(0.15)
+            cdp.insert_text("@")
+            sleep_fn(0.35)
+            cdp.insert_text(mention_clean)
+            opt_deadline2 = time.time() + 2.4
+            while time.time() < opt_deadline2:
+                opt_pt = _find_mention_option(cdp, selectors, mention_clean)
+                if opt_pt:
+                    cdp.mouse_click(float(opt_pt["x"]), float(opt_pt["y"]))
+                    sleep_fn(0.35)
+                    chip_confirmed = True
+                    break
+                sleep_fn(0.25)
+
         if not chip_confirmed:
             # Ensure editor stays focused and separate mention text from body
             cdp.insert_text(" ")
@@ -1095,14 +1625,18 @@ def run_gemini_web_turn(
     nonce: str,
     mention_app: str = "",
     model_candidates: list[str] | None = None,
+    ui_mode: str = "chat",
+    thinking_level: str = "",
     attach_files: list[Path] | None = None,
     timeout_sec: float = 240.0,
     idle_timeout_sec: float = 90.0,
     early_check_sec: float = 25.0,
+    chat_pending_stall_sec: float = 90.0,
     human_grace_sec: float = 120.0,
     poll_external_done: Callable[[], dict[str, Any] | None] | None = None,
     poll_gateway_progress: Callable[[], tuple[float, int, bool]] | None = None,
     on_conversation_url: Callable[[str], None] | None = None,
+    on_mode_resolved: Callable[[dict[str, str]], None] | None = None,
     on_awaiting_human: Callable[[str, str, str], None] | None = None,
     on_human_resolved: Callable[[], None] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
@@ -1111,7 +1645,7 @@ def run_gemini_web_turn(
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Execute one resilient Gemini Web turn via CDP (two-stage mention, 4-way submit verify, dual timeout & diagnostics)."""
+    """Execute one resilient Gemini Web turn via CDP (UI mode, model & thinking level, two-stage mention, Task/stall-aware Watchdog)."""
     selectors = load_selectors()
     probe_js = _build_probe_js(selectors)
     cdp = cdp_factory(ws_url) if cdp_factory is not None else CdpClient(ws_url, timeout=10.0)
@@ -1161,30 +1695,73 @@ def run_gemini_web_turn(
                 "diag_path": diag_p,
             }
 
-        # 2. Multi-candidate model selection (filtering disabled/upsell options)
+        # 2. Strict sequence: (a) wait hydration if needed -> (b) Chat/Task toggle -> (c) Model -> (d) Thinking level (Chat only)
+        requested_ui_mode = (ui_mode or "chat").strip().lower()
+        if requested_ui_mode not in ("chat", "task"):
+            requested_ui_mode = "chat"
+        requested_thinking = (thinking_level or "").strip().lower()
+        resolved_ui_mode = "chat"
+        ui_mode_fallback_reason = ""
         resolved_model = ""
+        resolved_thinking_level = ""
+
+        need_picker = bool(model_candidates or requested_thinking in _THINKING_LEVEL_PATTERNS)
+        need_toggle = bool(requested_ui_mode == "task")
+        need_mode_controls = need_picker or need_toggle
+        if need_mode_controls and (
+            (need_picker and not probe.get("hasModePicker"))
+            or (need_toggle and not probe.get("hasUiModeToggle"))
+        ):
+            hydrated = _wait_for_mode_controls(
+                cdp,
+                probe_js,
+                need_picker=need_picker,
+                need_toggle=need_toggle,
+                sleep_fn=sleep_fn,
+                timeout_sec=8.0,
+            )
+            if isinstance(hydrated, dict) and hydrated:
+                probe = hydrated
+
+        if requested_ui_mode == "task" or (need_mode_controls and probe.get("hasUiModeToggle")):
+            resolved_ui_mode, ui_mode_fallback_reason = _select_ui_mode_on_page(
+                cdp, selectors, requested_ui_mode, sleep_fn=sleep_fn
+            )
+        else:
+            resolved_ui_mode = "chat"
+
+        want_thinking = resolved_ui_mode == "chat" and requested_thinking in _THINKING_LEVEL_PATTERNS
+        menu_open_for_thinking = False
         if model_candidates:
-            sel_info = cdp.eval_js(_select_model_candidates_js(model_candidates), await_promise=False, timeout=6.0) or {}
-            if sel_info.get("ok") and sel_info.get("pickerPoint"):
-                pt = sel_info["pickerPoint"]
-                for cand in model_candidates:
-                    cand_l = cand.strip().lower()
-                    if not cand_l:
-                        continue
-                    cdp.mouse_click(float(pt["x"]), float(pt["y"]))
-                    sleep_fn(0.5)
-                    opts = cdp.eval_js(_list_model_options_js(), await_promise=False, timeout=5.0) or []
-                    matched = next(
-                        (o for o in opts if not o.get("disabled") and cand_l in str(o.get("text", "")).lower()),
-                        None,
-                    )
-                    if matched:
-                        cdp.mouse_click(float(matched["x"]), float(matched["y"]))
-                        sleep_fn(0.4)
-                        resolved_model = str(matched.get("text", cand))
-                        break
-                    cdp.press_key("Escape", "Escape", 27)
-                    sleep_fn(0.25)
+            resolved_model, menu_open_for_thinking = _select_model_on_page(
+                cdp,
+                selectors,
+                model_candidates,
+                sleep_fn=sleep_fn,
+                keep_menu_open=want_thinking,
+            )
+
+        if want_thinking:
+            resolved_thinking_level = _select_thinking_level_on_page(
+                cdp,
+                selectors,
+                requested_thinking,
+                menu_already_open=menu_open_for_thinking,
+                sleep_fn=sleep_fn,
+            )
+        elif resolved_ui_mode == "task":
+            resolved_thinking_level = "task_native"
+
+        if on_mode_resolved:
+            try:
+                on_mode_resolved({
+                    "resolved_ui_mode": resolved_ui_mode,
+                    "resolved_model": resolved_model,
+                    "resolved_thinking_level": resolved_thinking_level,
+                    "ui_mode_fallback_reason": ui_mode_fallback_reason,
+                })
+            except Exception:
+                pass
 
         # 3. Native file/image attachments via CDP DOM.setFileInputFiles
         if attach_files:
@@ -1256,6 +1833,9 @@ def run_gemini_web_turn(
                 "error": ins_err,
                 "reply": "",
                 "resolved_model": resolved_model,
+                "resolved_ui_mode": resolved_ui_mode,
+                "resolved_thinking_level": resolved_thinking_level,
+                "ui_mode_fallback_reason": ui_mode_fallback_reason,
                 "diag_path": diag_p,
             }
 
@@ -1283,6 +1863,9 @@ def run_gemini_web_turn(
                 "error": "已填入提示词并重试 3 轮发送，但输入框仍未清空且未进入生成态（已保存现场诊断快照，未浪费等待时间）。",
                 "reply": "",
                 "resolved_model": resolved_model,
+                "resolved_ui_mode": resolved_ui_mode,
+                "resolved_thinking_level": resolved_thinking_level,
+                "ui_mode_fallback_reason": ui_mode_fallback_reason,
                 "diag_path": diag_p,
             }
 
@@ -1293,14 +1876,14 @@ def run_gemini_web_turn(
             if on_conversation_url:
                 on_conversation_url(reported_conv_url)
 
-        # 5. Dual-source, dual-timeout Watchdog (DOM + MCP gateway progress)
+        # 5. Three-source, Task- & Stall-Aware Watchdog (DOM + Task steps + MCP gateway progress)
         start_ts = time.time()
         deadline = start_ts + max(15.0, float(timeout_sec))
         effective_idle = max(20.0, float(idle_timeout_sec))
         human_wait_started: float | None = None
         last_hb = start_ts
         last_progress_at = start_ts
-        last_dom_sig: tuple[Any, ...] = (0, 0, baseline_count, False)
+        last_dom_sig: tuple[Any, ...] = (0, 0, 0, baseline_count, False)
         last_gw_sig: tuple[Any, ...] = (0.0, 0, False)
         last_gw_poll = 0.0
         early_checked = False
@@ -1315,11 +1898,13 @@ def run_gemini_web_turn(
                 if ext_task:
                     ext_status = str(ext_task.get("status", "completed"))
                     ext_summary = str(ext_task.get("summary", "") or "")
-                    web_full = last_reply
+                    web_full = sanitize_gemini_dom_text(last_reply)
                     # If Gemini called win_report_task_done BEFORE finishing its rich web reply
                     # (leaving report_path with only a short summary), briefly wait for the web
                     # response to settle so the full Markdown report is captured too.
                     need_web_enrich = False
+                    enrich_grace = 45.0 if resolved_ui_mode == "task" else 30.0
+                    enrich_need_ticks = 2
                     if ext_status == "completed":
                         rp_str = str(ext_task.get("report_path", "") or "")
                         existing_len = len(ext_summary)
@@ -1330,11 +1915,17 @@ def run_gemini_web_turn(
                                     existing_len = len(rp_p.read_text(encoding="utf-8", errors="replace").strip())
                             except Exception:
                                 pass
-                        if existing_len < 600 or existing_len <= len(ext_summary) + 120:
+                        # If win_report_task_done already delivered a comprehensive report (>=1200 chars),
+                        # finish immediately without blocking 25-45s on Gemini's post-tool confirmation bubble.
+                        if existing_len < 600:
                             need_web_enrich = True
+                        elif existing_len < 1200 and existing_len <= len(ext_summary) + 120:
+                            need_web_enrich = True
+                            enrich_grace = 5.0
+                            enrich_need_ticks = 1
 
                     if need_web_enrich:
-                        enrich_deadline = time.time() + 30.0
+                        enrich_deadline = time.time() + enrich_grace
                         enrich_stable = 0
                         best_web = web_full
                         while time.time() < enrich_deadline:
@@ -1344,19 +1935,19 @@ def run_gemini_web_turn(
                                 reported_conv_url = e_url
                                 if on_conversation_url:
                                     on_conversation_url(reported_conv_url)
-                            e_rep = str(est.get("lastReply", "") or "")
+                            e_rep = sanitize_gemini_dom_text(str(est.get("lastReply", "") or ""))
                             e_gen = bool(est.get("isGenerating"))
                             if e_rep and len(e_rep) >= len(best_web):
                                 if e_rep == best_web and not e_gen:
                                     enrich_stable += 1
-                                    if enrich_stable >= 2:
+                                    if enrich_stable >= enrich_need_ticks:
                                         break
                                 else:
                                     best_web = e_rep
                                     enrich_stable = 0
                             elif not e_gen:
                                 enrich_stable += 1
-                                if enrich_stable >= 2:
+                                if enrich_stable >= enrich_need_ticks:
                                     break
                             sleep_fn(1.0)
                         web_full = best_web
@@ -1369,6 +1960,9 @@ def run_gemini_web_turn(
                         "external_closed": True,
                         "external_task": ext_task,
                         "resolved_model": resolved_model,
+                        "resolved_ui_mode": resolved_ui_mode,
+                        "resolved_thinking_level": resolved_thinking_level,
+                        "ui_mode_fallback_reason": ui_mode_fallback_reason,
                         "conversation_url": reported_conv_url,
                     }
 
@@ -1402,9 +1996,12 @@ def run_gemini_web_turn(
                     "status": "rate_limited",
                     "exit_code": 15,
                     "retry_after_sec": 300,
-                    "error": "Gemini Web 返回使用限流提示，已记录全局模型冷却。",
-                    "reply": str(st.get("lastReply", "")),
+                    "error": "Gemini Web 返回使用限流提示，已记录分模式冷却。",
+                    "reply": sanitize_gemini_dom_text(str(st.get("lastReply", ""))),
                     "resolved_model": resolved_model,
+                    "resolved_ui_mode": resolved_ui_mode,
+                    "resolved_thinking_level": resolved_thinking_level,
+                    "ui_mode_fallback_reason": ui_mode_fallback_reason,
                     "conversation_url": reported_conv_url,
                 }
 
@@ -1426,8 +2023,11 @@ def run_gemini_web_turn(
                         "status": "needs_human",
                         "exit_code": 4,
                         "error": f"等待人工确认 ({kind}) 超过宽限期 {int(human_grace_sec)}s",
-                        "reply": str(st.get("lastReply", "")),
+                        "reply": sanitize_gemini_dom_text(str(st.get("lastReply", ""))),
                         "resolved_model": resolved_model,
+                        "resolved_ui_mode": resolved_ui_mode,
+                        "resolved_thinking_level": resolved_thinking_level,
+                        "ui_mode_fallback_reason": ui_mode_fallback_reason,
                         "conversation_url": reported_conv_url,
                         "diag_path": diag_p,
                     }
@@ -1439,14 +2039,57 @@ def run_gemini_web_turn(
                 if on_human_resolved:
                     on_human_resolved()
 
-            cur_reply = str(st.get("lastReply", "") or "")
+            raw_reply_str = str(st.get("lastReply", "") or "")
+            cur_reply = sanitize_gemini_dom_text(raw_reply_str)
             resp_cnt = int(st.get("responseCount", 0) or 0)
             think_len = int(st.get("thinkingTextLen", 0) or 0)
+            task_steps = int(st.get("taskStepCount", 0) or 0)
+            has_copy_btn = bool(st.get("hasCopyBtn"))
             is_gen = bool(st.get("isGenerating"))
-            dom_sig = (len(cur_reply), think_len, resp_cnt, is_gen)
+            dom_sig = (len(raw_reply_str), think_len, task_steps, resp_cnt, is_gen)
             if dom_sig != last_dom_sig:
                 last_dom_sig = dom_sig
                 last_progress_at = now
+
+            # Guard for Gemini Web Chat + 4 Neon backend <pending-response> stall (tokensave Strategy A):
+            # If a brand-new Chat turn has 0 response containers, no /app/<id>, and no MCP start for >=90s,
+            # click Stop and return chat_pending_stall early for clean cold-reset escalation.
+            if (
+                resolved_ui_mode == "chat"
+                and not had_conv_id
+                and not reported_conv_url
+                and resp_cnt <= baseline_count
+                and not last_gw_sig[2]
+                and chat_pending_stall_sec > 0
+                and (now - start_ts) >= float(chat_pending_stall_sec)
+            ):
+                stop_pt = st.get("stopBtnPoint")
+                if isinstance(stop_pt, dict) and "x" in stop_pt and "y" in stop_pt:
+                    try:
+                        cdp.mouse_click(float(stop_pt["x"]), float(stop_pt["y"]))
+                        sleep_fn(0.4)
+                    except Exception:
+                        pass
+                diag_p = capture_dom_diagnostics(
+                    cdp,
+                    task_id=task_id,
+                    stage="chat_pending_stall",
+                    diag_dir=diag_dir,
+                    extra={"elapsed_sec": round(now - start_ts, 1), "resolved_model": resolved_model},
+                )
+                return {
+                    "status": "failed",
+                    "exit_code": 1,
+                    "error_code": "chat_pending_stall",
+                    "error": f"Chat 模式等待首字超过 {int(chat_pending_stall_sec)}s 仍停留在空白页且无回复容器（疑似服务端挂起），已提前中止以触发冷重置自愈。",
+                    "reply": "",
+                    "resolved_model": resolved_model,
+                    "resolved_ui_mode": resolved_ui_mode,
+                    "resolved_thinking_level": resolved_thinking_level,
+                    "ui_mode_fallback_reason": ui_mode_fallback_reason,
+                    "conversation_url": reported_conv_url,
+                    "diag_path": diag_p,
+                }
 
             # Early 25s self-check if neither MCP nor DOM showed any sign of life
             if (
@@ -1469,9 +2112,13 @@ def run_gemini_web_turn(
                         continue
 
             has_new_reply = resp_cnt > baseline_count or (cur_reply and cur_reply != last_reply)
+            is_task_transitional = (
+                resolved_ui_mode == "task"
+                and _is_task_transitional_reply(raw_reply_str, has_copy_btn, task_steps)
+            )
 
             # Check HTML-safe nonce sentinel
-            if cur_reply:
+            if cur_reply and not is_task_transitional:
                 extracted = extract_nonce_result(cur_reply, nonce)
                 if extracted is not None and not is_gen:
                     return {
@@ -1480,24 +2127,33 @@ def run_gemini_web_turn(
                         "reply": extracted,
                         "raw_reply": cur_reply,
                         "resolved_model": resolved_model,
+                        "resolved_ui_mode": resolved_ui_mode,
+                        "resolved_thinking_level": resolved_thinking_level,
+                        "ui_mode_fallback_reason": ui_mode_fallback_reason,
                         "conversation_url": reported_conv_url,
                     }
 
-            if has_new_reply and not is_gen and cur_reply:
+            if has_new_reply and not is_gen and cur_reply and not is_task_transitional:
                 if cur_reply == last_reply:
                     stable_ticks += 1
-                    if stable_ticks >= 4:
+                    needed_ticks = 2 if (resolved_ui_mode == "task" and has_copy_btn) else (6 if resolved_ui_mode == "task" else 4)
+                    if stable_ticks >= needed_ticks:
                         return {
                             "status": "completed",
                             "exit_code": 0,
                             "reply": cur_reply,
                             "raw_reply": cur_reply,
                             "resolved_model": resolved_model,
+                            "resolved_ui_mode": resolved_ui_mode,
+                            "resolved_thinking_level": resolved_thinking_level,
+                            "ui_mode_fallback_reason": ui_mode_fallback_reason,
                             "conversation_url": reported_conv_url,
                         }
                 else:
                     last_reply = cur_reply
                     stable_ticks = 0
+            elif is_task_transitional:
+                stable_ticks = 0
 
             # Dual-source idle timeout check (only when neither DOM nor MCP gateway made progress)
             idle_elapsed = now - last_progress_at
@@ -1523,6 +2179,9 @@ def run_gemini_web_turn(
                     "error": f"等待 Gemini Web 无进展超时（已运行 {int(now - start_ts)}s，连续 {int(idle_elapsed)}s 无 DOM/MCP 进展）。{hint}",
                     "reply": last_reply,
                     "resolved_model": resolved_model,
+                    "resolved_ui_mode": resolved_ui_mode,
+                    "resolved_thinking_level": resolved_thinking_level,
+                    "ui_mode_fallback_reason": ui_mode_fallback_reason,
                     "conversation_url": reported_conv_url,
                     "diag_path": diag_p,
                 }
@@ -1544,6 +2203,9 @@ def run_gemini_web_turn(
             "error": f"等待 Gemini Web 响应超过硬上限 ({int(timeout_sec)}s)。{hint}",
             "reply": last_reply,
             "resolved_model": resolved_model,
+            "resolved_ui_mode": resolved_ui_mode,
+            "resolved_thinking_level": resolved_thinking_level,
+            "ui_mode_fallback_reason": ui_mode_fallback_reason,
             "conversation_url": reported_conv_url,
             "diag_path": diag_p,
         }
@@ -1582,7 +2244,7 @@ def harvest_gemini_conversation(
                     "error": "拾取会话页需要人工登录或验证",
                     "conversation_url": final_url,
                 }
-            cur_reply = str(st.get("lastReply", "") or "")
+            cur_reply = sanitize_gemini_dom_text(str(st.get("lastReply", "") or ""))
             is_gen = bool(st.get("isGenerating"))
             if cur_reply and not is_gen:
                 if cur_reply == last_reply:

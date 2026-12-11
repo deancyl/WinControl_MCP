@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.2 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
+"""WinControl_MCP v0.3.4 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
 
 Gives Antigravity, Codex, Claude Code, Cursor, and any terminal/scripted agent a
 0-token-wait delegation workflow powered by Gemini Web (Mode 2A: Live MCP Duplex,
@@ -20,12 +20,281 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-APP_VERSION = "0.3.3"
+APP_VERSION = "0.3.4"
 SKILL_NAME = "wincontrol"
-SKILL_VERSION = "0.3.3"
+SKILL_VERSION = "0.3.4"
 SKILL_MANAGED_BY = "wincontrol-mcp"
+
+SESSION_PRESETS: dict[str, dict[str, Any]] = {
+    "balanced": {
+        "label": "智能平衡（推荐：日常 Chat High · 附件/改码 Task）",
+        "short_label": "智能平衡",
+        "desc": "日常 MCP 走 Chat · 4 Neon (High) 兼顾深度/速度/Cache；附件、打包降级或 --isolate 改码走 Task · 4 Neon；遇 90s 假死或短拒单次自愈升级。",
+        "default_ui_mode": "auto",
+        "default_thinking_level": "high",
+        "allow_task_escalation": True,
+        "allow_chat_fallback": True,
+    },
+    "chat_high": {
+        "label": "深度对话锁定（始终 Chat · 4 Neon High）",
+        "short_label": "Chat·High",
+        "desc": "始终走 Chat · 4 Neon (High)，不主动消耗稀缺 Task 配额；仅 90s 假死时冷重置兜底 Chat · Auto。",
+        "default_ui_mode": "chat",
+        "default_thinking_level": "high",
+        "allow_task_escalation": False,
+        "allow_chat_fallback": True,
+    },
+    "task_neon": {
+        "label": "全量多步任务（始终 Task · 4 Neon）",
+        "short_label": "Task·Neon",
+        "desc": "始终优先使用 Gemini Task 多步自主规划；若 Task 不可用或满额，仅冷却 Task 通道并透明回退 Chat · 4 Neon (High)。",
+        "default_ui_mode": "task",
+        "default_thinking_level": "high",
+        "allow_task_escalation": True,
+        "allow_chat_fallback": True,
+    },
+    "chat_fast": {
+        "label": "极速省额（始终 Chat · 4 Neon Low）",
+        "short_label": "Chat·Low",
+        "desc": "高频轻量任务追求快响，默认 Chat · 4 Neon (Low)；单次 CLI 仍可传 --thinking-level medium/high 覆写。",
+        "default_ui_mode": "chat",
+        "default_thinking_level": "low",
+        "allow_task_escalation": False,
+        "allow_chat_fallback": True,
+    },
+}
+
+
+def normalize_session_preset(value: Any, *, allow_inherit: bool = False) -> str:
+    v = str(value or "").strip().lower()
+    if allow_inherit and v in ("", "inherit", "default"):
+        return "inherit"
+    if v in SESSION_PRESETS:
+        return v
+    return "inherit" if allow_inherit else "balanced"
+
+
+def get_account_mode_cooldowns(cooldowns: dict[str, Any] | None, acc_id: str) -> tuple[int, int, int]:
+    """Return (global_rem_sec, chat_rem_sec, task_rem_sec) for per-(account, mode) cooldown isolation."""
+    cd = cooldowns if isinstance(cooldowns, dict) else {}
+    g_rem = int((cd.get(f"account:{acc_id}") or {}).get("remaining_sec", 0) or 0)
+    c_rem = max(g_rem, int((cd.get(f"account:{acc_id}:chat") or {}).get("remaining_sec", 0) or 0))
+    t_rem = max(g_rem, int((cd.get(f"account:{acc_id}:task") or {}).get("remaining_sec", 0) or 0))
+    return g_rem, c_rem, t_rem
+
+
+def resolve_web_session_strategy(
+    cfg: dict[str, Any],
+    acc: dict[str, Any] | None,
+    task: dict[str, Any],
+    exec_mode: str,
+    *,
+    cooldowns: dict[str, Any] | None = None,
+    explicit_max_wait: float | None = None,
+    explicit_idle_timeout: float | None = None,
+) -> dict[str, Any]:
+    """Deterministically merge 3-tier session policy: CLI override > Account override > Console Global preset.
+
+    CLI defaults are 'inherit' so Antigravity/Codex/Claude automatically honor the desktop console preset
+    unless the user explicitly asks for a per-call override.
+    """
+    dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+    acc_dict = acc if isinstance(acc, dict) else {}
+    acc_id = str(acc_dict.get("id", "default") or "default")
+
+    cli_preset = normalize_session_preset(task.get("session_preset"), allow_inherit=True)
+    acc_preset = normalize_session_preset(acc_dict.get("session_preset"), allow_inherit=True)
+    glb_preset = normalize_session_preset(dcfg.get("default_session_preset"), allow_inherit=False)
+    resolved_preset = cli_preset if cli_preset != "inherit" else (acc_preset if acc_preset != "inherit" else glb_preset)
+    pdef = SESSION_PRESETS[resolved_preset]
+
+    raw_ui = str(task.get("ui_mode") or "").strip().lower()
+    if raw_ui in ("auto", "chat", "task"):
+        eff_ui_req = raw_ui
+    else:
+        eff_ui_req = str(pdef["default_ui_mode"])
+
+    raw_think = str(task.get("thinking_level") or "").strip().lower()
+    if raw_think in ("low", "medium", "high"):
+        eff_thinking = raw_think
+    else:
+        eff_thinking = str(pdef["default_thinking_level"])
+
+    if eff_ui_req == "auto":
+        has_attach = bool(task.get("attach_files"))
+        is_isolate = bool(task.get("isolate"))
+        eff_ui = "task" if (has_attach or exec_mode == "bundle_fallback" or is_isolate) else "chat"
+    else:
+        eff_ui = eff_ui_req
+
+    _, chat_rem, task_rem = get_account_mode_cooldowns(cooldowns, acc_id)
+    allow_chat_fallback = bool(pdef["allow_chat_fallback"])
+    allow_task_escalation = bool(pdef["allow_task_escalation"])
+    fallback_reason = ""
+
+    if eff_ui == "task" and task_rem > 0 and chat_rem == 0 and allow_chat_fallback:
+        eff_ui = "chat"
+        fallback_reason = "task_mode_cooling"
+
+    default_max_wait = 480.0 if eff_ui == "task" else 240.0
+    default_idle = (
+        float(dcfg.get("task_idle_timeout_sec", 150) or 150)
+        if eff_ui == "task"
+        else float(dcfg.get("idle_timeout_sec", 90) or 90)
+    )
+    max_wait_sec = float(explicit_max_wait) if (explicit_max_wait is not None and float(explicit_max_wait) > 0) else default_max_wait
+    idle_timeout_sec = float(explicit_idle_timeout) if (explicit_idle_timeout is not None and float(explicit_idle_timeout) > 0) else default_idle
+
+    return {
+        "preset": resolved_preset,
+        "ui_mode": eff_ui,
+        "thinking_level": eff_thinking if eff_ui == "chat" else "",
+        "fallback_chat_thinking_level": eff_thinking,
+        "allow_task_escalation": allow_task_escalation,
+        "allow_chat_fallback": allow_chat_fallback,
+        "ui_mode_fallback_reason": fallback_reason,
+        "max_wait_sec": max_wait_sec,
+        "idle_timeout_sec": idle_timeout_sec,
+        "chat_cooldown_sec": chat_rem,
+        "task_cooldown_sec": task_rem,
+    }
+
+
+def _run_turn_with_self_heal(
+    *,
+    acc_id: str,
+    strategy: dict[str, Any],
+    model_cands: list[str],
+    open_tab_fn: Callable[[bool], dict[str, Any]],
+    run_turn_fn: Callable[..., dict[str, Any]],
+    set_cooldown_fn: Callable[[str, int, str], None],
+    notice_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Execute one Gemini Web turn with bounded (max 1) Strategy-A self-healing escalation & per-mode cooldowns."""
+    def _emit(msg: str) -> None:
+        if notice_fn:
+            notice_fn(msg)
+
+    ui_mode = str(strategy["ui_mode"])
+    thinking_level = str(strategy["thinking_level"])
+    fallback_chat_thinking = str(strategy.get("fallback_chat_thinking_level") or "high")
+    max_wait = float(strategy["max_wait_sec"])
+    idle_sec = float(strategy["idle_timeout_sec"])
+    task_cd = int(strategy.get("task_cooldown_sec", 0) or 0)
+    chat_cd = int(strategy.get("chat_cooldown_sec", 0) or 0)
+    allow_task_esc = bool(strategy.get("allow_task_escalation", False))
+    allow_chat_fb = bool(strategy.get("allow_chat_fallback", True))
+    initial_fb_reason = str(strategy.get("ui_mode_fallback_reason", "") or "")
+
+    tab = open_tab_fn(False)
+    turn = run_turn_fn(
+        ws_url=str(tab["webSocketDebuggerUrl"]),
+        ui_mode=ui_mode,
+        thinking_level=thinking_level,
+        model_candidates=list(model_cands),
+        timeout_sec=max_wait,
+        idle_timeout_sec=idle_sec,
+    )
+
+    page_fb = str(turn.get("ui_mode_fallback_reason", "") or "")
+    combined_fb = page_fb or initial_fb_reason
+    if page_fb == "task_quota_disabled":
+        set_cooldown_fn(f"account:{acc_id}:task", 600, "task_quota_disabled")
+        _emit("Task 模式按钮已灰显（配额受限），已冷却 Task 通道 600s 并透明回退 Chat · 4 Neon。")
+
+    actual_mode = str(turn.get("resolved_ui_mode") or ui_mode)
+    escalated_reason = ""
+
+    # 1. Rate-limit handling: per-(account, mode) cooldown + optional single fallback Task -> Chat
+    if turn.get("status") == "rate_limited":
+        retry_after = int(turn.get("retry_after_sec", 300) or 300)
+        set_cooldown_fn(f"account:{acc_id}:{actual_mode}", retry_after, "rate_limited")
+        if actual_mode == "task" and allow_chat_fb and chat_cd == 0:
+            escalated_reason = "task_rate_limited_fallback_to_chat"
+            _emit(f"Task 模式触发限流，已冷却 Task 通道 {retry_after}s，冷开新页回退 Chat · 4 Neon ({fallback_chat_thinking})。")
+            cold_tab = open_tab_fn(True)
+            turn = run_turn_fn(
+                ws_url=str(cold_tab["webSocketDebuggerUrl"]),
+                ui_mode="chat",
+                thinking_level=fallback_chat_thinking,
+                model_candidates=list(model_cands),
+                timeout_sec=max(240.0, min(max_wait, 300.0)),
+                idle_timeout_sec=min(idle_sec, 90.0),
+            )
+            if turn.get("status") == "rate_limited":
+                set_cooldown_fn(f"account:{acc_id}:chat", int(turn.get("retry_after_sec", 300) or 300), "rate_limited")
+        turn["ui_mode_fallback_reason"] = combined_fb
+        turn["mode_escalated_reason"] = escalated_reason
+        return turn
+
+    # 2. Chat 90s <pending-response> stall -> cold-reset escalation (max 1)
+    if actual_mode == "chat" and turn.get("error_code") == "chat_pending_stall":
+        if allow_task_esc and task_cd == 0:
+            escalated_reason = "chat_pending_stall_to_task"
+            _emit("Chat · 4 Neon 疑似服务端挂起（90s 无首字），冷开新页单次自愈升级至 Task · 4 Neon。")
+            cold_tab = open_tab_fn(True)
+            turn = run_turn_fn(
+                ws_url=str(cold_tab["webSocketDebuggerUrl"]),
+                ui_mode="task",
+                thinking_level="",
+                model_candidates=["Neon", "Hydrogen"],
+                timeout_sec=max(max_wait, 480.0),
+                idle_timeout_sec=max(idle_sec, 150.0),
+            )
+            if turn.get("ui_mode_fallback_reason") == "task_quota_disabled":
+                set_cooldown_fn(f"account:{acc_id}:task", 600, "task_quota_disabled")
+        else:
+            escalated_reason = "chat_pending_stall_to_chat_auto"
+            _emit("Chat · 4 Neon 疑似服务端挂起（90s 无首字），冷开新页单次兜底至 Chat · Auto。")
+            cold_tab = open_tab_fn(True)
+            turn = run_turn_fn(
+                ws_url=str(cold_tab["webSocketDebuggerUrl"]),
+                ui_mode="chat",
+                thinking_level="",
+                model_candidates=["Auto"],
+                timeout_sec=max_wait,
+                idle_timeout_sec=idle_sec,
+            )
+        turn["ui_mode_fallback_reason"] = str(turn.get("ui_mode_fallback_reason") or combined_fb)
+        turn["mode_escalated_reason"] = escalated_reason
+        return turn
+
+    # 3. Sporadic Chat short refusal (<600 chars, non-external-closed) -> single Task escalation
+    if (
+        actual_mode == "chat"
+        and turn.get("status") == "completed"
+        and not turn.get("external_closed")
+        and allow_task_esc
+        and task_cd == 0
+        and cdp_driver.is_short_model_refusal(str(turn.get("raw_reply") or turn.get("reply") or ""))
+    ):
+        escalated_reason = "chat_refusal_to_task"
+        _emit("Chat 返回简短拒答，冷开新页单次透明升级至 Task · 4 Neon 重试。")
+        cold_tab = open_tab_fn(True)
+        esc_turn = run_turn_fn(
+            ws_url=str(cold_tab["webSocketDebuggerUrl"]),
+            ui_mode="task",
+            thinking_level="",
+            model_candidates=["Neon", "Hydrogen"],
+            timeout_sec=max(max_wait, 480.0),
+            idle_timeout_sec=max(idle_sec, 150.0),
+        )
+        if esc_turn.get("ui_mode_fallback_reason") == "task_quota_disabled":
+            set_cooldown_fn(f"account:{acc_id}:task", 600, "task_quota_disabled")
+        if esc_turn.get("status") == "completed" and not cdp_driver.is_short_model_refusal(
+            str(esc_turn.get("raw_reply") or esc_turn.get("reply") or "")
+        ):
+            turn = esc_turn
+            turn["mode_escalated_reason"] = escalated_reason
+        else:
+            # Keep original reply if escalation also failed or refused
+            turn["mode_escalated_reason"] = ""
+
+    turn["ui_mode_fallback_reason"] = str(turn.get("ui_mode_fallback_reason") or combined_fb)
+    turn.setdefault("mode_escalated_reason", escalated_reason)
+    return turn
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("WINCONTROL_CONFIG", str(BASE_DIR / "config.json")))
@@ -181,9 +450,11 @@ def select_account_and_mode(
     evaluated = []
     for a in pool:
         acc_id = str(a.get("id", "default"))
-        cd_rem = int((cooldowns.get(f"account:{acc_id}") or {}).get("remaining_sec", 0) or 0)
+        g_rem, c_rem, t_rem = get_account_mode_cooldowns(cooldowns, acc_id)
+        # An account is only fully unavailable if global cooldown or BOTH chat & task are cooling
+        eff_cd_rem = min(c_rem, t_rem) if g_rem == 0 else g_rem
         readiness = cdp_driver.probe_account_readiness(a, tunnel_online=tunnel_online, public_url=public_url)
-        evaluated.append((a, readiness, cd_rem))
+        evaluated.append((a, readiness, eff_cd_rem))
 
     # 1. If user explicitly requested bundle mode
     if requested_mode == "bundle":
@@ -303,8 +574,6 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         port = int(acc.get("cdp_port", 9222) or 9222)
         authuser = acc.get("authuser")
         bmode = str(acc.get("browser_mode", "managed_profile") or "managed_profile")
-        tab = cdp_driver.open_or_reuse_gemini_tab(port, authuser, new_chat=True, browser_mode=bmode)
-        ws_url = str(tab["webSocketDebuggerUrl"])
 
         # Validate user attachments
         validated_attaches = cdp_driver.validate_attach_files(
@@ -314,6 +583,48 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             redactor=redactor,
             attach_any=bool(getattr(args, "attach_any", False)),
         )
+
+        strategy = resolve_web_session_strategy(
+            cfg,
+            acc,
+            task,
+            exec_mode,
+            cooldowns=cooldowns,
+            explicit_max_wait=getattr(args, "max_wait_sec", None),
+            explicit_idle_timeout=getattr(args, "idle_timeout_sec", None),
+        )
+        gw.update_task({
+            "task_id": task_id,
+            "resolved_preset": strategy["preset"],
+            "resolved_ui_mode": strategy["ui_mode"],
+            "resolved_thinking_level": strategy["thinking_level"] or ("task_native" if strategy["ui_mode"] == "task" else ""),
+            "ui_mode_fallback_reason": strategy["ui_mode_fallback_reason"],
+        })
+        exec_started_mono = time.monotonic()
+        live_prog: dict[str, Any] = {
+            "ui_mode": strategy["ui_mode"],
+            "thinking_level": strategy["thinking_level"] or ("task_native" if strategy["ui_mode"] == "task" else ""),
+            "model": "",
+            "mcp_calls": 0,
+            "last_stderr_mono": exec_started_mono,
+        }
+
+        def _stderr_progress(msg: str) -> None:
+            try:
+                sys.stderr.write(f"[wincontrol] {msg}\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+
+        _stderr_progress(
+            f"dispatched task={task_id} mode={exec_mode} preset={strategy['preset']} "
+            f"ui_mode={live_prog['ui_mode']} thinking={live_prog['thinking_level'] or 'auto'} "
+            f"account={acc.get('label', acc_id)} max_wait={int(strategy['max_wait_sec'])}s"
+        )
+        if strategy["ui_mode_fallback_reason"]:
+            _stderr_progress(
+                f"NOTICE: ui_mode fallback ({strategy['ui_mode_fallback_reason']}) -> {strategy['ui_mode']} ({strategy['thinking_level']})"
+            )
 
         nonce = uuid.uuid4().hex[:10]
         start_tag, end_tag = cdp_driver.result_delimiters(nonce)
@@ -378,6 +689,33 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
 
         def _on_heartbeat() -> None:
             gw.update_task({"task_id": task_id, "heartbeat": True})
+            now_m = time.monotonic()
+            if (now_m - float(live_prog["last_stderr_mono"])) >= 30.0:
+                live_prog["last_stderr_mono"] = now_m
+                elapsed = int(now_m - exec_started_mono)
+                _stderr_progress(
+                    f"running task={task_id} elapsed={elapsed}s ui_mode={live_prog['ui_mode']} "
+                    f"model={live_prog['model'] or 'default'} mcp_calls={live_prog['mcp_calls']}"
+                )
+
+        def _on_mode_resolved(info: dict[str, str]) -> None:
+            upd: dict[str, Any] = {"task_id": task_id}
+            for k in ("resolved_ui_mode", "resolved_model", "resolved_thinking_level", "ui_mode_fallback_reason"):
+                val = str(info.get(k, "") or "").strip()
+                if val:
+                    upd[k] = val
+            if info.get("resolved_ui_mode"):
+                live_prog["ui_mode"] = str(info["resolved_ui_mode"])
+            if info.get("resolved_model"):
+                live_prog["model"] = str(info["resolved_model"])
+            if info.get("resolved_thinking_level"):
+                live_prog["thinking_level"] = str(info["resolved_thinking_level"])
+            if len(upd) > 1:
+                gw.update_task(upd)
+            _stderr_progress(
+                f"active task={task_id} ui_mode={live_prog['ui_mode']} "
+                f"model={live_prog['model'] or 'default'} thinking={live_prog['thinking_level'] or 'auto'}"
+            )
 
         def _on_conversation_url(conv_url: str) -> None:
             if conv_url:
@@ -406,37 +744,75 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                         total_calls += int(b.get("tool_calls", 0) or 0)
                         if b.get("current_calls"):
                             last_act = max(last_act, time.time())
+            live_prog["mcp_calls"] = total_calls
             return (round(last_act, 1), total_calls, started)
 
-        idle_sec = float(
-            getattr(args, "idle_timeout_sec", None)
-            or dcfg.get("idle_timeout_sec", 90)
-            or 90
-        )
+        def _open_tab(force_new: bool) -> dict[str, Any]:
+            return cdp_driver.open_or_reuse_gemini_tab(
+                port,
+                authuser,
+                new_chat=True,
+                browser_mode=bmode,
+                force_new_tab=force_new,
+            )
 
-        turn = cdp_driver.run_gemini_web_turn(
-            ws_url=ws_url,
-            prompt=web_prompt,
-            nonce=nonce,
-            mention_app=mention_app,
-            model_candidates=model_cands,
-            attach_files=all_attaches,
-            timeout_sec=float(getattr(args, "max_wait_sec", 240) or 240),
-            idle_timeout_sec=idle_sec,
-            human_grace_sec=float(human_grace_sec),
-            poll_external_done=_poll_external_done,
-            poll_gateway_progress=_poll_gateway_progress if exec_mode == "mcp_duplex" else None,
-            on_conversation_url=_on_conversation_url,
-            on_awaiting_human=_on_human,
-            on_human_resolved=_on_human_resolved,
-            on_heartbeat=_on_heartbeat,
-            diag_dir=RUNTIME_DIR / "diag",
-            task_id=task_id,
+        def _run_one_turn(
+            *,
+            ws_url: str,
+            ui_mode: str,
+            thinking_level: str,
+            model_candidates: list[str],
+            timeout_sec: float,
+            idle_timeout_sec: float,
+        ) -> dict[str, Any]:
+            return cdp_driver.run_gemini_web_turn(
+                ws_url=ws_url,
+                prompt=web_prompt,
+                nonce=nonce,
+                mention_app=mention_app,
+                model_candidates=model_candidates,
+                ui_mode=ui_mode,
+                thinking_level=thinking_level,
+                attach_files=all_attaches,
+                timeout_sec=timeout_sec,
+                idle_timeout_sec=idle_timeout_sec,
+                human_grace_sec=float(human_grace_sec),
+                poll_external_done=_poll_external_done,
+                poll_gateway_progress=_poll_gateway_progress if exec_mode == "mcp_duplex" else None,
+                on_conversation_url=_on_conversation_url,
+                on_mode_resolved=_on_mode_resolved,
+                on_awaiting_human=_on_human,
+                on_human_resolved=_on_human_resolved,
+                on_heartbeat=_on_heartbeat,
+                diag_dir=RUNTIME_DIR / "diag",
+                task_id=task_id,
+            )
+
+        def _emit_notice(msg: str) -> None:
+            sys.stderr.write(f"[wincontrol] NOTICE: {msg}\n")
+            sys.stderr.flush()
+
+        turn = _run_turn_with_self_heal(
+            acc_id=acc_id,
+            strategy=strategy,
+            model_cands=model_cands,
+            open_tab_fn=_open_tab,
+            run_turn_fn=_run_one_turn,
+            set_cooldown_fn=lambda k, sec, r: gw.set_cooldown(k, sec, r),
+            notice_fn=_emit_notice,
         )
 
         upd_meta: dict[str, Any] = {"task_id": task_id}
         if turn.get("resolved_model"):
             upd_meta["resolved_model"] = turn["resolved_model"]
+        if turn.get("resolved_ui_mode"):
+            upd_meta["resolved_ui_mode"] = turn["resolved_ui_mode"]
+        if turn.get("resolved_thinking_level"):
+            upd_meta["resolved_thinking_level"] = turn["resolved_thinking_level"]
+        if turn.get("ui_mode_fallback_reason"):
+            upd_meta["ui_mode_fallback_reason"] = turn["ui_mode_fallback_reason"]
+        if turn.get("mode_escalated_reason"):
+            upd_meta["mode_escalated_reason"] = turn["mode_escalated_reason"]
         if turn.get("conversation_url"):
             upd_meta["conversation_url"] = turn["conversation_url"]
         if turn.get("diag_path"):
@@ -445,8 +821,6 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             gw.update_task(upd_meta)
 
         if turn.get("status") == "rate_limited":
-            retry_after = int(turn.get("retry_after_sec", 300) or 300)
-            gw.set_cooldown(f"account:{acc_id}", retry_after, "rate_limited")
             gw.report_done({"task_id": task_id, "status": "rate_limited", "error": turn.get("error", ""), "exit_code": 15})
             return 15
 
@@ -528,6 +902,11 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                     "next_steps": str(ext_t.get("next_steps") or ""),
                     "exit_code": int(ext_t.get("exit_code", 0)),
                 })
+        _stderr_progress(
+            f"completed task={task_id} elapsed={int(time.monotonic() - exec_started_mono)}s "
+            f"ui_mode={turn.get('resolved_ui_mode') or live_prog['ui_mode']} "
+            f"model={turn.get('resolved_model') or live_prog['model'] or 'default'}"
+        )
         return 0
     except Exception as exc:
         patch_saved = ""
@@ -572,7 +951,9 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         "requested_mode": args.mode or "auto",
         "account_id": args.account or "auto",
         "model_candidates": model_cands,
-        "ui_mode": args.ui_mode or "auto",
+        "session_preset": getattr(args, "preset", "inherit") or "inherit",
+        "ui_mode": getattr(args, "ui_mode", "inherit") or "inherit",
+        "thinking_level": getattr(args, "thinking_level", "inherit") or "inherit",
         "allow_write": list(args.allow_write or []),
         "forbid_write": list(args.forbid_write or []),
         "isolate": bool(args.isolate),
@@ -608,11 +989,11 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             "_worker",
             "--task-id",
             task_id,
-            "--max-wait-sec",
-            str(args.max_wait_sec),
-            "--idle-timeout-sec",
-            str(getattr(args, "idle_timeout_sec", 90) or 90),
         ]
+        if getattr(args, "max_wait_sec", None) is not None:
+            worker_cmd.extend(["--max-wait-sec", str(args.max_wait_sec)])
+        if getattr(args, "idle_timeout_sec", None) is not None:
+            worker_cmd.extend(["--idle-timeout-sec", str(args.idle_timeout_sec)])
         if args.attach_any:
             worker_cmd.append("--attach-any")
         for cf in (args.context_file or []):
@@ -656,6 +1037,8 @@ def cmd_worker(args: argparse.Namespace) -> int:
 def cmd_wait(args: argparse.Namespace) -> int:
     cfg = load_config()
     gw = GatewayClient(cfg)
+    start_m = time.monotonic()
+    last_stderr_m = start_m
     deadline = time.time() + max(5.0, float(args.max_wait_sec or 300))
     last_report: dict[str, Any] = {"ok": False, "task_id": args.task_id, "status": "timeout", "exit_code": 1}
     while time.time() < deadline:
@@ -668,6 +1051,17 @@ def cmd_wait(args: argparse.Namespace) -> int:
             last_report = w_res["report"]
             if w_res.get("terminal"):
                 break
+        now_m = time.monotonic()
+        if (now_m - last_stderr_m) >= 30.0:
+            last_stderr_m = now_m
+            try:
+                sys.stderr.write(
+                    f"[wincontrol] waiting task={args.task_id} elapsed={int(now_m - start_m)}s "
+                    f"status={last_report.get('status', 'running')}\n"
+                )
+                sys.stderr.flush()
+            except Exception:
+                pass
     if last_report.get("downgraded"):
         sys.stderr.write(
             f"[wincontrol] NOTICE: downgraded to bundle_fallback "
@@ -977,13 +1371,14 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
         "```\n\n"
         "## 4. 标准委派调用范式（0-Token-Wait，严禁循环轮询）\n"
         "1. 将较长任务说明写入 UTF-8 临时文件（如 `task.md`），避免 Windows PowerShell 引号转义问题。\n"
-        "2. 执行单次命令（等待期间由宿主后台自动唤醒，0 Token 消耗）：\n"
+        "2. 执行单次命令（等待期间由宿主后台自动唤醒，0 Token 消耗；建议将后台通知超时 `NotificationTimeoutSeconds` 设为 **`300`（Chat）~ `480`（Task）**，运行期间进度心跳会自动输出到 `stderr` 任务日志 `[wincontrol] ...`，期间切勿反复轮询 `ping` / `--help` / `manage_task`）：\n"
         "```powershell\n"
         f'& "{cli_str}" delegate --host-agent {ag} --cwd "<工作区路径>" --task-file "<task.md>" --mode auto --format json\n'
         "```\n"
-        "3. 代码改造型任务推荐加 `--isolate`（外部 `git worktree` 隔离）或 `--allow-write \"src/**\"`。\n"
-        "4. **强制透明汇报**：每次委派完成后必须向用户汇报 `task_id`、`execution_mode`、`downgraded`；若 `\"downgraded\": true`，**必须**如实告知 `downgrade_reason`、`downgrade_message` 与 `fix_hint`。\n"
-        f"5. **退出码与零额度拾取**：`0`=成功（优先读 `summary` 或按需读 `report_path`）；`4`=`needs_human`（提示用户在 WinControl 控制台点击「一键置顶浏览器窗口」完成登录/授权）；`15`=`rate_limited`（尊重 `retry_after_sec`）。若遇超时且返回中含 `harvest_cmd` / `conversation_url`，优先运行 `& \"{cli_str}\" harvest <task_id> --format json` 零额度拾取结果，切勿盲目重跑。"
+        "3. **尊重控制台默认模式**：默认**不要**传 `--preset` / `--ui-mode` / `--thinking-level`，直接服从 WinControl 控制台当前配置的策略档位（默认智能平衡：常规走 `Chat · 4 Neon High`，附件/隔离改码走 `Task · 4 Neon`）；仅当用户口头点名“用 Task 模式”或“用 High/Medium/Low”时再按需追加对应覆写参数。\n"
+        "4. 代码改造型任务推荐加 `--isolate`（外部 `git worktree` 隔离）或 `--allow-write \"src/**\"`。\n"
+        "5. **强制透明汇报与省 Token 读报告**：每次委派完成后向用户汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level`、`downgraded`；若 `\"downgraded\": true` 或存在 `mode_escalated_reason` / `ui_mode_fallback_reason`，必须如实说明。查看报告时遵循 `report_read_hint`（`short_report_read_full` 一次读完，避免重复切片）。\n"
+        f"6. **退出码与零额度拾取**：`0`=成功（优先读 `summary` 或按需读 `report_path`）；`4`=`needs_human`（提示用户在 WinControl 控制台点击「一键置顶浏览器窗口」完成登录/授权）；`15`=`rate_limited`（尊重 `retry_after_sec`）。若遇超时且返回中含 `harvest_cmd` / `conversation_url`，优先运行 `& \"{cli_str}\" harvest <task_id> --format json` 零额度拾取结果，切勿盲目重跑。"
         f"{codex_sandbox_note}"
     )
 
@@ -1012,11 +1407,12 @@ description: WinControl v{SKILL_VERSION} 省额委派规则：当用户提到 Wi
 # 自检连通性
 & "{cli_str}" ping --host-agent antigravity --format json
 
-# 委派任务（较长提示词请先写入 UTF-8 文件 task.md）
+# 委派任务（较长提示词请先写入 UTF-8 文件 task.md；后台通知超时建议设为 300~480 秒，进度心跳会实时输出到 stderr 日志 `[wincontrol] ...`，无需中途反复查 ping/help）
 & "{cli_str}" delegate --host-agent antigravity --cwd "<工作区路径>" --task-file "<task.md>" --mode auto --format json
 ```
+- **尊重控制台默认模式**：默认**不要**传 `--preset` / `--ui-mode` / `--thinking-level`，直接沿用控制台热切换的策略档位（仅在用户明确指定时覆盖）。
 - 改造型任务建议追加 `--isolate` 或 `--allow-write "src/**"`.
-- 必须汇报 `task_id`、`execution_mode`；若 `"downgraded": true`，**必须**如实告知 `downgrade_reason`、`downgrade_message` 与 `fix_hint`。
+- 必须汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level`；若 `"downgraded": true` 或存在 `mode_escalated_reason` / `ui_mode_fallback_reason`，**必须**如实说明；读报告遵循 `report_read_hint`（`short_report_read_full` 一次读完）。
 - 退出码：`0`=成功；`4`=`needs_human`；`15`=`rate_limited`。
 """
 
@@ -1620,7 +2016,9 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--mode", choices=["auto", "mcp", "bundle"], default="auto", help="Execution mode")
     pd.add_argument("--account", default="auto", help="Account ID/label or 'auto'")
     pd.add_argument("--model", default="", help="Comma-separated model candidates (e.g. Neon,Hydrogen,Auto)")
-    pd.add_argument("--ui-mode", choices=["auto", "chat", "task"], default="auto")
+    pd.add_argument("--preset", choices=["inherit", "balanced", "chat_high", "task_neon", "chat_fast"], default="inherit", help="Session preset override (default: inherit console config)")
+    pd.add_argument("--ui-mode", choices=["inherit", "auto", "chat", "task"], default="inherit", help="Gemini Web mode override (default: inherit console preset)")
+    pd.add_argument("--thinking-level", choices=["inherit", "auto", "low", "medium", "high"], default="inherit", help="Chat 4 Neon thinking level override (default: inherit console preset)")
     pd.add_argument("--attach", action="append", default=[], help="Attach local image/PDF/file (repeatable)")
     pd.add_argument("--attach-any", action="store_true", help="Allow attaching files outside workspace roots")
     pd.add_argument("--context-file", action="append", default=[], help="Context file to bundle on fallback mode")
@@ -1631,16 +2029,16 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--forbid-write", action="append", default=[], help="Forbidden write glob (repeatable)")
     pd.add_argument("--verify", default="", help="Verification command to run in bundle fallback mode")
     pd.add_argument("--detach", action="store_true", help="Run in background worker and return task_id immediately")
-    pd.add_argument("--max-wait-sec", type=int, default=240, help="Max wait seconds")
-    pd.add_argument("--idle-timeout-sec", type=int, default=90, help="Idle no-progress timeout seconds (resets on DOM or MCP activity)")
+    pd.add_argument("--max-wait-sec", type=int, default=None, help="Max wait seconds (default: adaptive 240s Chat / 480s Task)")
+    pd.add_argument("--idle-timeout-sec", type=int, default=None, help="Idle no-progress timeout seconds (default: adaptive 90s Chat / 150s Task)")
     pd.add_argument("--format", choices=["json", "text"], default="json")
     pd.set_defaults(func=cmd_delegate)
 
     # internal detached worker
     pwk = sub.add_parser("_worker", help=argparse.SUPPRESS)
     pwk.add_argument("--task-id", required=True)
-    pwk.add_argument("--max-wait-sec", type=int, default=240)
-    pwk.add_argument("--idle-timeout-sec", type=int, default=90)
+    pwk.add_argument("--max-wait-sec", type=int, default=None)
+    pwk.add_argument("--idle-timeout-sec", type=int, default=None)
     pwk.add_argument("--attach-any", action="store_true")
     pwk.add_argument("--context-file", action="append", default=[])
     pwk.set_defaults(func=cmd_worker)

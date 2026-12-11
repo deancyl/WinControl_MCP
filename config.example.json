@@ -41,6 +41,7 @@
     "redaction_allow_paths": [],
     "human_grace_sec": 120,
     "chrome_path": "",
+    "default_session_preset": "balanced",
     "default_model_candidates": [
       "Neon",
       "Hydrogen",

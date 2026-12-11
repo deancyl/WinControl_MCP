@@ -211,7 +211,9 @@ class TaskBus:
         requested_mode: str = "auto",
         account_id: str = "auto",
         model_candidates: list[str] | None = None,
-        ui_mode: str = "auto",
+        session_preset: str = "inherit",
+        ui_mode: str = "inherit",
+        thinking_level: str = "inherit",
         allow_write: list[str] | None = None,
         forbid_write: list[str] | None = None,
         isolate: bool = False,
@@ -240,7 +242,14 @@ class TaskBus:
             "resolved_account": "",
             "model_candidates": list(model_candidates or []),
             "resolved_model": "",
-            "ui_mode": ui_mode or "auto",
+            "session_preset": session_preset or "inherit",
+            "resolved_preset": "",
+            "ui_mode": ui_mode or "inherit",
+            "resolved_ui_mode": "",
+            "thinking_level": thinking_level or "inherit",
+            "resolved_thinking_level": "",
+            "ui_mode_fallback_reason": "",
+            "mode_escalated_reason": "",
             "allow_write": list(allow_write or []),
             "forbid_write": list(forbid_write or []),
             "isolate": bool(isolate),
@@ -266,6 +275,7 @@ class TaskBus:
             "commands_run": [],
             "next_steps": "",
             "report_path": "",
+            "report_lines": 0,
             "conversation_url": "",
             "diag_path": "",
             "error": "",
@@ -387,8 +397,10 @@ class TaskBus:
         red_error, c3 = self.redactor.redact_text(error)
         red_next, c4 = self.redactor.redact_text(next_steps)
 
+        report_lines = 0
         if red_full:
             report_file.write_text(red_full, encoding="utf-8")
+            report_lines = red_full.count("\n") + 1
 
         if exit_code is None:
             if norm_status == "completed":
@@ -410,6 +422,8 @@ class TaskBus:
             t["commands_run"] = list(commands_run or [])
             t["next_steps"] = red_next
             t["report_path"] = str(report_file) if red_full else t.get("report_path", "")
+            if report_lines:
+                t["report_lines"] = report_lines
             t["error"] = red_error
             t["exit_code"] = int(exit_code)
             t["human_event"] = None
@@ -614,6 +628,20 @@ class TaskBus:
     @staticmethod
     def build_compact_report(task: dict[str, Any], *, max_bytes: int = 3072) -> dict[str, Any]:
         """Build a <= 3 KiB structured report for Antigravity / Codex / Claude / Cursor."""
+        eff_ui_mode = str(task.get("resolved_ui_mode") or task.get("ui_mode") or "")
+        if eff_ui_mode == "inherit":
+            eff_ui_mode = ""
+        eff_thinking = str(task.get("resolved_thinking_level") or "")
+        eff_preset = str(task.get("resolved_preset") or "")
+        rep_lines = int(task.get("report_lines", 0) or 0)
+        if rep_lines <= 0 and task.get("report_path"):
+            try:
+                rp = Path(str(task["report_path"]))
+                if rp.is_file():
+                    rep_lines = rp.read_text(encoding="utf-8", errors="replace").count("\n") + 1
+            except Exception:
+                rep_lines = 0
+
         report: dict[str, Any] = {
             "ok": task.get("status") == "completed",
             "task_id": task.get("task_id", ""),
@@ -624,11 +652,22 @@ class TaskBus:
             "downgraded": bool(task.get("downgraded", False)),
             "account": task.get("resolved_account") or task.get("account_id", ""),
             "model": task.get("resolved_model", ""),
+            "ui_mode": eff_ui_mode,
+            "thinking_level": eff_thinking,
             "summary": str(task.get("summary", "") or ""),
             "files_changed": list(task.get("files_changed") or [])[:25],
             "report_path": str(task.get("report_path", "") or ""),
             "redacted_secrets": int(task.get("redacted_secrets", 0)),
         }
+        if eff_preset:
+            report["preset"] = eff_preset
+        if rep_lines > 0:
+            report["report_lines"] = rep_lines
+            report["report_read_hint"] = "short_report_read_full" if rep_lines <= 180 else "read_by_section"
+        if task.get("ui_mode_fallback_reason"):
+            report["ui_mode_fallback_reason"] = str(task["ui_mode_fallback_reason"])
+        if task.get("mode_escalated_reason"):
+            report["mode_escalated_reason"] = str(task["mode_escalated_reason"])
         if report["downgraded"]:
             report["downgrade_reason"] = str(task.get("downgrade_reason", ""))
             report["downgrade_message"] = str(task.get("downgrade_message", ""))

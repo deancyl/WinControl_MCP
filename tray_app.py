@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.3 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.3.4 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -402,7 +403,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.3.3")
+        self.root.title("WinControl MCP 控制台 v0.3.4")
         self.root.geometry("940x690")
         self.root.minsize(860, 620)
         self._tk_icon_photo: Any = None
@@ -417,6 +418,7 @@ class WinControlDesktopApp:
         # Re-apply after 260ms to override CustomTkinter's internal 200ms default icon reset
         self.root.after(260, lambda: _apply_win32_window_icon(self.root))
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
+        self.root.report_callback_exception = self._report_tk_exception
 
         self._show_bearer = False
         self._show_cf = False
@@ -473,6 +475,17 @@ class WinControlDesktopApp:
         if start_minimized:
             self.root.withdraw()
 
+    def _report_tk_exception(self, exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            err_log = LOG_DIR / "tray_ui_errors.log"
+            ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            tb_txt = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            with err_log.open("a", encoding="utf-8") as fh:
+                fh.write(f"[{ts}] Unhandled Tk callback exception:\n{tb_txt}\n")
+        except Exception:
+            pass
+
     def _init_autostart_async(self) -> None:
         self._autostart_cached = _query_autostart()
         self._refresh_once()
@@ -506,7 +519,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.3.3 · 高稳态 CDP 引擎 + 跨端原生 Skill + 零额度拾取",
+            text="统一双工桌面引擎 v0.3.4 · 4 档委派策略预设 + Chat High / Task 双工 + 运行时自愈",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -1596,6 +1609,43 @@ class WinControlDesktopApp:
         # Unclaimed remote MCP connections banner (dynamically packed ONLY when anonymous remote clients exist)
         self.unclaimed_frame = ctk.CTkFrame(acc_card, fg_color="transparent", height=0)
 
+        # Default Delegate Session Preset strip (4 unambiguous presets, hot-applied without restart)
+        preset_bar = ctk.CTkFrame(acc_card, corner_radius=6, fg_color="#0f172a", border_width=1, border_color="#1e293b")
+        self.preset_bar = preset_bar
+        preset_bar.pack(fill="x", padx=8, pady=(2, 8))
+        p_top = ctk.CTkFrame(preset_bar, fg_color="transparent")
+        p_top.pack(fill="x", padx=10, pady=(6, 2))
+        ctk.CTkLabel(
+            p_top,
+            text="默认委派策略（免重启热生效 · Antigravity / Codex 触发自动沿用）",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).pack(side="left")
+        self._preset_label_to_key = {v["label"]: k for k, v in delegate_cli.SESSION_PRESETS.items()}
+        self._preset_key_to_label = {k: v["label"] for k, v in delegate_cli.SESSION_PRESETS.items()}
+        init_preset = delegate_cli.normalize_session_preset(
+            ((_read_cfg().get("delegate") or {}).get("default_session_preset")),
+            allow_inherit=False,
+        )
+        self.opt_default_preset = ctk.CTkOptionMenu(
+            p_top,
+            values=list(self._preset_label_to_key.keys()),
+            width=320,
+            height=26,
+            command=self._on_default_preset_changed,
+        )
+        self.opt_default_preset.set(self._preset_key_to_label[init_preset])
+        self.opt_default_preset.pack(side="right")
+        self.lbl_preset_desc = ctk.CTkLabel(
+            preset_bar,
+            text=delegate_cli.SESSION_PRESETS[init_preset]["desc"],
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=11),
+            anchor="w",
+            justify="left",
+            wraplength=820,
+        )
+        self.lbl_preset_desc.pack(fill="x", padx=10, pady=(0, 6))
+
         # 2. Local AI Tools Integration (3 Fixed Global Switch Rows + Single-Project Support)
         host_card = ctk.CTkFrame(body_scroll, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
         host_card.pack(fill="x", padx=4, pady=(0, 6))
@@ -1700,6 +1750,22 @@ class WinControlDesktopApp:
 
         # Project-scoped rules list (dynamically packed ONLY when single-project / Cursor integrations exist)
         self.delegate_hosts_frame = ctk.CTkFrame(host_card, corner_radius=6, fg_color="#0b1220", height=0)
+
+    def _on_default_preset_changed(self, selected_label: str) -> None:
+        key = self._preset_label_to_key.get(selected_label, "balanced")
+        cfg = _read_cfg()
+        dcfg = cfg.setdefault("delegate", {})
+        dcfg["default_session_preset"] = key
+        try:
+            _write_cfg(cfg)
+        except Exception as exc:
+            messagebox.showerror("保存失败", f"写入默认策略失败：{exc}", parent=self.root)
+            return
+        pdef = delegate_cli.SESSION_PRESETS[key]
+        self.lbl_preset_desc.configure(text=pdef["desc"])
+        self._set_subtitle_flash(f"已热切换默认委派策略 → {pdef['short_label']}（下次触发立即生效）")
+        self._invalidate_delegate_cache()
+        self._refresh_delegate_async()
 
     def _invalidate_delegate_cache(self) -> None:
         self._last_delegate_hosts_sig = ""
@@ -1839,8 +1905,8 @@ class WinControlDesktopApp:
         """Plain-language modal to add or edit a Gemini account slot."""
         win = ctk.CTkToplevel(self.root)
         win.title("编辑 Gemini 账号" if existing else "添加 Gemini 账号")
-        win.geometry("480x460")
-        win.minsize(440, 430)
+        win.geometry("490x525")
+        win.minsize(450, 490)
         win.transient(self.root)
         win.grab_set()
 
@@ -1884,6 +1950,16 @@ class WinControlDesktopApp:
         ent_app.pack(fill="x", padx=18, pady=(0, 10))
         ent_app.insert(0, str((existing or {}).get("app_mention", "WinControl")))
 
+        ctk.CTkLabel(win, text="本账号策略覆写（可选，默认跟随全局策略档位）", anchor="w").pack(fill="x", padx=18, pady=(2, 2))
+        acc_preset_map = {"跟随全局默认（推荐）": "inherit"}
+        for pk, pv in delegate_cli.SESSION_PRESETS.items():
+            acc_preset_map[pv["label"]] = pk
+        rev_acc_preset = {v: k for k, v in acc_preset_map.items()}
+        cur_ap = delegate_cli.normalize_session_preset((existing or {}).get("session_preset"), allow_inherit=True)
+        opt_acc_preset = ctk.CTkOptionMenu(win, values=list(acc_preset_map.keys()))
+        opt_acc_preset.set(rev_acc_preset.get(cur_ap, "跟随全局默认（推荐）"))
+        opt_acc_preset.pack(fill="x", padx=18, pady=(0, 8))
+
         var_dev = ctk.BooleanVar(value=bool((existing or {}).get("devmode_enabled", False)))
         ctk.CTkCheckBox(
             win,
@@ -1901,6 +1977,7 @@ class WinControlDesktopApp:
                 messagebox.showerror("填写有误", "槽位号和端口必须是数字。", parent=win)
                 return
             app_name = ent_app.get().strip().lstrip("@")
+            sel_acc_preset = acc_preset_map.get(opt_acc_preset.get(), "inherit")
             c_now = _read_cfg()
             dcfg = c_now.setdefault("delegate", {})
             cur_list = dcfg.get("accounts")
@@ -1919,6 +1996,7 @@ class WinControlDesktopApp:
                             "cdp_port": port,
                             "app_mention": app_name,
                             "devmode_enabled": bool(var_dev.get()),
+                            "session_preset": sel_acc_preset,
                         })
                         if bmode == "managed_profile" and not item.get("user_data_dir"):
                             item["user_data_dir"] = str(cdp_driver.default_profiles_dir() / acc_id)
@@ -1933,6 +2011,7 @@ class WinControlDesktopApp:
                     "cdp_port": port,
                     "app_mention": app_name,
                     "devmode_enabled": bool(var_dev.get()),
+                    "session_preset": sel_acc_preset,
                 }
                 if bmode == "managed_profile":
                     new_acc["user_data_dir"] = str(cdp_driver.default_profiles_dir() / acc_id)
@@ -2143,7 +2222,8 @@ class WinControlDesktopApp:
         probes: list[dict[str, Any]],
         hosts: list[dict[str, Any]],
     ) -> None:
-        del_enabled = bool((cfg.get("delegate") or {}).get("enabled", False))
+        dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+        del_enabled = bool(dcfg.get("enabled", False))
         if bool(self.var_delegate_enabled.get()) != del_enabled:
             self.var_delegate_enabled.set(del_enabled)
 
@@ -2186,8 +2266,10 @@ class WinControlDesktopApp:
 
         # Update concise delegate hint on Tab 1
         n_tools = int(local_sum["total_valid"])
+        cur_glb_preset = delegate_cli.normalize_session_preset(dcfg.get("default_session_preset"), allow_inherit=False)
+        cur_preset_short = delegate_cli.SESSION_PRESETS[cur_glb_preset]["short_label"]
         if del_enabled:
-            hint_txt = f"已就绪 {ready_cnt} 账号 · 已接入 {n_tools} 项本地 AI"
+            hint_txt = f"已就绪 {ready_cnt} 账号 · 已接入 {n_tools} 项本地 AI · 策略: {cur_preset_short}"
             hint_col = "#4ade80" if ready_cnt > 0 else "#fbbf24"
         else:
             hint_txt = "已关闭（仅正向控本机，禁止本地 AI 派单）"
@@ -2198,7 +2280,7 @@ class WinControlDesktopApp:
         if self._current_tab == "总览与控制":
             feed = ui_state.build_unified_activity_feed(cfg, clients_snap, d_snap, filter_kind=self._activity_filter, limit=30)
             act_sig = json.dumps(
-                [(self._activity_filter, it.get("kind"), it.get("source"), it.get("status"), it.get("title"), it.get("detail"), int(it.get("ts", 0))) for it in feed],
+                [(self._activity_filter, it.get("kind"), it.get("badge"), it.get("source"), it.get("status"), it.get("title"), it.get("detail"), int(it.get("ts", 0))) for it in feed],
                 sort_keys=True,
             )
             if act_sig != self._last_activity_sig:
@@ -2238,6 +2320,12 @@ class WinControlDesktopApp:
         if self._current_tab != "账号与接入":
             return
 
+        # Sync global default preset widget if changed externally (e.g. manual config edit)
+        want_preset_lbl = self._preset_key_to_label[cur_glb_preset]
+        if self.opt_default_preset.get() != want_preset_lbl:
+            self.opt_default_preset.set(want_preset_lbl)
+        self._cfg_if_changed("lbl_preset_desc", self.lbl_preset_desc, text=delegate_cli.SESSION_PRESETS[cur_glb_preset]["desc"])
+
         # Render Tab 2 Section 1: Unified Gemini Accounts (ONLY if account state changed)
         u_accs = unified["accounts"]
         acc_sig = json.dumps(
@@ -2245,7 +2333,8 @@ class WinControlDesktopApp:
                 (
                     a["id"], a["label"], a["browser_mode"], a["cdp_port"], a["cdp_reachable"],
                     a["mcp_ready"], a["downgrade_reason"], a["cooldown_sec"] // 10,
-                    a["mcp_status"], a["mcp_tool_calls"], a["is_executing"],
+                    a["cooldown_task_sec"] // 10, a["cooldown_chat_sec"] // 10,
+                    a["session_preset"], a["mcp_status"], a["mcp_tool_calls"], a["is_executing"],
                 )
                 for a in u_accs
             ],
@@ -2308,7 +2397,13 @@ class WinControlDesktopApp:
                     rev_txt, rev_col = f"   |   ● 反向委派：浏览器已连上 · 📦 简化模式 ({a['downgrade_short']})", "#fbbf24"
                 else:
                     rev_txt, rev_col = "   |   ○ 反向委派：浏览器未启动", "#f97316"
-                if a["cooldown_sec"] > 0:
+                if a.get("session_preset_short"):
+                    rev_txt += f" · 策略: {a['session_preset_short']}"
+                if a.get("cooldown_task_sec", 0) > 0 and a.get("cooldown_chat_sec", 0) == 0:
+                    rev_txt += f" · Task冷却 {a['cooldown_task_sec']}s(Chat可用)"
+                elif a.get("cooldown_chat_sec", 0) > 0 and a.get("cooldown_task_sec", 0) == 0:
+                    rev_txt += f" · Chat冷却 {a['cooldown_chat_sec']}s(Task可用)"
+                elif a["cooldown_sec"] > 0:
                     rev_txt += f" · 冷却 {a['cooldown_sec']}s"
                 ctk.CTkLabel(r2, text=rev_txt, text_color=rev_col, font=ctk.CTkFont(size=11)).pack(side="left")
 
@@ -2328,7 +2423,7 @@ class WinControlDesktopApp:
                     self._unclaimed_visible = False
             else:
                 if not self._unclaimed_visible:
-                    self.unclaimed_frame.pack(fill="x", padx=8, pady=(0, 6))
+                    self.unclaimed_frame.pack(fill="x", padx=8, pady=(0, 6), before=self.preset_bar)
                     self._unclaimed_visible = True
                 for u in unclaimed:
                     u_row = ctk.CTkFrame(self.unclaimed_frame, corner_radius=6, fg_color="#27272a", border_width=1, border_color="#52525b")

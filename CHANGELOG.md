@@ -4,6 +4,21 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.3.4] - 2026-12-11
+
+### 4 档无歧义委派策略预设、Chat 4 Neon High / Task 原生双工与运行时自愈 (`cdp_driver.py`, `delegate_cli.py`, `task_bus.py`, `ui_state.py`, `tray_app.py`)
+- **修复 Gemini 真实 DOM 模型选择并新增 `Thinking level (Low/Medium/High)` 精准切换**：适配线上 `gem-menu-item[role='menuitemradio']` 模型菜单与 `aria-checked` 幂等校验（跳过已选中项与 `aria-disabled` 锁定项）；新增 `CdpClient.mouse_move()` 悬停展开 `Thinking level` 二级子菜单（悬停失败自动点击兜底），默认不再停留在 `Neon Low`；新增水合等待 `_wait_for_mode_controls()` 消除 `/app` 冷启动控件未就绪竞态。
+- **Gemini `Task` 模式原生 `@WinControl` 双工支持与两拍 `@` 注入加固**：实机验证 `Task` 模式完整支持 `Connectors -> WinControl`，严格按 `先切 Chat/Task → 再选模型 → 仅 Chat 选 Thinking level` 顺序执行；`_insert_mention_and_prompt()` 支持两拍 `@` + `WinControl` 自动兜底，并在 `Task` 模式下启用过渡态守卫（`Thinking it through` / 无 `Copy response` 按钮不提前截断）、三源步数保活（DOM 正文 + Task 步骤节点 + MCP 网关增量）与 `sanitize_gemini_dom_text()` 噪音清洗。
+- **控制台 4 档无歧义默认策略 + 三层热生效优先级（Antigravity 默认沿用）**：推出 `balanced`（智能平衡·推荐）、`chat_high`（深度对话锁定）、`task_neon`（全量多步任务）、`chat_fast`（极速省额）4 档预设；CLI 默认参数改为 `inherit`，严格遵循 `CLI 单次覆写 > 单账号覆写 > 控制台全局默认`；在控制台 Tab 2 新增免重启热切换条与单账号覆写选项，在 Tab 1 活动流卡片实时展示 `Chat · Neon(High)` / `Task · Neon` 与自愈/回退标注。
+- **吸收 `/gemini-web-tokensave` 实战自愈与分模式冷却**：新增单次上限自愈状态机（`Chat` 90s `<pending-response>` 假死或 `<600` 字短拒答时冷开全新 `/app` 标签页升级 `Task · 4 Neon` 或兜底 `Chat · Auto`）；冷却表拆分为 `account:<id>:task` / `account:<id>:chat` 独立隔离（Task 满额绝不误伤同账号 Chat）；紧凑报告新增 `report_lines` 与 `report_read_hint`（`short_report_read_full` / `read_by_section`）；统一 Skill 与单项目规则同步升级至 `v0.3.4`。
+- **实机零焦虑可观测性与秒收尾打磨**：
+  - `wincontrol delegate` / `wait` 在执行期间将轻量进度心跳（`dispatched` / `active` / 每 30s `running` + MCP 调用计数 / `completed`）实时写入 **`stderr`**（保持 `stdout` 100% 纯 JSON），并在 Skill 与单项目规则中推荐将后台通知超时设为 `300~480s`，避免宿主误判空日志反复轮询；
+  - 选完模式与模型后立即通过 `on_mode_resolved` 回调回写 `resolved_model` / `resolved_ui_mode` / `resolved_thinking_level`，控制台实时活动流在任务**执行中**即可展示 `Task · Neon` / `Chat · Neon(High)` 标签；
+  - `win_report_task_done` 已携带完整长报告（`>= 1200` 字）时直接秒收尾，跳过 25~45 秒网页尾延等待（短摘要 `< 600` 字仍完整保留网页补捞）；
+  - 修复 `tray_app.py` 渲染作用域缺失 `dcfg` 导致的账号/单项目列表空白缺陷，挂载 `root.report_callback_exception` 落盘 `.logs/tray_ui_errors.log`，并在 `test_v034_modes_thinking.py`（23 项）加入 6 大核心模块全量 AST 未定义变量防线。
+
+---
+
 ## [v0.3.3] - 2026-12-11
 
 ### 高稳态 CDP 双工浏览器引擎与零额度结果拾取 (`cdp_driver.py`, `task_bus.py`, `delegate_cli.py`)
