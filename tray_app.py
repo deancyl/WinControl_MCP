@@ -1611,9 +1611,8 @@ class WinControlDesktopApp:
     def _build_delegate_tab(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_rowconfigure(1, weight=1)
-        parent.grid_rowconfigure(3, weight=1)
 
-        # 0. Unified Top Bar: Left = Standard Switch (Control), Right = Read-only Status Chips
+        # 0. Unified Top Bar (Pinned): Left = Standard Switch, Right = Read-only Status Chips
         lamps = ctk.CTkFrame(parent, corner_radius=8, fg_color="#0f172a", border_width=1, border_color="#1e293b")
         lamps.grid(row=0, column=0, padx=6, pady=(6, 6), sticky="ew")
 
@@ -1650,14 +1649,17 @@ class WinControlDesktopApp:
         )
         self.lbl_lamp_browser.pack(side="right", padx=6, pady=7)
 
+        # Single outer scroll container so Step 1 / 2 / 3 cards expand naturally and NEVER squash each other
+        body_scroll = ctk.CTkScrollableFrame(parent, corner_radius=8, fg_color="transparent")
+        body_scroll.grid(row=1, column=0, padx=2, pady=(0, 4), sticky="nsew")
+        body_scroll.grid_columnconfigure(0, weight=1)
+
         # 1. Step 1 Card: Prepare Gemini Accounts
-        step1 = ctk.CTkFrame(parent, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
-        step1.grid(row=1, column=0, padx=6, pady=(0, 6), sticky="nsew")
-        step1.grid_columnconfigure(0, weight=1)
-        step1.grid_rowconfigure(1, weight=1)
+        step1 = ctk.CTkFrame(body_scroll, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
+        step1.pack(fill="x", padx=4, pady=(0, 8))
 
         s1_hdr = ctk.CTkFrame(step1, fg_color="transparent")
-        s1_hdr.grid(row=0, column=0, padx=10, pady=(6, 4), sticky="ew")
+        s1_hdr.pack(fill="x", padx=10, pady=(8, 4))
         ctk.CTkLabel(
             s1_hdr,
             text="① 准备用来干活的 Gemini 网页账号",
@@ -1666,17 +1668,15 @@ class WinControlDesktopApp:
         ctk.CTkButton(s1_hdr, text="刷新状态", width=74, height=24, fg_color="#334155", command=self._refresh_delegate_async).pack(side="right", padx=(4, 0))
         ctk.CTkButton(s1_hdr, text="+ 添加账号", width=88, height=24, fg_color="#1d4ed8", hover_color="#1e40af", command=lambda: self._open_account_editor(None)).pack(side="right", padx=4)
 
-        self.delegate_acc_frame = ctk.CTkScrollableFrame(step1, corner_radius=6, fg_color="transparent", height=96)
-        self.delegate_acc_frame.grid(row=1, column=0, padx=6, pady=(0, 6), sticky="nsew")
-        self.delegate_acc_frame.grid_columnconfigure(0, weight=1)
+        self.delegate_acc_frame = ctk.CTkFrame(step1, fg_color="transparent")
+        self.delegate_acc_frame.pack(fill="x", padx=8, pady=(0, 8))
 
         # 2. Step 2 Card: Connect Local AI Tools + Live Connected Hosts List
-        step2 = ctk.CTkFrame(parent, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
-        step2.grid(row=2, column=0, padx=6, pady=(0, 6), sticky="ew")
-        step2.grid_columnconfigure(0, weight=1)
+        step2 = ctk.CTkFrame(body_scroll, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
+        step2.pack(fill="x", padx=4, pady=(0, 8))
 
         s2_hdr = ctk.CTkFrame(step2, fg_color="transparent")
-        s2_hdr.grid(row=0, column=0, padx=10, pady=(6, 4), sticky="ew")
+        s2_hdr.pack(fill="x", padx=10, pady=(8, 4))
         ctk.CTkLabel(
             s2_hdr,
             text="② 接入本地 AI 工具（实时校验硬盘规则文件）",
@@ -1685,23 +1685,20 @@ class WinControlDesktopApp:
         ctk.CTkButton(s2_hdr, text="▶ 发一条测试任务", width=132, height=26, fg_color="#15803d", hover_color="#166534", font=ctk.CTkFont(size=12, weight="bold"), command=self._run_smoke_delegate_task).pack(side="right")
 
         s2_btns = ctk.CTkFrame(step2, fg_color="transparent")
-        s2_btns.grid(row=1, column=0, padx=10, pady=(0, 4), sticky="ew")
+        s2_btns.pack(fill="x", padx=10, pady=(0, 6))
         ctk.CTkButton(s2_btns, text="+ 接入 Antigravity", width=136, height=26, fg_color="#0f766e", hover_color="#115e59", command=lambda: self._install_host_rule_ui("antigravity")).pack(side="left", padx=(0, 6))
         ctk.CTkButton(s2_btns, text="+ 接入 Codex", width=116, height=26, fg_color="#1e293b", hover_color="#334155", command=lambda: self._install_host_rule_ui("codex")).pack(side="left", padx=(0, 6))
         ctk.CTkButton(s2_btns, text="+ 接入 Claude / Cursor", width=148, height=26, fg_color="#1e293b", hover_color="#334155", command=self._choose_other_agent_rule).pack(side="left")
 
-        self.delegate_hosts_frame = ctk.CTkScrollableFrame(step2, corner_radius=6, fg_color="#0b1220", height=64)
-        self.delegate_hosts_frame.grid(row=2, column=0, padx=10, pady=(2, 6), sticky="ew")
-        self.delegate_hosts_frame.grid_columnconfigure(0, weight=1)
+        self.delegate_hosts_frame = ctk.CTkFrame(step2, corner_radius=6, fg_color="#0b1220")
+        self.delegate_hosts_frame.pack(fill="x", padx=10, pady=(0, 8))
 
         # 3. Step 3 Card: Live Delegation History
-        step3 = ctk.CTkFrame(parent, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
-        step3.grid(row=3, column=0, padx=6, pady=(0, 4), sticky="nsew")
-        step3.grid_columnconfigure(0, weight=1)
-        step3.grid_rowconfigure(1, weight=1)
+        step3 = ctk.CTkFrame(body_scroll, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
+        step3.pack(fill="x", padx=4, pady=(0, 4))
 
         s3_hdr = ctk.CTkFrame(step3, fg_color="transparent")
-        s3_hdr.grid(row=0, column=0, padx=10, pady=(6, 4), sticky="ew")
+        s3_hdr.pack(fill="x", padx=10, pady=(8, 4))
         self.lbl_delegate_q_title = ctk.CTkLabel(
             s3_hdr,
             text="③ 委派任务记录（自动区分「完整模式」与「简化打包模式」）",
@@ -1709,9 +1706,8 @@ class WinControlDesktopApp:
         )
         self.lbl_delegate_q_title.pack(side="left")
 
-        self.delegate_tasks_frame = ctk.CTkScrollableFrame(step3, corner_radius=6, fg_color="transparent")
-        self.delegate_tasks_frame.grid(row=1, column=0, padx=6, pady=(0, 6), sticky="nsew")
-        self.delegate_tasks_frame.grid_columnconfigure(0, weight=1)
+        self.delegate_tasks_frame = ctk.CTkFrame(step3, fg_color="transparent")
+        self.delegate_tasks_frame.pack(fill="x", padx=8, pady=(0, 8))
 
     def _refresh_delegate_async(self) -> None:
         self._last_delegate_sig = ""
