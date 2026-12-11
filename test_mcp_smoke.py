@@ -1014,6 +1014,19 @@ def main() -> int:
             CFG_PATH.write_text(json.dumps(CFG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             _call_tool("win_fs", {"action": "delete", "path": "smoke_v18_git", "trash": False})
         print("[PASS] v0.2.18 win_git (RO, sensitive skip, multiline commit, restore checkpoint & L1 push gate) verified")
+
+        # 30. v0.2.19 workspace project rules detection in win_list
+        _call_tool("win_fs", {"action": "mkdir", "path": "smoke_v19_rules"})
+        try:
+            list_clean = _call_tool("win_list", {"path": "smoke_v19_rules"})
+            assert "[Project Rules Detected]" not in list_clean, list_clean
+            _call_tool("win_write", {"path": "smoke_v19_rules/GEMINI.md", "content": "# Test Rules\n", "overwrite": True})
+            _call_tool("win_write", {"path": "smoke_v19_rules/AGENTS.md", "content": "# Agents\n", "overwrite": True})
+            list_with_rules = _call_tool("win_list", {"path": "smoke_v19_rules"})
+            assert "[Project Rules Detected]" in list_with_rules and "GEMINI.md" in list_with_rules and "AGENTS.md" in list_with_rules, list_with_rules
+        finally:
+            _call_tool("win_fs", {"action": "delete", "path": "smoke_v19_rules", "trash": False})
+        print("[PASS] v0.2.19 win_list project rules (GEMINI.md / AGENTS.md) detection verified")
     finally:
         # Clean up all localhost smoke-test client records so live GUI stays clean
         try:

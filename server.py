@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.18: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.2.19: Hardened Windows MCP server for remote Gemini Web Task control."""
 
 from __future__ import annotations
 
@@ -1073,8 +1073,8 @@ def _launch_managed_process(
 # FastMCP Server & Tools
 # ---------------------------------------------------------------------------
 INSTRUCTIONS = (
-    "Remote Windows workspace controller (v0.2.18, Antigravity-parity). Rules: "
-    "1) Orient with win_list(depth=1) or win_search(queries=[...], mode='files'); "
+    "Remote Windows workspace controller (v0.2.19, Antigravity-parity). Rules: "
+    "1) Orient with win_list(depth=1) or win_search(queries=[...], mode='files'); if GEMINI.md / AGENTS.md / CLAUDE.md exists in the target folder, read and follow those project rules first; "
     "2) Batch code/doc structure checks with win_outline(paths=[...]), then read ranges via win_read_batch; "
     "3) Use win_edit(files=[...], dry_run=False, verify=..., rollback_on_fail=True) for atomic multi-file edits; "
     "4) Use win_exec(commands=[...], compact=True) to run multiple checks concurrently; "
@@ -1184,6 +1184,16 @@ def win_list(
         lines = [item[2] for item in shown]
         if total > limit:
             lines.append(f"... ({total - limit} more entries truncated; pass subpath or pattern to narrow)")
+
+        rule_files = [
+            rf for rf in ("GEMINI.md", "AGENTS.md", "CLAUDE.md", ".cursorrules")
+            if (base / rf).is_file() and not (base / rf).is_symlink()
+        ]
+        if rule_files:
+            lines.insert(
+                0,
+                f"[Project Rules Detected] {', '.join(rule_files)} in {_rel_display(base)} — read and follow before editing.",
+            )
         return "\n".join(lines) if lines else "(empty directory)"
     except Exception as exc:
         return f"Error: {exc}"

@@ -4,6 +4,14 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.2.19] - 2026-12-11
+
+### 项目规则自动感知 (`GEMINI.md` / `AGENTS.md`)
+- **`win_list` 自动探测项目规范 (`server.py`)**：浏览目录时若检测到当前目录存在 `GEMINI.md`、`AGENTS.md`、`CLAUDE.md` 或 `.cursorrules`（非符号链接），自动在返回顶部注入 `[Project Rules Detected]` 提示；无规则文件时零额外输出。
+- **`INSTRUCTIONS` 引导对齐**：首条规则明确提示 Gemini Task 优先通过 `win_read` 读取并遵守工作区规范后再执行编辑。
+
+---
+
 ## [v0.2.18] - 2026-12-10
 
 ### 完整 Antigravity 级 Git 工作流 (`win_git`, 工具总数 21 → 22)
