@@ -14,13 +14,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DOCS_DIR = BASE_DIR / "docs"
 MANUAL_DIR = DOCS_DIR / "manual"
 ICON_PNG = BASE_DIR / "assets" / "wincontrol.png"
-VERSION = "v0.2.19"
+VERSION = "v0.3.1"
 
 MANUAL_CHAPTERS: list[tuple[str, str, Path]] = [
     ("start", "一、认识界面与 3 分钟上手", MANUAL_DIR / "01-quick-start.md"),
     ("tunnel", "二、打通公网 (Cloudflare / Tailscale)", MANUAL_DIR / "02-tunnel-cloudflare-tailscale.md"),
-    ("gemini", "三、接入 Gemini 账号（单/多账号）", MANUAL_DIR / "03-connect-gemini.md"),
-    ("safety", "四、安全开关与桌面遥控", MANUAL_DIR / "04-safety-and-controls.md"),
+    ("gemini", "三、账号与接入（正向 + 省额委派）", MANUAL_DIR / "03-connect-gemini.md"),
+    ("safety", "四、安全开关、脱敏与桌面遥控", MANUAL_DIR / "04-safety-and-controls.md"),
     ("scenarios", "五、高频玩法与提示词模板", MANUAL_DIR / "05-daily-scenarios.md"),
     ("faq", "六、常见问题 10 秒排障", MANUAL_DIR / "06-faq.md"),
 ]
@@ -636,9 +636,9 @@ def build() -> None:
         page_title=f"WinControl_MCP 操作手册 ({VERSION})",
         brand_title="WinControl 操作手册",
         badge_text=f"{VERSION} · 上手指南",
-        search_placeholder="搜索：Cloudflare、Tailscale、账号、报错...",
+        search_placeholder="搜索：Cloudflare、省额委派、Antigravity、账号、报错...",
         footer_left="WinControl_MCP 用户操作手册（手把手图文教程）",
-        switch_link_html='需要查看架构原理与 17 个工具参数？<br/><a href="wiki.html">→ 打开开发者技术 Wiki</a>',
+        switch_link_html='需要查看架构原理与 24 个工具参数？<br/><a href="wiki.html">→ 打开开发者技术 Wiki</a>',
         chapters=MANUAL_CHAPTERS,
         logo_uri=logo_uri,
     )
