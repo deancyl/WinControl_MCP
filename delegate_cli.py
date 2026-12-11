@@ -402,6 +402,7 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             blocks = bundle_fallback.parse_file_blocks(raw_reply)
             if blocks:
                 cp_store = checkpoints.CheckpointStore(CHECKPOINT_DIR)
+                live_cfg = load_config()
                 apply_res = bundle_fallback.apply_bundle_changes_safely(
                     file_blocks=blocks,
                     cwd=effective_cwd,
@@ -409,6 +410,8 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                     allow_write=task.get("allow_write", []),
                     forbid_write=task.get("forbid_write", []),
                     verify_cmd=task.get("verify_cmd", ""),
+                    writes_paused=bool(live_cfg.get("writes_paused", False)),
+                    security_profile=str(live_cfg.get("security_profile", "L1") or "L1"),
                 )
                 if not apply_res.get("ok"):
                     raise RuntimeError(str(apply_res.get("error", "打包模式落盘失败")))

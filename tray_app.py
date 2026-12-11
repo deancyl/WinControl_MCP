@@ -1985,14 +1985,9 @@ class WinControlDesktopApp:
         hosts: list[dict[str, Any]],
     ) -> None:
         del_enabled = bool((cfg.get("delegate") or {}).get("enabled", False))
-        # Sync home & tab switches (same BooleanVar)
+        # Sync home & tab switches (same BooleanVar); lbl_badge is owned solely by _render_lease_widgets
         if bool(self.var_delegate_enabled.get()) != del_enabled:
             self.var_delegate_enabled.set(del_enabled)
-        # Update compact top status badge cleanly without extra cluttered buttons
-        prof_b = str(st.get("profile", "L1"))
-        ui_b = str(st.get("ui_mode", "off")).upper()
-        del_b = "ON" if del_enabled else "OFF"
-        self._cfg_if_changed("lbl_badge_full", self.lbl_badge, text=f"{prof_b} | Remote: {ui_b} | 委派: {del_b}")
 
         human_events = list(d_snap.get("human_events") or [])
         if human_events:
@@ -3080,6 +3075,7 @@ class WinControlDesktopApp:
         rem_ui = max(0, int(round(self._ui_lease_deadline_mono - now_mono))) if self._ui_lease_deadline_mono > 0 else 0
         prof = str((self._last_state or {}).get("profile", "L1"))
         ui_mode = str((self._last_state or {}).get("ui_mode", "off"))
+        del_tag = "ON" if bool(self.var_delegate_enabled.get()) else "OFF"
         if rem_ui > 0:
             um, us = divmod(rem_ui, 60)
             self._cfg_if_changed(
@@ -3090,7 +3086,7 @@ class WinControlDesktopApp:
                 hover_color="#991b1b",
                 command=lambda: self._grant_ui_lease(0),
             )
-            self._cfg_if_changed("lbl_badge", self.lbl_badge, text=f"{prof} | 遥控 {um}:{us:02d}", text_color="#c084fc")
+            self._cfg_if_changed("lbl_badge", self.lbl_badge, text=f"{prof} | 遥控 {um}:{us:02d} | 委派: {del_tag}", text_color="#c084fc")
         else:
             self._cfg_if_changed(
                 "btn_ui_lease",
@@ -3103,7 +3099,7 @@ class WinControlDesktopApp:
             self._cfg_if_changed(
                 "lbl_badge",
                 self.lbl_badge,
-                text=f"{prof} | Remote: {ui_mode.upper()}",
+                text=f"{prof} | Remote: {ui_mode.upper()} | 委派: {del_tag}",
                 text_color="#38bdf8" if ui_mode == "off" else "#fbbf24",
             )
 

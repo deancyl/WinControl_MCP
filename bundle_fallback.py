@@ -127,10 +127,27 @@ def apply_bundle_changes_safely(
     allow_write: list[str] | tuple[str, ...] = (),
     forbid_write: list[str] | tuple[str, ...] = (),
     verify_cmd: str = "",
+    writes_paused: bool = False,
+    security_profile: str = "L1",
 ) -> dict[str, Any]:
     """Audit, checkpoint, atomically apply, and verify-or-rollback parsed file blocks."""
     if not file_blocks:
         return {"ok": True, "files_changed": [], "rolled_back": False, "verify_output": ""}
+
+    if writes_paused:
+        return {
+            "ok": False,
+            "error": "Blocked (Emergency Write Pause): 控制台已开启「暂停写入」，打包模式同样禁止落盘修改文件。",
+            "files_changed": [],
+            "rolled_back": False,
+        }
+    if str(security_profile or "L1").upper() == "L0":
+        return {
+            "ok": False,
+            "error": "Blocked (profile L0): 当前处于 L0 纯只读档位，打包模式禁止自动写入文件（仅保留分析报告）。",
+            "files_changed": [],
+            "rolled_back": False,
+        }
 
     cwd_resolved = cwd.resolve()
     planned: list[tuple[Path, str, str]] = []
