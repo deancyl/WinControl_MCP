@@ -1584,6 +1584,12 @@ class WinControlDesktopApp:
     # ------------------------------------------------------------------
     # v0.3.0 Plain-Language 3-Step Guided Delegation Tab + Status Lamps
     # ------------------------------------------------------------------
+    def _set_subtitle_flash(self, msg: str) -> None:
+        try:
+            self.lbl_sub.configure(text=str(msg)[:120])
+        except Exception:
+            pass
+
     def _toggle_delegate_mode(self) -> None:
         cfg = _read_cfg()
         cur = bool((cfg.get("delegate") or {}).get("enabled", False))
@@ -1720,7 +1726,8 @@ class WinControlDesktopApp:
         """Plain-language modal to add or edit a Gemini account slot."""
         win = ctk.CTkToplevel(self.root)
         win.title("编辑 Gemini 账号" if existing else "添加 Gemini 账号")
-        win.geometry("460x420")
+        win.geometry("480x460")
+        win.minsize(440, 430)
         win.transient(self.root)
         win.grab_set()
 
@@ -1817,7 +1824,11 @@ class WinControlDesktopApp:
                 if bmode == "managed_profile":
                     new_acc["user_data_dir"] = str(cdp_driver.default_profiles_dir() / acc_id)
                 cur_list.append(new_acc)
-            _write_cfg(c_now)
+            try:
+                _write_cfg(c_now)
+            except Exception as exc:
+                messagebox.showerror("保存失败", f"写入 config.json 失败：{exc}", parent=win)
+                return
             win.destroy()
             self._set_subtitle_flash(f"已保存账号「{label}」")
             self._refresh_delegate_async()
