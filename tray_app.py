@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.19 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.3.0 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -25,6 +25,10 @@ import customtkinter as ctk
 import psutil
 import pystray
 from PIL import Image, ImageDraw, ImageTk
+
+import cdp_driver
+import delegate_cli
+import task_bus
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -397,7 +401,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.2.19")
+        self.root.title("WinControl MCP 控制台 v0.3.0")
         self.root.geometry("940x690")
         self.root.minsize(860, 620)
         self._tk_icon_photo: Any = None
@@ -446,6 +450,9 @@ class WinControlDesktopApp:
         self._user_stopped = False
         self._cf_healing = False
         self._last_cf_heal_ts = 0.0
+        self._delegate_snap: dict[str, Any] = {}
+        self._last_delegate_sig: str = ""
+        self._notified_human_tasks: set[str] = set()
 
         self._build_ui()
         self._load_cfg_to_ui()
@@ -490,7 +497,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="双轨混合桌面引擎 v0.2.19 · Antigravity 全栈工作流 + 项目规则自动感知",
+            text="统一双工桌面引擎 v0.3.0 · Gemini 控本机 + 本地 Agent (Antigravity/Codex) 省额委派",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -544,16 +551,42 @@ class WinControlDesktopApp:
         self.btn_auto = ctk.CTkButton(right_st, text="开机自启: ...", width=116, fg_color="#334155", command=self._toggle_autostart)
         self.btn_auto.pack(side="left")
 
-        # 3. Four-Tab Workspace
+        # 2.5 Human-Intervention Banner (hidden unless a delegated task awaits Allow/Deny or login)
+        self.human_banner = ctk.CTkFrame(self.root, corner_radius=8, fg_color="#7c2d12", border_width=1, border_color="#f97316")
+        self.human_banner.grid_columnconfigure(0, weight=1)
+        self.lbl_human_banner = ctk.CTkLabel(
+            self.human_banner,
+            text="⚠️ Gemini Web 等待人工确认 (Allow/Deny 或登录)",
+            text_color="#ffedd5",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            anchor="w",
+        )
+        self.lbl_human_banner.grid(row=0, column=0, padx=12, pady=6, sticky="w")
+        ctk.CTkButton(
+            self.human_banner,
+            text="一键置顶浏览器窗口",
+            width=140,
+            height=26,
+            fg_color="#ea580c",
+            hover_color="#c2410c",
+            command=self._focus_gemini_browser,
+        ).grid(row=0, column=1, padx=10, pady=6, sticky="e")
+        # Initially hidden; shown at row=2 while tabs shift to row=3 when active
+        self.root.grid_rowconfigure(2, weight=0)
+        self.root.grid_rowconfigure(3, weight=1)
+
+        # 3. Five-Tab Workspace
         self.tabs = ctk.CTkTabview(self.root, corner_radius=10, command=self._on_tab_changed)
-        self.tabs.grid(row=2, column=0, padx=14, pady=(0, 12), sticky="nsew")
+        self.tabs.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="nsew")
         tab_ctrl = self.tabs.add("控制台与权限")
         tab_clients = self.tabs.add("活跃连接")
+        tab_delegate = self.tabs.add("委派与账号池")
         tab_cfg = self.tabs.add("连接与安全设置")
         tab_logs = self.tabs.add("实时日志")
 
         self._build_control_tab(tab_ctrl)
         self._build_clients_tab(tab_clients)
+        self._build_delegate_tab(tab_delegate)
         self._build_settings_tab(tab_cfg)
         self._build_logs_tab(tab_logs)
 
@@ -1506,6 +1539,250 @@ class WinControlDesktopApp:
             self._last_clients_sig = ""
             self._clients_etag = ""
             threading.Thread(target=self._refresh_once, daemon=True).start()
+        elif tab == "委派与账号池":
+            self._last_delegate_sig = ""
+            threading.Thread(target=self._refresh_once, daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # v0.3.0 Delegate Queue, Multi-Account Pool & DevMode Guidance Tab
+    # ------------------------------------------------------------------
+    def _build_delegate_tab(self, parent: ctk.CTkFrame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
+        parent.grid_rowconfigure(3, weight=2)
+
+        top_bar = ctk.CTkFrame(parent, fg_color="transparent")
+        top_bar.grid(row=0, column=0, padx=6, pady=(6, 4), sticky="ew")
+        ctk.CTkLabel(top_bar, text="Gemini 账号池与 DevMode 槽位", font=ctk.CTkFont(size=13, weight="bold")).pack(side="left")
+        ctk.CTkButton(top_bar, text="刷新", width=60, height=26, fg_color="#334155", command=lambda: self._refresh_delegate_async()).pack(side="right", padx=3)
+        ctk.CTkButton(top_bar, text="安装 Codex 规则", width=116, height=26, fg_color="#1e293b", hover_color="#334155", command=lambda: self._install_host_rule_ui("codex")).pack(side="right", padx=3)
+        ctk.CTkButton(top_bar, text="安装 Antigravity 规则", width=136, height=26, fg_color="#0f766e", hover_color="#115e59", command=lambda: self._install_host_rule_ui("antigravity")).pack(side="right", padx=3)
+        ctk.CTkButton(top_bar, text="+ 主浏览器 /u/7", width=116, height=26, fg_color="#1d4ed8", hover_color="#1e40af", command=self._add_u7_account_preset).pack(side="right", padx=3)
+        ctk.CTkButton(top_bar, text="+ 托管账号", width=92, height=26, fg_color="#334155", command=self._add_managed_account_dialog).pack(side="right", padx=3)
+
+        self.delegate_acc_frame = ctk.CTkScrollableFrame(parent, corner_radius=8, height=130)
+        self.delegate_acc_frame.grid(row=1, column=0, padx=6, pady=(0, 8), sticky="nsew")
+        self.delegate_acc_frame.grid_columnconfigure(0, weight=1)
+
+        q_bar = ctk.CTkFrame(parent, fg_color="transparent")
+        q_bar.grid(row=2, column=0, padx=6, pady=(2, 4), sticky="ew")
+        self.lbl_delegate_q_title = ctk.CTkLabel(
+            q_bar,
+            text="本地 Agent 委派任务队列 (0-Token-Wait · 显式降级透明展示)",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        )
+        self.lbl_delegate_q_title.pack(side="left")
+
+        self.delegate_tasks_frame = ctk.CTkScrollableFrame(parent, corner_radius=8)
+        self.delegate_tasks_frame.grid(row=3, column=0, padx=6, pady=(0, 6), sticky="nsew")
+        self.delegate_tasks_frame.grid_columnconfigure(0, weight=1)
+
+    def _refresh_delegate_async(self) -> None:
+        self._last_delegate_sig = ""
+        threading.Thread(target=self._refresh_once, daemon=True).start()
+
+    def _focus_gemini_browser(self) -> None:
+        ok = cdp_driver.bring_chrome_window_to_front("Gemini")
+        if not ok:
+            cdp_driver.bring_chrome_window_to_front("Chrome")
+
+    def _add_u7_account_preset(self) -> None:
+        cfg = _read_cfg()
+        dcfg = cfg.setdefault("delegate", {})
+        accs = dcfg.setdefault("accounts", [])
+        if not any(str(a.get("id")) == "main_u7" for a in accs if isinstance(a, dict)):
+            accs.append({
+                "id": "main_u7",
+                "label": "主浏览器 u/7 (DevMode)",
+                "browser_mode": "attach_existing",
+                "cdp_port": 9222,
+                "authuser": 7,
+                "devmode_enabled": True,
+                "app_mention": "WinControl",
+            })
+            _write_cfg(cfg)
+            self._set_subtitle_flash("已添加主浏览器 /u/7 槽位配置")
+        else:
+            self._set_subtitle_flash("主浏览器 /u/7 槽位已存在")
+        self._refresh_delegate_async()
+
+    def _add_managed_account_dialog(self) -> None:
+        cfg = _read_cfg()
+        dcfg = cfg.setdefault("delegate", {})
+        accs = dcfg.setdefault("accounts", [])
+        idx = len(accs) + 1
+        used_ports = {int(a.get("cdp_port", 9222) or 9222) for a in accs if isinstance(a, dict)}
+        port = 9223
+        while port in used_ports:
+            port += 1
+        acc_id = f"pool_{idx}"
+        accs.append({
+            "id": acc_id,
+            "label": f"托管账号 #{idx}",
+            "browser_mode": "managed_profile",
+            "cdp_port": port,
+            "authuser": 0,
+            "devmode_enabled": False,
+            "app_mention": "WinControl",
+            "user_data_dir": str(cdp_driver.default_profiles_dir() / acc_id),
+        })
+        _write_cfg(cfg)
+        self._set_subtitle_flash(f"已新增托管账号 {acc_id} (CDP:{port})")
+        self._refresh_delegate_async()
+
+    def _toggle_account_devmode(self, acc_id: str) -> None:
+        cfg = _read_cfg()
+        dcfg = cfg.setdefault("delegate", {})
+        accs = dcfg.get("accounts")
+        if not isinstance(accs, list) or not accs:
+            accs = delegate_cli.get_accounts(cfg)
+            dcfg["accounts"] = accs
+        for a in accs:
+            if isinstance(a, dict) and str(a.get("id")) == acc_id:
+                a["devmode_enabled"] = not bool(a.get("devmode_enabled", False))
+                break
+        _write_cfg(cfg)
+        self._refresh_delegate_async()
+
+    def _open_account_devmode_guide(self, acc: dict[str, Any]) -> None:
+        authuser = acc.get("authuser")
+        url = cdp_driver.gemini_devmode_url(authuser)
+        acc_id = str(acc.get("id", "default"))
+        mcp_url, _ = self._build_account_url(acc_id)
+        if mcp_url:
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(mcp_url)
+            except Exception:
+                pass
+        cfg = _read_cfg()
+        chrome_path = str((cfg.get("delegate") or {}).get("chrome_path", "") or "")
+        threading.Thread(
+            target=lambda: cdp_driver.launch_account_chrome(acc, chrome_path=chrome_path, open_url=url, visible=True),
+            daemon=True,
+        ).start()
+        self._set_subtitle_flash(f"已打开 {url}，并已复制专属 MCP URL 到剪贴板（请确认 English US/美区个人号/Activity）")
+
+    def _install_host_rule_ui(self, agent: str) -> None:
+        target = filedialog.askdirectory(title=f"选择要写入 {agent} 委派规则的项目目录")
+        if not target:
+            return
+        def _do() -> None:
+            rc = delegate_cli.main(["install-rule", "--agent", agent, "--target", target, "--format", "json"])
+            msg = f"已为 {agent} 写入委派规则到 {target}" if rc == 0 else f"写入 {agent} 规则失败"
+            self.root.after(0, lambda m=msg: self._set_subtitle_flash(m))
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _render_delegate_panel(self, cfg: dict[str, Any], st: dict[str, Any], d_snap: dict[str, Any]) -> None:
+        human_events = list(d_snap.get("human_events") or [])
+        if human_events:
+            ev = human_events[0]
+            tid = str(ev.get("task_id", ""))
+            msg = str(ev.get("message", "Gemini Web 等待人工确认"))
+            self.lbl_human_banner.configure(text=f"⚠️ [{tid}] {msg}")
+            self.human_banner.grid(row=2, column=0, padx=14, pady=(0, 6), sticky="ew")
+            if tid and tid not in self._notified_human_tasks:
+                self._notified_human_tasks.add(tid)
+                if self._tray is not None and self._tray_ready:
+                    try:
+                        self._tray.notify(msg, "WinControl 委派等待确认")
+                    except Exception:
+                        pass
+        else:
+            self.human_banner.grid_forget()
+
+        if self._current_tab != "委派与账号池":
+            return
+
+        tasks = list(d_snap.get("tasks") or [])
+        cooldowns = dict(d_snap.get("cooldowns") or {})
+        accounts = delegate_cli.get_accounts(cfg)
+        tunnel_ok = bool(st.get("cf_ok")) and bool(str(cfg.get("public_url", "")).strip())
+        sig = json.dumps(
+            {
+                "t_ok": tunnel_ok,
+                "accs": [(a.get("id"), a.get("devmode_enabled"), a.get("cdp_port"), a.get("authuser")) for a in accounts],
+                "cd": {k: int(v.get("remaining_sec", 0)) // 10 for k, v in cooldowns.items()},
+                "tasks": [(t.get("task_id"), t.get("status"), t.get("execution_mode"), t.get("downgrade_reason")) for t in tasks[:15]],
+            },
+            sort_keys=True,
+        )
+        if sig == self._last_delegate_sig:
+            return
+        self._last_delegate_sig = sig
+
+        for w in self.delegate_acc_frame.winfo_children():
+            w.destroy()
+        for acc in accounts:
+            acc_id = str(acc.get("id", "default"))
+            rd = cdp_driver.probe_account_readiness(acc, tunnel_online=tunnel_ok, public_url=str(cfg.get("public_url", "") or ""))
+            cd_rem = int((cooldowns.get(f"account:{acc_id}") or {}).get("remaining_sec", 0) or 0)
+            row = ctk.CTkFrame(self.delegate_acc_frame, corner_radius=6, fg_color="#1e293b")
+            row.pack(fill="x", padx=4, pady=3)
+            mode_tag = f"主浏览器 /u/{rd['authuser']}" if rd["browser_mode"] == "attach_existing" else f"托管 Profile :{rd['cdp_port']}"
+            badge = "⚡ MCP 双工就绪" if rd["mcp_ready"] else f"📦 仅打包降级 ({rd['downgrade_reason']})"
+            badge_col = "#4ade80" if rd["mcp_ready"] else "#fbbf24"
+            cd_txt = f" · 冷却 {cd_rem}s" if cd_rem > 0 else ""
+            ctk.CTkLabel(
+                row,
+                text=f"{rd['label']}  [{mode_tag}]",
+                font=ctk.CTkFont(size=12, weight="bold"),
+            ).pack(side="left", padx=(10, 6), pady=6)
+            ctk.CTkLabel(row, text=f"{badge}{cd_txt}", text_color=badge_col, font=ctk.CTkFont(size=11)).pack(side="left", padx=4)
+            ctk.CTkButton(
+                row,
+                text="配置 DevMode",
+                width=96,
+                height=24,
+                fg_color="#0284c7",
+                hover_color="#0369a1",
+                command=lambda a=acc: self._open_account_devmode_guide(a),
+            ).pack(side="right", padx=(4, 8), pady=5)
+            ctk.CTkButton(
+                row,
+                text="DevMode:开" if rd["devmode_enabled"] else "DevMode:关",
+                width=82,
+                height=24,
+                fg_color="#14532d" if rd["devmode_enabled"] else "#334155",
+                command=lambda aid=acc_id: self._toggle_account_devmode(aid),
+            ).pack(side="right", padx=4, pady=5)
+
+        for w in self.delegate_tasks_frame.winfo_children():
+            w.destroy()
+        if not tasks:
+            ctk.CTkLabel(
+                self.delegate_tasks_frame,
+                text="暂无本地 Agent 委派记录。可点击上方「安装 Antigravity 规则 / Codex 规则」，或运行 `wincontrol delegate --task ...`。",
+                text_color="#94a3b8",
+                font=ctk.CTkFont(size=12),
+            ).pack(padx=12, pady=18)
+            return
+
+        for t in tasks[:15]:
+            card = ctk.CTkFrame(self.delegate_tasks_frame, corner_radius=8, fg_color="#172033", border_width=1, border_color="#334155")
+            card.pack(fill="x", padx=4, pady=4)
+            hdr_r = ctk.CTkFrame(card, fg_color="transparent")
+            hdr_r.pack(fill="x", padx=10, pady=(6, 2))
+            tid = str(t.get("task_id", ""))
+            st_str = str(t.get("status", ""))
+            host = str(t.get("host_agent", "cli"))
+            ctk.CTkLabel(hdr_r, text=f"[{host}] {tid} · {st_str}", font=ctk.CTkFont(size=12, weight="bold")).pack(side="left")
+
+            if t.get("downgraded"):
+                dg_lbl = f"📦 打包降级 · {t.get('downgrade_reason', '')}"
+                ctk.CTkLabel(hdr_r, text=dg_lbl, text_color="#fbbf24", font=ctk.CTkFont(size=11, weight="bold")).pack(side="left", padx=10)
+            elif t.get("execution_mode") == "mcp_duplex":
+                ctk.CTkLabel(hdr_r, text="⚡ MCP 实时双工", text_color="#4ade80", font=ctk.CTkFont(size=11, weight="bold")).pack(side="left", padx=10)
+
+            if st_str == "awaiting_human":
+                ctk.CTkButton(hdr_r, text="置顶浏览器", width=84, height=22, fg_color="#ea580c", command=self._focus_gemini_browser).pack(side="right", padx=4)
+
+            body_txt = str(t.get("summary") or t.get("prompt_preview") or "")[:180]
+            if t.get("downgraded") and t.get("downgrade_message"):
+                body_txt = f"降级说明：{t['downgrade_message']}\n{body_txt}"
+            if t.get("error"):
+                body_txt = f"错误：{t['error']}"
+            ctk.CTkLabel(card, text=body_txt, text_color="#cbd5e1", font=ctk.CTkFont(size=11), justify="left", wraplength=780, anchor="w").pack(fill="x", padx=10, pady=(0, 6))
 
     def _jump_to_clients_tab(self) -> None:
         self.tabs.set("活跃连接")
@@ -2259,7 +2536,16 @@ class WinControlDesktopApp:
         if not st.get("not_modified") and isinstance(st.get("clients_snap"), dict):
             self._cached_clients_snap = st["clients_snap"]
         self._last_state = st
-        self.root.after(0, lambda s=st: self._apply_status_to_ui(s))
+        if st.get("mcp_ok"):
+            try:
+                gw = delegate_cli.GatewayClient(cfg)
+                ok_d, d_res = gw.list_tasks()
+                if ok_d and isinstance(d_res, dict):
+                    self._delegate_snap = d_res
+            except Exception:
+                pass
+        d_snap_copy = dict(self._delegate_snap)
+        self.root.after(0, lambda s=st, c=cfg, ds=d_snap_copy: (self._apply_status_to_ui(s), self._render_delegate_panel(c, s, ds)))
 
         # Rate-limited self-heal: if MCP is running and tunnel dropped unexpectedly, relaunch via start-all.ps1
         cf_token = str(cfg.get("cloudflare_tunnel_token", "")).strip()

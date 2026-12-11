@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.2.19: Hardened Windows MCP server for remote Gemini Web Task control."""
+"""WinControl_MCP v0.3.0: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
 
 from __future__ import annotations
 
@@ -64,9 +64,12 @@ import adb_bridge
 import checkpoints
 import desktop_remote
 import log_compactor
+import redaction
+import task_bus
 import vision_helper
 
 CHECKPOINT_STORE = checkpoints.CheckpointStore(CHECKPOINT_DIR)
+RUNTIME_DIR = BASE_DIR / ".runtime"
 
 
 def _load_config() -> dict[str, Any]:
@@ -82,6 +85,8 @@ BEARER_TOKEN: str = str(CFG.get("bearer_token", ""))
 CF_TUNNEL_TOKEN: str = str(CFG.get("cloudflare_tunnel_token", ""))
 DEFAULT_ROOT: Path = Path(CFG.get("default_root", r"D:\Google\Gemini_Web")).resolve()
 ALLOWED_ROOTS: list[Path] = [Path(p).resolve() for p in CFG.get("allowed_roots", [str(DEFAULT_ROOT)])]
+REDACTOR = redaction.SecretRedactor.from_config(CFG)
+TASK_BUS = task_bus.TaskBus(RUNTIME_DIR, redactor=REDACTOR)
 
 _BUNDLED_RG = BASE_DIR / "bin" / "rg.exe"
 RG_PATH: str = (
@@ -424,6 +429,38 @@ def _is_under_root(target: Path, root: Path) -> bool:
     return target == root or root in target.parents
 
 
+def _effective_allowed_roots() -> list[Path]:
+    """Return configured ALLOWED_ROOTS plus active isolated worktree paths."""
+    roots = list(ALLOWED_ROOTS)
+    try:
+        for t in TASK_BUS.list_tasks(limit=20):
+            if t.get("status") in task_bus.ACTIVE_STATES and t.get("worktree_path"):
+                wp = Path(str(t["worktree_path"])).resolve()
+                if wp.exists() and wp not in roots:
+                    roots.append(wp)
+    except Exception:
+        pass
+    return roots
+
+
+def _check_task_write_fences(fp: Path) -> tuple[bool, str]:
+    """Enforce active delegate task write fences (allow_write / forbid_write)."""
+    try:
+        fences = TASK_BUS.get_active_write_fences()
+        for f in fences:
+            cwd = f.get("cwd", "")
+            if not cwd:
+                continue
+            ok, msg = task_bus.check_write_fence(
+                fp, cwd, allow_write=f.get("allow_write", []), forbid_write=f.get("forbid_write", [])
+            )
+            if not ok:
+                return False, msg
+    except Exception:
+        pass
+    return True, ""
+
+
 def _safe_path(user_path: str) -> Path:
     raw = (user_path or ".").strip()
     if "\x00" in raw:
@@ -446,11 +483,13 @@ def _safe_path(user_path: str) -> Path:
     if not p.is_absolute():
         p = DEFAULT_ROOT / p
 
+    eff_roots = _effective_allowed_roots()
+
     # Check symlink/junction traversal strictly INSIDE allowed roots (never penalize mount/junction ancestors above root)
     matched_root_raw: Path | None = None
     try:
         p_abs = Path(os.path.abspath(str(p)))
-        for root in ALLOWED_ROOTS:
+        for root in eff_roots:
             if _is_under_root(p_abs, root):
                 matched_root_raw = root
                 break
@@ -467,14 +506,14 @@ def _safe_path(user_path: str) -> Path:
             try:
                 if cur.is_symlink():
                     link_target = cur.resolve()
-                    if not any(_is_under_root(link_target, r) for r in ALLOWED_ROOTS):
+                    if not any(_is_under_root(link_target, r) for r in eff_roots):
                         raise PermissionError(f"Symlink/junction escapes allowed workspace roots: {part}")
             except OSError:
                 pass
 
     resolved = p.resolve()
 
-    if not any(_is_under_root(resolved, root) for root in ALLOWED_ROOTS):
+    if not any(_is_under_root(resolved, root) for root in eff_roots):
         raise PermissionError(f"Path outside allowed workspace roots: {resolved}")
 
     if _is_under_root(resolved, BASE_DIR):
@@ -486,6 +525,10 @@ def _safe_path(user_path: str) -> Path:
 
     if resolved == CONFIG_PATH.resolve() or _is_sensitive_filename(resolved.name):
         raise PermissionError(f"Access denied to protected credential file: {resolved.name}")
+
+    ok_red, red_reason = REDACTOR.check_file_access(resolved)
+    if not ok_red:
+        raise PermissionError(red_reason)
 
     return resolved
 
@@ -545,7 +588,7 @@ class _AccessLogFilter(logging.Filter):
         try:
             args = record.args
             if isinstance(args, tuple) and len(args) >= 5:
-                if str(args[2]) in ("/health", "/_internal/clients") and int(args[4]) == 200:
+                if str(args[2]) in ("/health", "/_internal/clients", "/_internal/delegate/tasks") and int(args[4]) == 200:
                     return False
         except Exception:
             pass
@@ -813,12 +856,15 @@ def _verify_transfer_token(token: str) -> str:
         raise PermissionError("Invalid transfer signature")
     return rel_path
 def _truncate_output(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
-        return text
-    head = max_chars // 2 - 40
-    tail = max_chars - head - 80
+    text, red_count = REDACTOR.redact_text(text)
+    suffix = f"\n[redacted {red_count} secret(s)]" if red_count > 0 else ""
+    budget = max(256, max_chars - len(suffix))
+    if len(text) <= budget:
+        return text + suffix
+    head = budget // 2 - 40
+    tail = budget - head - 80
     omitted = len(text) - head - tail
-    return f"{text[:head]}\n\n... [{omitted} chars omitted] ...\n\n{text[-tail:]}"
+    return f"{text[:head]}\n\n... [{omitted} chars omitted] ...\n\n{text[-tail:]}{suffix}"
 
 
 # ---------------------------------------------------------------------------
@@ -1646,18 +1692,21 @@ def win_read(
         start_line = max(1, int(start_line))
         end_line = max(start_line, min(int(end_line), start_line + 249))
 
+        raw_bytes = fp.read_bytes()
+        sha16 = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        decoded = raw_bytes.decode("utf-8", errors="replace")
+        redacted_full, red_count = REDACTOR.redact_text(decoded)
+        all_lines = redacted_full.splitlines()
+        total_lines = len(all_lines)
         selected: list[str] = []
-        total_lines = 0
-        with fp.open("r", encoding="utf-8", errors="replace") as f:
-            for idx, line in enumerate(f, 1):
-                total_lines = idx
-                if start_line <= idx <= end_line:
-                    s = line.rstrip("\r\n")
-                    if len(s) > 500:
-                        s = s[:500] + "... [line truncated]"
-                    selected.append(f"{idx}: {s}")
+        for idx in range(start_line, min(end_line, total_lines) + 1):
+            s = all_lines[idx - 1]
+            if len(s) > 500:
+                s = s[:500] + "... [line truncated]"
+            selected.append(f"{idx}: {s}")
 
-        header = f"--- {_rel_display(fp)} (lines {start_line}-{min(end_line, total_lines)} of {total_lines}) ---"
+        red_tag = f" [redacted {red_count} secret(s)]" if red_count > 0 else ""
+        header = f"--- {_rel_display(fp)} (lines {start_line}-{min(end_line, total_lines)} of {total_lines}, sha256:{sha16}){red_tag} ---"
         body = header + "\n" + ("\n".join(selected) if selected else "(no lines in range)")
         return _truncate_output(body, MAX_OUTPUT_CHARS)
     except Exception as exc:
@@ -1898,9 +1947,24 @@ def _prepare_file_edit(
     replacement: str = "",
     replace_all: bool = False,
     hunks: list[dict[str, Any]] | None = None,
+    expected_sha256: str = "",
 ) -> tuple[bool, str, str, bool, str, str]:
     """Validate edits in memory. Returns (ok, err_msg, old_text, has_bom, new_text, ops_summary)."""
     raw_bytes = fp.read_bytes()
+    exp = (expected_sha256 or "").strip().lower()
+    if exp:
+        if exp.startswith("sha256:"):
+            exp = exp[7:]
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if not actual_sha.startswith(exp):
+            return (
+                False,
+                f"CAS conflict (expected_sha256 mismatch): expected={exp}, actual={actual_sha[:16]}",
+                "",
+                False,
+                "",
+                "",
+            )
     text, has_bom, dominant_eol = checkpoints.detect_bom_and_eol(raw_bytes)
     if hunks:
         errors: list[str] = []
@@ -1926,6 +1990,8 @@ def _prepare_file_edit(
         new_text = text
         for t_eff, r_eff, ra in resolved:
             new_text = new_text.replace(t_eff, r_eff) if ra else new_text.replace(t_eff, r_eff, 1)
+        if redaction.has_new_redacted_placeholder(text, new_text):
+            return False, "REDACTED_PLACEHOLDER_WRITEBACK: refused to write `[REDACTED` placeholder into file", text, has_bom, text, ""
         return True, "", text, has_bom, new_text, f"{len(resolved)} atomic hunk(s)"
 
     if not target:
@@ -1938,6 +2004,8 @@ def _prepare_file_edit(
     if count > 1 and not replace_all:
         return False, f"target matched {count} times; provide more context or set replace_all=True", text, has_bom, text, ""
     new_text = text.replace(t_eff, r_eff) if replace_all else text.replace(t_eff, r_eff, 1)
+    if redaction.has_new_redacted_placeholder(text, new_text):
+        return False, "REDACTED_PLACEHOLDER_WRITEBACK: refused to write `[REDACTED` placeholder into file", text, has_bom, text, ""
     return True, "", text, has_bom, new_text, f"{count if replace_all else 1} replacement(s)"
 
 
@@ -1949,6 +2017,7 @@ def win_edit(
     replace_all: bool = False,
     edits: list[dict[str, Any]] | None = None,
     files: list[dict[str, Any]] | None = None,
+    expected_sha256: str = "",
     dry_run: bool = False,
     diff: bool = True,
     verify: str = "",
@@ -1984,6 +2053,10 @@ def win_edit(
                     batch_errors.append(f"file #{idx} ({p_str}): duplicate path in batch")
                     continue
                 seen_paths.add(fp_i.resolve())
+                ok_fence, fence_msg = _check_task_write_fences(fp_i)
+                if not ok_fence:
+                    batch_errors.append(f"{_rel_display(fp_i)}: {fence_msg}")
+                    continue
                 h_list = item.get("hunks") or item.get("edits")
                 ok_p, err_p, old_t, bom_p, new_t, ops_p = _prepare_file_edit(
                     fp_i,
@@ -1991,6 +2064,7 @@ def win_edit(
                     replacement=str(item.get("replacement", "")),
                     replace_all=bool(item.get("replace_all", False)),
                     hunks=h_list if isinstance(h_list, list) else None,
+                    expected_sha256=str(item.get("expected_sha256", "") or ""),
                 )
                 if not ok_p:
                     batch_errors.append(f"{_rel_display(fp_i)}: {err_p}")
@@ -2004,8 +2078,16 @@ def win_edit(
             fp = _safe_path(path)
             if not fp.is_file():
                 return f"File not found: {path}"
+            ok_fence, fence_msg = _check_task_write_fences(fp)
+            if not ok_fence:
+                return f"Blocked: {fence_msg}"
             ok_p, err_p, old_t, bom_p, new_t, ops_p = _prepare_file_edit(
-                fp, target=target, replacement=replacement, replace_all=replace_all, hunks=edits
+                fp,
+                target=target,
+                replacement=replacement,
+                replace_all=replace_all,
+                hunks=edits,
+                expected_sha256=expected_sha256,
             )
             if not ok_p:
                 return f"Atomic edit aborted (0 changes applied): {err_p}"
@@ -2136,12 +2218,21 @@ def win_edit(
 
 
 @mcp.tool(annotations=WRITE_OP)
-def win_write(path: str, content: str, overwrite: bool = False, append: bool = False) -> str:
-    """Create, overwrite (overwrite=True), or append (append=True) a UTF-8 file (auto checkpoint + EOL/BOM preservation on overwrite)."""
+def win_write(
+    path: str,
+    content: str,
+    overwrite: bool = False,
+    append: bool = False,
+    expected_sha256: str = "",
+) -> str:
+    """Create, overwrite (overwrite=True), or append (append=True) a UTF-8 file (auto checkpoint, CAS expected_sha256, redaction guard & EOL/BOM preservation)."""
     try:
         if _is_writes_paused():
             _audit("win_write_BLOCKED", f"writes_paused path={path}")
             return "Blocked (Emergency Write Pause): writes are currently paused in WinControl tray."
+
+        if redaction.contains_redacted_placeholder(content):
+            return "Blocked (REDACTED_PLACEHOLDER_WRITEBACK): refused to write `[REDACTED` placeholder into file."
 
         prof, _ = _get_security_state()
         if prof == "L0":
@@ -2150,9 +2241,19 @@ def win_write(path: str, content: str, overwrite: bool = False, append: bool = F
                 _audit("win_write_BLOCKED", f"profile=L0 path={path} ({msg})")
                 return f"Blocked (profile L0): {msg}"
         fp = _safe_path(path)
+        ok_fence, fence_msg = _check_task_write_fences(fp)
+        if not ok_fence:
+            return f"Blocked: {fence_msg}"
         existed = fp.exists()
         if existed and not overwrite and not append:
             return f"Refused: {_rel_display(fp)} already exists. Pass overwrite=True or append=True."
+        if expected_sha256.strip() and existed and fp.is_file():
+            exp = expected_sha256.strip().lower()
+            if exp.startswith("sha256:"):
+                exp = exp[7:]
+            actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+            if not actual_sha.startswith(exp):
+                return f"Refused (CAS expected_sha256 mismatch): expected={exp}, actual={actual_sha[:16]}"
         fp.parent.mkdir(parents=True, exist_ok=True)
 
         has_bom = False
@@ -3375,7 +3476,7 @@ def win_git(
         if rc_top != 0 or not top_out:
             return f"Error: not a git repository: {_rel_display(repo_dir)}"
         top_resolved = Path(top_out.splitlines()[0].strip()).resolve()
-        if not any(_is_under_root(top_resolved, r) for r in ALLOWED_ROOTS):
+        if not any(_is_under_root(top_resolved, r) for r in _effective_allowed_roots()):
             return f"Blocked: git repository root ({top_resolved}) is outside allowed workspace roots."
 
         # Normalize path targets inside workspace
@@ -3604,6 +3705,68 @@ def win_git(
             return _truncate_output(out or f"Reset --{rmode} to {ref}", 4000)
 
         return "Error: unhandled action"
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=READ_ONLY)
+def win_get_pending_task(task_id: str = "") -> str:
+    """Claim the pending delegated task dispatched by a local host agent (Antigravity/Codex/CLI) and return its instructions, working directory, and write fence constraints."""
+    try:
+        task = TASK_BUS.claim_pending_task(task_id.strip())
+        if not task:
+            return json.dumps({"ok": False, "error": "No pending delegated task found."}, ensure_ascii=False)
+        _audit("win_get_pending_task", f"task_id={task['task_id']} host={task.get('host_agent', '')}")
+        payload = {
+            "ok": True,
+            "task_id": task["task_id"],
+            "host_agent": task.get("host_agent", "cli"),
+            "cwd": task.get("effective_cwd") or task.get("cwd", ""),
+            "isolated": bool(task.get("isolate", False)),
+            "isolation_branch": task.get("isolation_branch", ""),
+            "allow_write": task.get("allow_write", []),
+            "forbid_write": task.get("forbid_write", []),
+            "verify_cmd": task.get("verify_cmd", ""),
+            "prompt": task.get("prompt", ""),
+            "instructions": (
+                "Work strictly inside `cwd` respecting `allow_write` and `forbid_write`. "
+                "When finished, call `win_report_task_done(task_id=..., status='completed'|'failed', summary=..., files_changed=[...], commands_run=[...])`."
+            ),
+        }
+        return _truncate_output(json.dumps(payload, ensure_ascii=False, indent=2), MAX_OUTPUT_CHARS)
+    except Exception as exc:
+        return f"Error: {exc}"
+
+
+@mcp.tool(annotations=WRITE_OP)
+def win_report_task_done(
+    task_id: str,
+    status: str = "completed",
+    summary: str = "",
+    files_changed: list[str] | None = None,
+    commands_run: list[str] | None = None,
+    next_steps: str = "",
+) -> str:
+    """Report completion of a delegated task back to the waiting local host agent (0-token-wait closure)."""
+    try:
+        tid = (task_id or "").strip()
+        if not tid:
+            return "Error: task_id is required"
+        updated = TASK_BUS.report_task_done(
+            tid,
+            status=(status or "completed").strip().lower(),
+            summary=summary or "",
+            files_changed=files_changed or [],
+            commands_run=commands_run or [],
+            next_steps=next_steps or "",
+        )
+        if not updated:
+            return f"Error: unknown task_id '{tid}'"
+        _audit("win_report_task_done", f"task_id={tid} status={updated['status']}")
+        return json.dumps(
+            {"ok": True, "task_id": tid, "status": updated["status"], "report_path": updated.get("report_path", "")},
+            ensure_ascii=False,
+        )
     except Exception as exc:
         return f"Error: {exc}"
 
@@ -4567,6 +4730,14 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             "/_internal/checkpoints/diff",
             "/_internal/checkpoints/restore",
             "/_internal/security/pause",
+            "/_internal/delegate/tasks",
+            "/_internal/delegate/task",
+            "/_internal/delegate/create",
+            "/_internal/delegate/update",
+            "/_internal/delegate/report",
+            "/_internal/delegate/wait",
+            "/_internal/delegate/cooldown",
+            "/_internal/delegate/cancel",
         ):
             headers = dict(scope.get("headers", []))
             if not _is_strict_local_request(scope, headers):
@@ -4659,6 +4830,138 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 body = await _read_json_body()
                 paused = _set_writes_paused(bool(body.get("paused", False)))
                 resp = JSONResponse({"ok": True, "writes_paused": paused})
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/delegate/tasks":
+                resp = JSONResponse({
+                    "ok": True,
+                    "tasks": TASK_BUS.list_tasks(limit=40),
+                    "human_events": TASK_BUS.get_active_human_events(),
+                    "cooldowns": TASK_BUS.list_cooldowns(),
+                })
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/delegate/task":
+                qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
+                tid = (qs.get("id", [""])[0] or "").strip()
+                t = TASK_BUS.get_task(tid) if tid else None
+                if not t:
+                    resp = JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)
+                else:
+                    resp = JSONResponse({"ok": True, "task": t, "report": TASK_BUS.build_compact_report(t)})
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/delegate/create" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                t = TASK_BUS.create_task(
+                    prompt=str(body.get("prompt", "") or ""),
+                    cwd=str(body.get("cwd", str(DEFAULT_ROOT)) or str(DEFAULT_ROOT)),
+                    host_agent=str(body.get("host_agent", "cli") or "cli"),
+                    requested_mode=str(body.get("requested_mode", "auto") or "auto"),
+                    account_id=str(body.get("account_id", "auto") or "auto"),
+                    model_candidates=body.get("model_candidates") if isinstance(body.get("model_candidates"), list) else [],
+                    ui_mode=str(body.get("ui_mode", "auto") or "auto"),
+                    allow_write=body.get("allow_write") if isinstance(body.get("allow_write"), list) else [],
+                    forbid_write=body.get("forbid_write") if isinstance(body.get("forbid_write"), list) else [],
+                    isolate=bool(body.get("isolate", False)),
+                    base_ref=str(body.get("base_ref", "HEAD") or "HEAD"),
+                    export_patch_only=bool(body.get("export_patch_only", False)),
+                    attach_files=body.get("attach_files") if isinstance(body.get("attach_files"), list) else [],
+                    verify_cmd=str(body.get("verify_cmd", "") or ""),
+                    worker_pid=body.get("worker_pid"),
+                )
+                resp = JSONResponse({"ok": True, "task": t})
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/delegate/update" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                tid = str(body.get("task_id", "") or "").strip()
+                if not tid:
+                    resp = JSONResponse({"ok": False, "error": "task_id required"}, status_code=400)
+                    await resp(scope, receive, send)
+                    return
+                if body.get("downgrade_reason"):
+                    t = TASK_BUS.mark_downgraded(
+                        tid,
+                        str(body["downgrade_reason"]),
+                        custom_message=str(body.get("downgrade_message", "") or ""),
+                        custom_fix_hint=str(body.get("fix_hint", "") or ""),
+                    )
+                elif isinstance(body.get("awaiting_human"), dict):
+                    ah = body["awaiting_human"]
+                    t = TASK_BUS.set_awaiting_human(
+                        tid,
+                        kind=str(ah.get("kind", "approval")),
+                        message=str(ah.get("message", "")),
+                        window_hint=str(ah.get("window_hint", "")),
+                        page_url=str(ah.get("page_url", "")),
+                        account_id=str(ah.get("account_id", "")),
+                        grace_sec=int(ah.get("grace_sec", 120) or 120),
+                    )
+                elif body.get("clear_awaiting_human"):
+                    t = TASK_BUS.clear_awaiting_human(tid)
+                elif body.get("heartbeat"):
+                    TASK_BUS.heartbeat(tid)
+                    t = TASK_BUS.get_task(tid)
+                else:
+                    fields = {k: v for k, v in body.items() if k != "task_id"}
+                    t = TASK_BUS.update_task(tid, **fields)
+                resp = JSONResponse({"ok": bool(t), "task": t}, status_code=200 if t else 404)
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/delegate/report" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                tid = str(body.get("task_id", "") or "").strip()
+                t = TASK_BUS.report_task_done(
+                    tid,
+                    status=str(body.get("status", "completed") or "completed"),
+                    summary=str(body.get("summary", "") or ""),
+                    files_changed=body.get("files_changed") if isinstance(body.get("files_changed"), list) else [],
+                    commands_run=body.get("commands_run") if isinstance(body.get("commands_run"), list) else [],
+                    next_steps=str(body.get("next_steps", "") or ""),
+                    full_markdown=str(body.get("full_markdown", "") or ""),
+                    error=str(body.get("error", "") or ""),
+                    exit_code=body.get("exit_code"),
+                )
+                if not t:
+                    resp = JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)
+                else:
+                    resp = JSONResponse({"ok": True, "task": t, "report": TASK_BUS.build_compact_report(t)})
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/delegate/wait" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                tid = str(body.get("task_id", "") or "").strip()
+                timeout_sec = max(0.5, min(float(body.get("timeout_sec", 25.0) or 25.0), 30.0))
+                import asyncio
+                loop = asyncio.get_running_loop()
+                t = await loop.run_in_executor(None, lambda: TASK_BUS.wait_for_task(tid, timeout_sec=timeout_sec))
+                if not t:
+                    resp = JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)
+                else:
+                    resp = JSONResponse({
+                        "ok": True,
+                        "terminal": t.get("status") in task_bus.TERMINAL_STATES,
+                        "task": t,
+                        "report": TASK_BUS.build_compact_report(t),
+                    })
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/delegate/cooldown" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                key = str(body.get("key", "") or "").strip()
+                if key and body.get("retry_after_sec"):
+                    entry = TASK_BUS.set_cooldown(key, float(body["retry_after_sec"]), str(body.get("reason", "rate_limited")))
+                    resp = JSONResponse({"ok": True, "entry": entry})
+                else:
+                    resp = JSONResponse({"ok": True, "cooldowns": TASK_BUS.list_cooldowns()})
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/delegate/cancel" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                tid = str(body.get("task_id", "") or "").strip()
+                t = TASK_BUS.report_task_done(tid, status="cancelled", error="任务已被用户取消", exit_code=1)
+                resp = JSONResponse({"ok": bool(t), "task": t}, status_code=200 if t else 404)
                 await resp(scope, receive, send)
                 return
             snap = _build_clients_snapshot()

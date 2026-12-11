@@ -34,5 +34,27 @@
   "vision_api_key": "",
   "cloudflare_tunnel_token": "",
   "max_sync_timeout_sec": 45,
-  "max_output_chars": 8000
+  "max_output_chars": 8000,
+  "delegate": {
+    "redaction_enabled": true,
+    "redaction_allow_paths": [],
+    "human_grace_sec": 120,
+    "chrome_path": "",
+    "default_model_candidates": [
+      "Neon",
+      "Hydrogen",
+      "Auto"
+    ],
+    "accounts": [
+      {
+        "id": "main_u7",
+        "label": "主浏览器 u/7 (DevMode)",
+        "browser_mode": "attach_existing",
+        "cdp_port": 9222,
+        "authuser": 7,
+        "devmode_enabled": true,
+        "app_mention": "WinControl"
+      }
+    ]
+  }
 }

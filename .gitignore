@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .logs/
 .checkpoints/
+.runtime/
 bin/
 config.json
 audit.log

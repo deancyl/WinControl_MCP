@@ -4,6 +4,27 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.3.0] - 2026-12-11
+
+### 统一双工引擎：Gemini 控本机 + 本地 Agent 省额委派 (工具总数 22 → 24)
+- **双工任务总线与安全底座 (`redaction.py`, `task_bus.py`, `worktree_iso.py`, `server.py`)**：
+  - **协议安全出网/落盘脱敏 (`redaction.py`)**：默认拦截 `.env*`/`id_rsa*`/`*.pem`/`*.key` 等敏感文件，在文本切片与 JSON 序列化前擦除 API Key、Bearer Token 与网关配置密钥并保持行号准确；`win_edit`/`win_write` 与打包回写强制阻断 `[REDACTED` 占位符写回（`REDACTED_PLACEHOLDER_WRITEBACK`）。
+  - **CAS 乐观并发控制与任务级写围栏**：`win_read` 输出头新增 `sha256:<16hex>`，`win_edit`/`win_write` 支持 `expected_sha256` 并发防覆盖校验，并叠加当前活跃委派任务的 `--allow-write` / `--forbid-write` 写围栏。
+  - **仓库外 Git Worktree 隔离 (`worktree_iso.py`)**：代码委派任务支持 `--isolate`，在 `%LOCALAPPDATA%\WinControl_MCP\worktrees\` 创建隔离分支 `wincontrol/<task_id>`，成功返回 `commit_sha` 与 `git cherry-pick` 命令，失败自动保存 `.patch` 且不污染主工作区。
+  - **双工协议工具与回环接口 (`server.py`)**：新增 `win_get_pending_task` 与 `win_report_task_done`（总工具数 24），新增严格回环 `/_internal/delegate/*` 管理路由、孤立租约回收与跨工作区全局模型/账号冷却表。
+- **纯 Python CDP 多账号引擎与显式降级打包器 (`cdp_driver.py`, `bundle_fallback.py`)**：
+  - **零 Playwright 依赖**：内置纯标准库 RFC6455 WebSocket + Chrome CDP 客户端，同时支持「托管多账号独立 Profile 池」与「主浏览器指定槽位（如 `https://gemini.google.com/u/7/devmode`）」，绝不触碰用户其他标签页。
+  - **双模自适应 + 显式降级告知（No Silent Fallback）**：具备隧道与 DevMode 时走 **Mode 2A（MCP 实时双工）**；不满足时自动降级为 **Mode 2B（本地脱敏打包上传 + 审计快照落盘 + 验证失败自动回滚）**，并在 CLI JSON、`stderr` 与托盘卡片三端强制标明 `downgraded: true`、`downgrade_reason` 与 `fix_hint`；显式传 `--mode mcp` 时拒绝降级。
+  - **Gemini Web 交互加固**：纯文本安全定界符 `[[[WC_RESULT_<nonce>]]]`、内层 `message-content` 优先提取、禁用/升级模型过滤与多候选回退、原生 `--attach` 附件上传校验（`img.complete && naturalWidth > 0`）、`<remy-confirmation-card-v2>` 审批卡片检测。
+- **通用 CLI、规则生成器与本机轻量 MCP 桥 (`delegate_cli.py`, `wincontrol.bat`, `local_mcp_bridge.py`)**：
+  - 提供 `wincontrol delegate` / `wait` / `status` / `doctor` / `install-rule`（退出码 `0`=成功、`4`=`needs_human`、`15`=`rate_limited`），优先针对 **Antigravity**（后台唤醒 + 5 分钟 Prompt Cache 保护 + `≤ 3 KiB` JSON 报告）与 **Codex**（幂等 `AGENTS.md` 注入）深度优化，同时兼容 Claude Code / Cursor / 通用规则。
+  - 可选 `local_mcp_bridge.py` 提供 3 工具轻量 Stdio MCP 桥，供纯 GUI 客户端无超时风险接入。
+- **托盘控制台 v0.3.0 联动升级 (`tray_app.py`)**：
+  - 新增 **「委派与账号池」** 页签：支持一键添加主浏览器 `/u/7` 槽位与托管账号、一键打开 DevMode 配置窗口并复制专属 MCP URL、一键为项目安装 Antigravity / Codex 规则、实时查看委派队列与显式降级原因徽章。
+  - **人工介入联动**：检测到 `Allow/Deny` 审批或登录失效时弹出 Windows 托盘通知并在控制台顶部亮起 **「一键置顶浏览器窗口」** 横幅，CLI 在宽限期内无缝续跑。
+
+---
+
 ## [v0.2.19] - 2026-12-11
 
 ### 项目规则自动感知 (`GEMINI.md` / `AGENTS.md`)

@@ -1,0 +1,627 @@
+"""WinControl_MCP v0.3.0 — Duplex Task Bus, Write Fences, Cooldowns & Human-Intervention Events.
+
+Persists delegated tasks, per-task write fences, model/account cooldowns, and
+awaiting-human events under `<app_dir>/.runtime/` with atomic JSON writes.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import psutil
+
+from redaction import SecretRedactor
+
+# Standardized explicit downgrade reason codes (No Silent Fallback)
+DOWNGRADE_REASONS: dict[str, tuple[str, str]] = {
+    "tunnel_offline": (
+        "Cloudflare 隧道未启动或公网 URL 不可达，已降级为本地打包上传模式（无法由 Gemini 实时操控本地终端或桌面）。",
+        "在 WinControl 托盘控制台启动隧道或运行 `wincontrol doctor` 检查公网可达性后，即可自动恢复 MCP 实时双工。",
+    ),
+    "devmode_unavailable": (
+        "所选账号未检测到已开启的 Gemini Developer Mode，已降级为本地打包上传模式。",
+        "在托盘控制台点击「账号池 -> 配置 DevMode」打开对应槽位（如 https://gemini.google.com/u/7/devmode），确认 English (US) / 美区个人号 / Activity 已开启并绑定 WinControl URL。",
+    ),
+    "no_app_mention": (
+        "账号配置中未填写绑定的 @AppName，无法在 Gemini Web 唤醒 MCP 工具，已降级为本地打包上传模式。",
+        "在托盘控制台「账号池」为该账号填写 Custom MCP App 名称（如 WinControl）并保存。",
+    ),
+    "mcp_handshake_failed": (
+        "已向 Gemini Web 发送 @AppName 唤醒指令，但超时未收到 win_get_pending_task 回调，已降级为本地打包上传模式。",
+        "请确认 Gemini Developer Mode 中已刷新保存最新工具列表，且隧道公网地址与账号专属 Token 有效。",
+    ),
+    "account_rate_limited_fallback": (
+        "具备 DevMode 的主力账号均处于限流冷却中，已自动切换至普通备用账号并降级为本地打包上传模式。",
+        "等待主力账号冷却结束或在账号池中添加更多已开启 DevMode 的账号即可恢复 MCP 实时双工。",
+    ),
+}
+
+TERMINAL_STATES: frozenset[str] = frozenset({
+    "completed",
+    "failed",
+    "cancelled",
+    "needs_human",
+    "rate_limited",
+})
+
+ACTIVE_STATES: frozenset[str] = frozenset({
+    "queued",
+    "dispatched",
+    "running",
+    "awaiting_human",
+})
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
+    raw = json.dumps(data, ensure_ascii=False, indent=2)
+    tmp.write_text(raw, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _match_write_glob(rel_posix: str, pattern: str) -> bool:
+    """Case-insensitive glob matching on Windows where `*` never crosses `/`."""
+    norm_path = rel_posix.replace("\\", "/").lstrip("./")
+    norm_pat = pattern.replace("\\", "/").lstrip("./").strip()
+    if not norm_pat:
+        return False
+    if os.name == "nt":
+        norm_path = norm_path.lower()
+        norm_pat = norm_pat.lower()
+
+    # Translate glob to regex so `*` does not cross `/` while `**` crosses `/`
+    i = 0
+    n = len(norm_pat)
+    regex_parts: list[str] = ["^"]
+    while i < n:
+        c = norm_pat[i]
+        if c == "*":
+            if i + 1 < n and norm_pat[i + 1] == "*":
+                if i + 2 < n and norm_pat[i + 2] == "/":
+                    regex_parts.append("(?:.*/)?")
+                    i += 3
+                    continue
+                regex_parts.append(".*")
+                i += 2
+                continue
+            regex_parts.append("[^/]*")
+            i += 1
+        elif c == "?":
+            regex_parts.append("[^/]")
+            i += 1
+        else:
+            regex_parts.append(re.escape(c))
+            i += 1
+    regex_parts.append("$")
+    return re.match("".join(regex_parts), norm_path) is not None
+
+
+def check_write_fence(
+    target_path: str | Path,
+    workspace_root: str | Path,
+    allow_write: list[str] | tuple[str, ...] = (),
+    forbid_write: list[str] | tuple[str, ...] = (),
+) -> tuple[bool, str]:
+    """Validate target_path against task-level allow_write and forbid_write globs."""
+    if not allow_write and not forbid_write:
+        return True, ""
+    try:
+        rel = Path(target_path).resolve().relative_to(Path(workspace_root).resolve())
+        rel_posix = rel.as_posix()
+    except Exception:
+        # Outside workspace_root: let outer sandbox handle, or block if allow_write is set
+        if allow_write:
+            return False, f"任务级写围栏拒绝：路径 {target_path} 不在任务工作区 {workspace_root} 内"
+        return True, ""
+
+    for pat in forbid_write or ():
+        if _match_write_glob(rel_posix, pat):
+            return False, f"任务级写围栏拒绝：{rel_posix} 命中禁止规则 ({pat})"
+
+    if allow_write:
+        if not any(_match_write_glob(rel_posix, pat) for pat in allow_write):
+            return False, f"任务级写围栏拒绝：{rel_posix} 未命中任何允许规则 ({', '.join(allow_write)})"
+
+    return True, ""
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        p = psutil.Process(int(pid))
+        return p.is_running() and p.status() != psutil.STATUS_ZOMBIE
+    except Exception:
+        return False
+
+
+class TaskBus:
+    """Thread-safe persistent duplex task bus and global cooldown tracker."""
+
+    def __init__(self, runtime_dir: Path, redactor: SecretRedactor | None = None) -> None:
+        self.runtime_dir = Path(runtime_dir)
+        self.tasks_file = self.runtime_dir / "tasks.json"
+        self.cooldowns_file = self.runtime_dir / "cooldowns.json"
+        self.reports_dir = self.runtime_dir / "reports"
+        self.redactor = redactor or SecretRedactor(enabled=True)
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        self.reports_dir.mkdir(parents=True, exist_ok=True)
+        self._tasks: dict[str, dict[str, Any]] = {}
+        self._cooldowns: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        with self._lock:
+            if self.tasks_file.exists():
+                try:
+                    data = json.loads(self.tasks_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        self._tasks = data
+                except Exception:
+                    self._tasks = {}
+            if self.cooldowns_file.exists():
+                try:
+                    data = json.loads(self.cooldowns_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        self._cooldowns = data
+                except Exception:
+                    self._cooldowns = {}
+
+    def _save_tasks_locked(self) -> None:
+        # Prune oldest terminal tasks beyond 100 entries
+        if len(self._tasks) > 100:
+            items = sorted(self._tasks.items(), key=lambda kv: float(kv[1].get("created_at", 0)))
+            kept: dict[str, dict[str, Any]] = {}
+            drop_budget = len(self._tasks) - 100
+            for tid, t in items:
+                if drop_budget > 0 and t.get("status") in TERMINAL_STATES:
+                    drop_budget -= 1
+                    continue
+                kept[tid] = t
+            self._tasks = kept
+        red_tasks, _ = self.redactor.redact_json(self._tasks)
+        _atomic_write_json(self.tasks_file, red_tasks)
+
+    def _save_cooldowns_locked(self) -> None:
+        now = time.time()
+        self._cooldowns = {
+            k: v for k, v in self._cooldowns.items()
+            if float(v.get("until", 0)) > now
+        }
+        _atomic_write_json(self.cooldowns_file, self._cooldowns)
+
+    def create_task(
+        self,
+        *,
+        prompt: str,
+        cwd: str,
+        host_agent: str = "cli",
+        requested_mode: str = "auto",
+        account_id: str = "auto",
+        model_candidates: list[str] | None = None,
+        ui_mode: str = "auto",
+        allow_write: list[str] | None = None,
+        forbid_write: list[str] | None = None,
+        isolate: bool = False,
+        base_ref: str = "HEAD",
+        export_patch_only: bool = False,
+        attach_files: list[str] | None = None,
+        verify_cmd: str = "",
+        worker_pid: int | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        tid = f"dl_{time.strftime('%Y%m%d_%H%M%S', time.localtime(now))}_{uuid.uuid4().hex[:6]}"
+        red_prompt, red_count = self.redactor.redact_text(prompt)
+        task: dict[str, Any] = {
+            "task_id": tid,
+            "status": "queued",
+            "host_agent": host_agent or "cli",
+            "prompt": red_prompt,
+            "cwd": str(cwd),
+            "requested_mode": requested_mode or "auto",
+            "execution_mode": "pending",
+            "downgraded": False,
+            "downgrade_reason": "",
+            "downgrade_message": "",
+            "fix_hint": "",
+            "account_id": account_id or "auto",
+            "resolved_account": "",
+            "model_candidates": list(model_candidates or []),
+            "resolved_model": "",
+            "ui_mode": ui_mode or "auto",
+            "allow_write": list(allow_write or []),
+            "forbid_write": list(forbid_write or []),
+            "isolate": bool(isolate),
+            "base_ref": base_ref or "HEAD",
+            "export_patch_only": bool(export_patch_only),
+            "effective_cwd": str(cwd),
+            "isolation_branch": "",
+            "worktree_path": "",
+            "commit_sha": "",
+            "cherry_pick_cmd": "",
+            "patch_path": "",
+            "attach_files": list(attach_files or []),
+            "verify_cmd": verify_cmd or "",
+            "worker_pid": int(worker_pid) if worker_pid else os.getpid(),
+            "created_at": now,
+            "updated_at": now,
+            "heartbeat_at": now,
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "human_event": None,
+            "summary": "",
+            "files_changed": [],
+            "commands_run": [],
+            "next_steps": "",
+            "report_path": "",
+            "error": "",
+            "exit_code": 0,
+            "redacted_secrets": red_count,
+        }
+        with self._lock:
+            self._tasks[tid] = task
+            self._save_tasks_locked()
+            self._cond.notify_all()
+        return dict(task)
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            t = self._tasks.get(task_id)
+            return dict(t) if t else None
+
+    def list_tasks(self, *, limit: int = 30, include_prompt: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            self.reap_orphaned_tasks()
+            items = sorted(self._tasks.values(), key=lambda x: float(x.get("created_at", 0)), reverse=True)[:limit]
+            out: list[dict[str, Any]] = []
+            for t in items:
+                copy = dict(t)
+                if not include_prompt:
+                    p = str(copy.get("prompt", ""))
+                    copy["prompt_preview"] = (p[:140] + "...") if len(p) > 140 else p
+                    copy.pop("prompt", None)
+                out.append(copy)
+            return out
+
+    def update_task(self, task_id: str, **fields: Any) -> dict[str, Any] | None:
+        with self._lock:
+            t = self._tasks.get(task_id)
+            if not t:
+                return None
+            red_fields, red_c = self.redactor.redact_json(fields)
+            t.update(red_fields)
+            t["updated_at"] = time.time()
+            if red_c:
+                t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + red_c
+            self._save_tasks_locked()
+            self._cond.notify_all()
+            return dict(t)
+
+    def mark_downgraded(
+        self,
+        task_id: str,
+        reason_code: str,
+        *,
+        custom_message: str = "",
+        custom_fix_hint: str = "",
+    ) -> dict[str, Any] | None:
+        default_msg, default_hint = DOWNGRADE_REASONS.get(
+            reason_code,
+            (
+                f"无法满足 MCP 实时双工前提 ({reason_code})，已降级为本地打包上传模式。",
+                "请运行 `wincontrol doctor` 查看详细诊断并修复对应项。",
+            ),
+        )
+        return self.update_task(
+            task_id,
+            execution_mode="bundle_fallback",
+            downgraded=True,
+            downgrade_reason=reason_code,
+            downgrade_message=custom_message or default_msg,
+            fix_hint=custom_fix_hint or default_hint,
+        )
+
+    def claim_pending_task(self, task_id: str = "") -> dict[str, Any] | None:
+        """Called by Gemini Web via `win_get_pending_task` MCP tool."""
+        with self._lock:
+            target: dict[str, Any] | None = None
+            if task_id:
+                t = self._tasks.get(task_id)
+                if t and t.get("status") in ("queued", "dispatched", "running", "awaiting_human"):
+                    target = t
+            else:
+                # Pick most recently dispatched/queued MCP task
+                candidates = [
+                    t for t in self._tasks.values()
+                    if t.get("status") in ("dispatched", "queued")
+                    and t.get("execution_mode") in ("mcp_duplex", "pending")
+                ]
+                candidates.sort(key=lambda x: float(x.get("created_at", 0)), reverse=True)
+                if candidates:
+                    target = candidates[0]
+            if not target:
+                return None
+            now = time.time()
+            target["status"] = "running"
+            target["execution_mode"] = "mcp_duplex"
+            target["started_at"] = target.get("started_at") or now
+            target["updated_at"] = now
+            target["heartbeat_at"] = now
+            self._save_tasks_locked()
+            self._cond.notify_all()
+            return dict(target)
+
+    def report_task_done(
+        self,
+        task_id: str,
+        *,
+        status: str = "completed",
+        summary: str = "",
+        files_changed: list[str] | None = None,
+        commands_run: list[str] | None = None,
+        next_steps: str = "",
+        full_markdown: str = "",
+        error: str = "",
+        exit_code: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Called by Gemini Web (`win_report_task_done`) or Bundle Fallback runner."""
+        norm_status = status if status in TERMINAL_STATES else "completed"
+        now = time.time()
+        report_file = self.reports_dir / f"{task_id}.md"
+        red_summary, c1 = self.redactor.redact_text(summary)
+        red_full, c2 = self.redactor.redact_text(full_markdown or summary)
+        red_error, c3 = self.redactor.redact_text(error)
+        red_next, c4 = self.redactor.redact_text(next_steps)
+
+        if red_full:
+            report_file.write_text(red_full, encoding="utf-8")
+
+        if exit_code is None:
+            if norm_status == "completed":
+                exit_code = 0
+            elif norm_status == "needs_human":
+                exit_code = 4
+            elif norm_status == "rate_limited":
+                exit_code = 15
+            else:
+                exit_code = 1
+
+        with self._lock:
+            t = self._tasks.get(task_id)
+            if not t:
+                return None
+            t["status"] = norm_status
+            t["summary"] = red_summary
+            t["files_changed"] = list(files_changed or [])
+            t["commands_run"] = list(commands_run or [])
+            t["next_steps"] = red_next
+            t["report_path"] = str(report_file) if red_full else t.get("report_path", "")
+            t["error"] = red_error
+            t["exit_code"] = int(exit_code)
+            t["human_event"] = None
+            t["finished_at"] = now
+            t["updated_at"] = now
+            t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + c1 + c2 + c3 + c4
+            self._save_tasks_locked()
+            self._cond.notify_all()
+            return dict(t)
+
+    def set_awaiting_human(
+        self,
+        task_id: str,
+        *,
+        kind: str,
+        message: str,
+        window_hint: str = "",
+        page_url: str = "",
+        account_id: str = "",
+        grace_sec: int = 120,
+    ) -> dict[str, Any] | None:
+        now = time.time()
+        event = {
+            "kind": kind,
+            "message": message,
+            "window_hint": window_hint,
+            "page_url": page_url,
+            "account_id": account_id,
+            "created_at": now,
+            "grace_until": now + max(10, int(grace_sec)),
+        }
+        return self.update_task(
+            task_id,
+            status="awaiting_human",
+            human_event=event,
+            heartbeat_at=now,
+        )
+
+    def clear_awaiting_human(self, task_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            t = self._tasks.get(task_id)
+            if not t:
+                return None
+            if t.get("status") == "awaiting_human":
+                t["status"] = "running"
+            t["human_event"] = None
+            t["updated_at"] = time.time()
+            t["heartbeat_at"] = t["updated_at"]
+            self._save_tasks_locked()
+            self._cond.notify_all()
+            return dict(t)
+
+    def get_active_human_events(self) -> list[dict[str, Any]]:
+        with self._lock:
+            events: list[dict[str, Any]] = []
+            for t in self._tasks.values():
+                if t.get("status") == "awaiting_human" and isinstance(t.get("human_event"), dict):
+                    ev = dict(t["human_event"])
+                    ev["task_id"] = t["task_id"]
+                    ev["host_agent"] = t.get("host_agent", "cli")
+                    events.append(ev)
+            return events
+
+    def get_active_write_fences(self) -> list[dict[str, Any]]:
+        """Return active tasks that carry write fences so server.py can enforce them."""
+        with self._lock:
+            fences: list[dict[str, Any]] = []
+            for t in self._tasks.values():
+                if t.get("status") in ("dispatched", "running", "awaiting_human"):
+                    if t.get("allow_write") or t.get("forbid_write"):
+                        fences.append({
+                            "task_id": t["task_id"],
+                            "cwd": t.get("effective_cwd") or t.get("cwd", ""),
+                            "allow_write": list(t.get("allow_write") or []),
+                            "forbid_write": list(t.get("forbid_write") or []),
+                        })
+            return fences
+
+    def heartbeat(self, task_id: str) -> None:
+        with self._lock:
+            t = self._tasks.get(task_id)
+            if t and t.get("status") in ACTIVE_STATES:
+                t["heartbeat_at"] = time.time()
+                t["updated_at"] = t["heartbeat_at"]
+                self._save_tasks_locked()
+
+    def wait_for_task(self, task_id: str, timeout_sec: float = 30.0) -> dict[str, Any] | None:
+        deadline = time.time() + max(0.1, float(timeout_sec))
+        with self._cond:
+            while True:
+                t = self._tasks.get(task_id)
+                if not t:
+                    return None
+                if t.get("status") in TERMINAL_STATES:
+                    return dict(t)
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return dict(t)
+                self._cond.wait(timeout=min(remaining, 1.0))
+
+    def reap_orphaned_tasks(self, stale_heartbeat_sec: float = 180.0) -> list[str]:
+        """Recover tasks whose detached worker died without closing its lease."""
+        reaped: list[str] = []
+        now = time.time()
+        with self._lock:
+            changed = False
+            for tid, t in self._tasks.items():
+                if t.get("status") not in ACTIVE_STATES:
+                    continue
+                pid = t.get("worker_pid")
+                hb = float(t.get("heartbeat_at", t.get("updated_at", 0)))
+                if pid and pid != os.getpid() and not _pid_alive(pid) and (now - hb) > 15.0:
+                    t["status"] = "failed"
+                    t["error"] = f"后台委派进程 (PID {pid}) 异常退出，网关已自动回收孤立租约。"
+                    t["exit_code"] = 1
+                    t["human_event"] = None
+                    t["finished_at"] = now
+                    t["updated_at"] = now
+                    reaped.append(tid)
+                    changed = True
+                elif (now - hb) > stale_heartbeat_sec and t.get("status") == "queued":
+                    t["status"] = "failed"
+                    t["error"] = "任务长时间未调度，已自动回收。"
+                    t["exit_code"] = 1
+                    t["finished_at"] = now
+                    t["updated_at"] = now
+                    reaped.append(tid)
+                    changed = True
+            if changed:
+                self._save_tasks_locked()
+                self._cond.notify_all()
+        return reaped
+
+    # --- Global Model / Account Cooldowns ---
+
+    def set_cooldown(self, key: str, retry_after_sec: float, reason: str = "rate_limited") -> dict[str, Any]:
+        now = time.time()
+        entry = {
+            "key": key,
+            "reason": reason,
+            "until": now + max(1.0, float(retry_after_sec)),
+            "set_at": now,
+        }
+        with self._lock:
+            self._cooldowns[key] = entry
+            self._save_cooldowns_locked()
+        return entry
+
+    def get_cooldown_remaining(self, key: str) -> int:
+        with self._lock:
+            entry = self._cooldowns.get(key)
+            if not entry:
+                return 0
+            rem = int(float(entry.get("until", 0)) - time.time())
+            return max(0, rem)
+
+    def list_cooldowns(self) -> dict[str, dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            active: dict[str, dict[str, Any]] = {}
+            for k, v in self._cooldowns.items():
+                rem = int(float(v.get("until", 0)) - now)
+                if rem > 0:
+                    copy = dict(v)
+                    copy["remaining_sec"] = rem
+                    active[k] = copy
+            return active
+
+    # --- Compact JSON Report (<= 3 KiB for Host Agent) ---
+
+    @staticmethod
+    def build_compact_report(task: dict[str, Any], *, max_bytes: int = 3072) -> dict[str, Any]:
+        """Build a <= 3 KiB structured report for Antigravity / Codex / Claude / Cursor."""
+        report: dict[str, Any] = {
+            "ok": task.get("status") == "completed",
+            "task_id": task.get("task_id", ""),
+            "status": task.get("status", "unknown"),
+            "exit_code": int(task.get("exit_code", 0)),
+            "execution_mode": task.get("execution_mode", "pending"),
+            "requested_mode": task.get("requested_mode", "auto"),
+            "downgraded": bool(task.get("downgraded", False)),
+            "account": task.get("resolved_account") or task.get("account_id", ""),
+            "model": task.get("resolved_model", ""),
+            "summary": str(task.get("summary", "") or ""),
+            "files_changed": list(task.get("files_changed") or [])[:25],
+            "report_path": str(task.get("report_path", "") or ""),
+            "redacted_secrets": int(task.get("redacted_secrets", 0)),
+        }
+        if report["downgraded"]:
+            report["downgrade_reason"] = str(task.get("downgrade_reason", ""))
+            report["downgrade_message"] = str(task.get("downgrade_message", ""))
+            report["fix_hint"] = str(task.get("fix_hint", ""))
+        if task.get("error"):
+            report["error"] = str(task["error"])
+        if task.get("isolation_branch"):
+            report["isolation_branch"] = str(task["isolation_branch"])
+        if task.get("commit_sha"):
+            report["commit_sha"] = str(task["commit_sha"])
+        if task.get("cherry_pick_cmd"):
+            report["cherry_pick_cmd"] = str(task["cherry_pick_cmd"])
+        if task.get("patch_path"):
+            report["patch_path"] = str(task["patch_path"])
+        if task.get("next_steps"):
+            report["next_steps"] = str(task["next_steps"])
+
+        # Enforce hard <= max_bytes UTF-8 cap by trimming summary first
+        def _size(d: dict[str, Any]) -> int:
+            return len(json.dumps(d, ensure_ascii=False).encode("utf-8"))
+
+        if _size(report) > max_bytes:
+            # Trim summary progressively while keeping downgrade info & report_path intact
+            while _size(report) > max_bytes and len(report["summary"]) > 120:
+                report["summary"] = report["summary"][: int(len(report["summary"]) * 0.7)] + "...(见 report_path)"
+            if _size(report) > max_bytes and len(report["files_changed"]) > 8:
+                report["files_changed"] = report["files_changed"][:8]
+            if _size(report) > max_bytes and "next_steps" in report:
+                report["next_steps"] = report["next_steps"][:120]
+        return report
