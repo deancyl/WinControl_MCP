@@ -454,6 +454,8 @@ class WinControlDesktopApp:
         self._last_delegate_hosts_sig: str = ""
         self._last_delegate_acc_sig: str = ""
         self._last_unclaimed_sig: str = ""
+        self._unclaimed_visible: bool = False
+        self._proj_hosts_visible: bool = False
         self._local_agent_vars: dict[str, ctk.BooleanVar] = {}
         self._local_agent_widgets: dict[str, dict[str, Any]] = {}
         self._human_banner_visible: bool = False
@@ -1588,12 +1590,11 @@ class WinControlDesktopApp:
         ctk.CTkButton(a_hdr, text="刷新状态", width=74, height=24, fg_color="#334155", command=self._refresh_delegate_async).pack(side="right", padx=(4, 0))
         ctk.CTkButton(a_hdr, text="+ 添加账号", width=88, height=24, fg_color="#1d4ed8", hover_color="#1e40af", command=lambda: self._open_account_editor(None)).pack(side="right", padx=4)
 
-        self.delegate_acc_frame = ctk.CTkFrame(acc_card, fg_color="transparent")
+        self.delegate_acc_frame = ctk.CTkFrame(acc_card, fg_color="transparent", height=0)
         self.delegate_acc_frame.pack(fill="x", padx=8, pady=(0, 6))
 
-        # Unclaimed remote MCP connections banner (shown only when anonymous remote clients exist)
-        self.unclaimed_frame = ctk.CTkFrame(acc_card, fg_color="transparent")
-        self.unclaimed_frame.pack(fill="x", padx=8, pady=(0, 6))
+        # Unclaimed remote MCP connections banner (dynamically packed ONLY when anonymous remote clients exist)
+        self.unclaimed_frame = ctk.CTkFrame(acc_card, fg_color="transparent", height=0)
 
         # 2. Local AI Tools Integration (3 Fixed Global Switch Rows + Single-Project Support)
         host_card = ctk.CTkFrame(body_scroll, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
@@ -1679,9 +1680,8 @@ class WinControlDesktopApp:
             sw.pack(side="right", padx=(6, 6), pady=5)
             self._local_agent_widgets[ag_key] = {"status": lbl_st, "open_btn": btn_open, "switch": sw}
 
-        # Project-scoped rules list (only populated when single-project / Cursor integrations exist)
-        self.delegate_hosts_frame = ctk.CTkFrame(host_card, corner_radius=6, fg_color="#0b1220")
-        self.delegate_hosts_frame.pack(fill="x", padx=10, pady=(2, 8))
+        # Project-scoped rules list (dynamically packed ONLY when single-project / Cursor integrations exist)
+        self.delegate_hosts_frame = ctk.CTkFrame(host_card, corner_radius=6, fg_color="#0b1220", height=0)
 
     def _invalidate_delegate_cache(self) -> None:
         self._last_delegate_hosts_sig = ""
@@ -2242,7 +2242,7 @@ class WinControlDesktopApp:
                     rev_txt += f" · 冷却 {a['cooldown_sec']}s"
                 ctk.CTkLabel(r2, text=rev_txt, text_color=rev_col, font=ctk.CTkFont(size=11)).pack(side="left")
 
-        # Unclaimed remote MCP connections banner (shown ONLY if anonymous remote connections exist)
+        # Unclaimed remote MCP connections banner (dynamically packed ONLY if anonymous remote connections exist)
         unclaimed = unified["unclaimed_clients"]
         uncl_sig = json.dumps(
             [(u.get("group_key"), u.get("account_name"), u.get("status"), u.get("tool_calls"), [a["label"] for a in u_accs]) for u in unclaimed],
@@ -2252,37 +2252,45 @@ class WinControlDesktopApp:
             self._last_unclaimed_sig = uncl_sig
             for w in self.unclaimed_frame.winfo_children():
                 w.destroy()
-            for u in unclaimed:
-                u_row = ctk.CTkFrame(self.unclaimed_frame, corner_radius=6, fg_color="#27272a", border_width=1, border_color="#52525b")
-                u_row.pack(fill="x", padx=2, pady=2)
-                uname = str(u.get("account_name", "未认领连接"))
-                calls = int(u.get("tool_calls", 0) or 0)
-                ctk.CTkLabel(
-                    u_row,
-                    text=f"⚠️ 未认领公网连接：{uname}（调用 {calls} 次）",
-                    text_color="#fbbf24",
-                    font=ctk.CTkFont(size=11),
-                ).pack(side="left", padx=10, pady=5)
-                if u_accs:
-                    first_lbl = u_accs[0]["label"]
+            if not unclaimed:
+                if self._unclaimed_visible:
+                    self.unclaimed_frame.pack_forget()
+                    self._unclaimed_visible = False
+            else:
+                if not self._unclaimed_visible:
+                    self.unclaimed_frame.pack(fill="x", padx=8, pady=(0, 6))
+                    self._unclaimed_visible = True
+                for u in unclaimed:
+                    u_row = ctk.CTkFrame(self.unclaimed_frame, corner_radius=6, fg_color="#27272a", border_width=1, border_color="#52525b")
+                    u_row.pack(fill="x", padx=2, pady=2)
+                    uname = str(u.get("account_name", "未认领连接"))
+                    calls = int(u.get("tool_calls", 0) or 0)
+                    ctk.CTkLabel(
+                        u_row,
+                        text=f"⚠️ 未认领公网连接：{uname}（调用 {calls} 次）",
+                        text_color="#fbbf24",
+                        font=ctk.CTkFont(size=11),
+                    ).pack(side="left", padx=10, pady=5)
+                    if u_accs:
+                        first_lbl = u_accs[0]["label"]
+                        ctk.CTkButton(
+                            u_row,
+                            text=f"归入「{first_lbl}」",
+                            width=108,
+                            height=22,
+                            fg_color="#0284c7",
+                            font=ctk.CTkFont(size=11),
+                            command=lambda b=u, lbl=first_lbl: self._claim_unclaimed_client(b, lbl),
+                        ).pack(side="right", padx=(4, 8), pady=4)
                     ctk.CTkButton(
                         u_row,
-                        text=f"归入「{first_lbl}」",
-                        width=108,
+                        text="新建为账号",
+                        width=80,
                         height=22,
-                        fg_color="#0284c7",
+                        fg_color="#334155",
                         font=ctk.CTkFont(size=11),
-                        command=lambda b=u, lbl=first_lbl: self._claim_unclaimed_client(b, lbl),
-                    ).pack(side="right", padx=(4, 8), pady=4)
-                ctk.CTkButton(
-                    u_row,
-                    text="新建为账号",
-                    width=80,
-                    height=22,
-                    fg_color="#334155",
-                    font=ctk.CTkFont(size=11),
-                    command=lambda: self._open_account_editor(None),
-                ).pack(side="right", padx=4, pady=4)
+                        command=lambda: self._open_account_editor(None),
+                    ).pack(side="right", padx=4, pady=4)
 
         # Render Tab 2 Section 2: 3 Fixed Local AI Global Switches + Project-Scoped Items
         g_rows = local_sum["global_rows"]
@@ -2306,13 +2314,13 @@ class WinControlDesktopApp:
             for w in self.delegate_hosts_frame.winfo_children():
                 w.destroy()
             if not proj_items:
-                ctk.CTkLabel(
-                    self.delegate_hosts_frame,
-                    text="当前无单项目独立接入（日常直接打开上方「全局」开关即可全机通用）。",
-                    text_color="#64748b",
-                    font=ctk.CTkFont(size=11),
-                ).pack(padx=10, pady=8)
+                if self._proj_hosts_visible:
+                    self.delegate_hosts_frame.pack_forget()
+                    self._proj_hosts_visible = False
             else:
+                if not self._proj_hosts_visible:
+                    self.delegate_hosts_frame.pack(fill="x", padx=10, pady=(2, 8))
+                    self._proj_hosts_visible = True
                 for h in proj_items:
                     h_row = ctk.CTkFrame(self.delegate_hosts_frame, corner_radius=5, fg_color="#172033")
                     h_row.pack(fill="x", padx=2, pady=2)
