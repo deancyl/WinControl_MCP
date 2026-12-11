@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.5 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
+"""WinControl_MCP v0.3.6 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
 
 Gives Antigravity, Codex, Claude Code, Cursor, and any terminal/scripted agent a
 0-token-wait delegation workflow powered by Gemini Web (Mode 2A: Live MCP Duplex,
@@ -22,9 +22,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.3.5"
+APP_VERSION = "0.3.6"
 SKILL_NAME = "wincontrol"
-SKILL_VERSION = "0.3.5"
+SKILL_VERSION = "0.3.6"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 
 SESSION_PRESETS: dict[str, dict[str, Any]] = {

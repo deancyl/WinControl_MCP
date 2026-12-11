@@ -4,6 +4,15 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.3.6] - 2026-12-12
+
+### 根治四页面切换画面撕裂与残影 (`tray_app.py`)
+- **以自研 `SmoothTabContainer` 替换 `CTkTabview`**：彻底消除 CustomTkinter `CTkTabview` 内置 `after(100, _grid_forget_all_tabs)` 导致的 100ms 新旧页面 Win32 子窗口（尤其是 `CTkScrollableFrame`）重叠穿透与残影撕裂。
+- **Win32 `WM_SETREDRAW` 原子冻结 + 单帧 `RedrawWindow` 合成**：切页期间通过 `_win32_freeze_redraw` 冻结内容区 HWND 重绘，同步完成旧页 `grid_remove()` + 新页 `grid()` + `update_idletasks()` 布局计算后一次性解冻并触发 `RDW_ALLCHILDREN | RDW_UPDATENOW` 原子刷新，杜绝逐控件刷屏与白块闪烁。
+- **切页视觉帧与数据刷新解耦**：`SmoothTabContainer` 通过 `after_idle` 延后触发 `_on_tab_changed`，并在切换后增量更新活动流/账号卡片时同样包裹 `_win32_freeze_redraw`，保证 4 个页面间秒切零撕裂。
+
+---
+
 ## [v0.3.5] - 2026-12-12
 
 ### Gemini Web 原生 Skills 全生命周期管理、双核心零污染预设套件与 3 项网关硬增量 (`gemini_skills.py`, `skills_dialog.py`, `presets/gemini_skills/`, `server.py`, `checkpoints.py`, `task_bus.py`, `cdp_driver.py`, `delegate_cli.py`, `tray_app.py`, `ui_state.py`)

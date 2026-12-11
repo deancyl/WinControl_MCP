@@ -1,7 +1,8 @@
-"""WinControl_MCP v0.3.5 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.3.6 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.wintypes as _wintypes
 import datetime
@@ -150,6 +151,159 @@ def _acquire_singleton() -> bool:
     handle = ctypes.windll.kernel32.CreateMutexW(None, False, "WinControlMCP_Tray_Singleton_Mutex")
     err = ctypes.windll.kernel32.GetLastError()
     return bool(handle) and err != 183  # ERROR_ALREADY_EXISTS = 183
+
+
+@contextlib.contextmanager
+def _win32_freeze_redraw(widget: Any):
+    """Freeze Win32 WM_PAINT on `widget`'s HWND during layout swaps, then flush atomically in one frame.
+
+    Eliminates multi-HWND tearing, white-block flashes, and partial-frame ghosting when
+    switching between heavy CustomTkinter pages containing nested CTkScrollableFrames.
+    """
+    hwnd = 0
+    user32 = None
+    if os.name == "nt":
+        try:
+            hwnd = int(widget.winfo_id())
+            user32 = ctypes.windll.user32
+            user32.SendMessageW.argtypes = [ctypes.c_void_p, _wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
+            user32.SendMessageW.restype = ctypes.c_ssize_t
+            user32.RedrawWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, _wintypes.UINT]
+            user32.RedrawWindow.restype = _wintypes.BOOL
+        except Exception:
+            hwnd = 0
+    WM_SETREDRAW = 0x000B
+    RDW_INVALIDATE = 0x0001
+    RDW_ERASE = 0x0004
+    RDW_ALLCHILDREN = 0x0080
+    RDW_UPDATENOW = 0x0100
+    RDW_FRAME = 0x0400
+    if hwnd and user32 is not None:
+        try:
+            user32.SendMessageW(hwnd, WM_SETREDRAW, 0, 0)
+        except Exception:
+            hwnd = 0
+    try:
+        yield
+    finally:
+        if hwnd and user32 is not None:
+            try:
+                user32.SendMessageW(hwnd, WM_SETREDRAW, 1, 0)
+                user32.RedrawWindow(
+                    hwnd,
+                    None,
+                    None,
+                    RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                )
+            except Exception:
+                pass
+
+
+class SmoothTabContainer(ctk.CTkFrame):
+    """Tear-free replacement for `CTkTabview` on Windows.
+
+    Fixes 3 root causes of `CTkTabview` tab-switch tearing:
+    1. Removes CTkTabview's 100ms overlapping `after(100, _grid_forget_all_tabs)` window
+       where old and new Win32 child HWNDs overlap and bleed through each other.
+    2. Wraps synchronous `grid_remove()` + `grid()` + `update_idletasks()` inside
+       Win32 `WM_SETREDRAW(0/1)` + `RedrawWindow(RDW_ALLCHILDREN | RDW_UPDATENOW)` so
+       DWM composites the complete target tab in a single atomic frame.
+    3. Defers the user's `command` callback via `after_idle` so heavy data refreshes
+       never stall the tab-switch paint frame.
+    """
+
+    def __init__(
+        self,
+        master: Any,
+        *,
+        corner_radius: int = 10,
+        command: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(master, corner_radius=corner_radius, fg_color="#1f232b", **kwargs)
+        self._command = command
+        self._tab_dict: dict[str, ctk.CTkFrame] = {}
+        self._name_list: list[str] = []
+        self._current_name: str = ""
+        self._pending_cb_id: Any = None
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=0)
+        self.grid_rowconfigure(1, weight=1)
+
+        nav_bar = ctk.CTkFrame(self, fg_color="transparent")
+        nav_bar.grid(row=0, column=0, padx=10, pady=(8, 4), sticky="ew")
+        self._segmented_button = ctk.CTkSegmentedButton(
+            nav_bar,
+            values=[],
+            corner_radius=8,
+            command=self._on_seg_click,
+        )
+        self._segmented_button.pack(anchor="center")
+
+        self._content_host = ctk.CTkFrame(self, corner_radius=8, fg_color="#1f232b")
+        self._content_host.grid(row=1, column=0, padx=6, pady=(2, 6), sticky="nsew")
+        self._content_host.grid_columnconfigure(0, weight=1)
+        self._content_host.grid_rowconfigure(0, weight=1)
+
+    def add(self, name: str) -> ctk.CTkFrame:
+        if name in self._tab_dict:
+            raise ValueError(f"Tab '{name}' already exists")
+        frame = ctk.CTkFrame(self._content_host, corner_radius=0, fg_color="#1f232b")
+        self._tab_dict[name] = frame
+        self._name_list.append(name)
+        self._segmented_button.insert(len(self._name_list) - 1, name)
+        if len(self._name_list) == 1:
+            self._current_name = name
+            self._segmented_button.set(name)
+            frame.grid(row=0, column=0, sticky="nsew")
+        else:
+            # Pre-register grid geometry once, then immediately unmap (zero overlap)
+            frame.grid(row=0, column=0, sticky="nsew")
+            frame.grid_remove()
+        return frame
+
+    def tab(self, name: str) -> ctk.CTkFrame:
+        if name not in self._tab_dict:
+            raise ValueError(f"Tab '{name}' not found")
+        return self._tab_dict[name]
+
+    def get(self) -> str:
+        return self._current_name
+
+    def _on_seg_click(self, name: str) -> None:
+        self._switch_to(name, fire_command=True)
+
+    def set(self, name: str) -> None:
+        if name not in self._tab_dict:
+            raise ValueError(f"Tab '{name}' not found")
+        self._segmented_button.set(name)
+        self._switch_to(name, fire_command=True)
+
+    def _switch_to(self, name: str, *, fire_command: bool) -> None:
+        if name not in self._tab_dict or name == self._current_name:
+            return
+        old_name = self._current_name
+        self._current_name = name
+
+        with _win32_freeze_redraw(self._content_host):
+            if old_name and old_name in self._tab_dict:
+                self._tab_dict[old_name].grid_remove()
+            self._tab_dict[name].grid(row=0, column=0, sticky="nsew")
+            self._content_host.update_idletasks()
+
+        if fire_command and self._command:
+            if self._pending_cb_id is not None:
+                try:
+                    self.after_cancel(self._pending_cb_id)
+                except Exception:
+                    pass
+            self._pending_cb_id = self.after_idle(self._run_deferred_command)
+
+    def _run_deferred_command(self) -> None:
+        self._pending_cb_id = None
+        if self._command:
+            self._command()
 
 
 _CFG_CACHE_LOCK = threading.Lock()
@@ -404,7 +558,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.3.5")
+        self.root.title("WinControl MCP 控制台 v0.3.6")
         self.root.geometry("940x690")
         self.root.minsize(860, 620)
         self._tk_icon_photo: Any = None
@@ -520,7 +674,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.3.5 · Gemini Web Skills 管理 + 物理只读锁 + Stop-Hook + 双工自愈",
+            text="统一双工桌面引擎 v0.3.6 · 零撕裂原生切页 + Gemini Web Skills 管理 + 物理只读锁 + Stop-Hook",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -598,8 +752,8 @@ class WinControlDesktopApp:
         self.root.grid_rowconfigure(2, weight=0)
         self.root.grid_rowconfigure(3, weight=1)
 
-        # 3. Four-Tab Unified Cockpit Workspace
-        self.tabs = ctk.CTkTabview(self.root, corner_radius=10, command=self._on_tab_changed)
+        # 3. Four-Tab Unified Cockpit Workspace (v0.3.6 Tear-Free SmoothTabContainer)
+        self.tabs = SmoothTabContainer(self.root, corner_radius=10, command=self._on_tab_changed)
         self.tabs.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="nsew")
         tab_ctrl = self.tabs.add("总览与控制")
         tab_acc = self.tabs.add("账号与接入")
@@ -1533,13 +1687,14 @@ class WinControlDesktopApp:
             self._refresh_logs()
         elif tab in ("总览与控制", "账号与接入"):
             if self._last_state:
-                self._render_unified_views(
-                    self._last_state.get("cfg") or _read_cfg(),
-                    self._last_state,
-                    dict(self._delegate_snap),
-                    list(self._delegate_probe),
-                    list(self._delegate_hosts),
-                )
+                with _win32_freeze_redraw(self.tabs._content_host):
+                    self._render_unified_views(
+                        self._last_state.get("cfg") or _read_cfg(),
+                        self._last_state,
+                        dict(self._delegate_snap),
+                        list(self._delegate_probe),
+                        list(self._delegate_hosts),
+                    )
             threading.Thread(target=self._refresh_once, daemon=True).start()
 
     # ------------------------------------------------------------------
