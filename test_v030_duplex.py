@@ -400,6 +400,71 @@ def test_audit_hardening() -> None:
                 "audit_uninstall_preserves_user_agents_md",
                 "Keep this line." in remain and "WINCONTROL-DELEGATE:START" not in remain,
             )
+
+            # Global scope install + clean rollback (Antigravity Skill + Codex global AGENTS.md)
+            fake_home = tmp / "fake_home"
+            fake_home.mkdir()
+            orig_home = Path.home
+            Path.home = classmethod(lambda cls: fake_home)  # type: ignore[method-assign]
+            try:
+                codex_dir = fake_home / ".codex"
+                codex_dir.mkdir(parents=True, exist_ok=True)
+                (codex_dir / "AGENTS.md").write_text("# Global Codex Rules\nDo not delete me.\n", encoding="utf-8")
+
+                rc_g1 = delegate_cli.main(["install-rule", "--agent", "antigravity", "--scope", "global", "--format", "json"])
+                rc_g2 = delegate_cli.main(["install-rule", "--agent", "codex", "--scope", "global", "--format", "json"])
+                agy_skill = fake_home / ".gemini" / "config" / "skills" / "wincontrol-delegate" / "SKILL.md"
+                check("audit_global_install_ok", rc_g1 == 0 and rc_g2 == 0 and agy_skill.is_file())
+                check("audit_global_never_touches_gemini_md", not (fake_home / ".gemini" / "GEMINI.md").exists())
+
+                found_g = delegate_cli.scan_connected_hosts({"allowed_roots": [], "delegate": {}})
+                check(
+                    "audit_global_autodiscover",
+                    any(h["agent"] == "antigravity" and h.get("scope") == "global" and h["valid"] for h in found_g)
+                    and any(h["agent"] == "codex" and h.get("scope") == "global" and h["valid"] for h in found_g),
+                )
+
+                delegate_cli.remove_host_rule("antigravity", agy_skill.parent, scope="global")
+                delegate_cli.remove_host_rule("codex", codex_dir, scope="global")
+                codex_after = (codex_dir / "AGENTS.md").read_text(encoding="utf-8")
+                check(
+                    "audit_global_clean_rollback",
+                    (not agy_skill.exists())
+                    and (not agy_skill.parent.exists())
+                    and ("Do not delete me." in codex_after)
+                    and ("WINCONTROL-DELEGATE:START" not in codex_after),
+                )
+
+                # Edge case 1: Project dir with its own SKILL.md must NEVER be overwritten by project-scope Antigravity install
+                skill_repo = tmp / "my_skill_repo"
+                skill_repo.mkdir()
+                user_skill = skill_repo / "SKILL.md"
+                user_skill.write_text("# User Own Skill\nNever touch this.\n", encoding="utf-8")
+                rc_proj = delegate_cli.main(["install-rule", "--agent", "antigravity", "--scope", "project", "--target", str(skill_repo), "--format", "json"])
+                proj_rule = skill_repo / ".agent" / "rules" / "wincontrol-delegate.md"
+                check(
+                    "audit_project_never_overwrites_user_skill_md",
+                    rc_proj == 0 and proj_rule.is_file() and user_skill.read_text(encoding="utf-8") == "# User Own Skill\nNever touch this.\n",
+                )
+                delegate_cli.remove_host_rule("antigravity", skill_repo, scope="project")
+                check(
+                    "audit_project_remove_keeps_user_skill_md",
+                    (not proj_rule.exists()) and user_skill.read_text(encoding="utf-8") == "# User Own Skill\nNever touch this.\n",
+                )
+
+                # Edge case 2: Reversed markers in AGENTS.md must not corrupt user text on remove
+                bad_dir = tmp / "bad_markers_repo"
+                bad_dir.mkdir()
+                bad_agents = bad_dir / "AGENTS.md"
+                bad_content = "<!-- WINCONTROL-DELEGATE:END -->\nIMPORTANT_USER_RULE\n<!-- WINCONTROL-DELEGATE:START -->\n"
+                bad_agents.write_text(bad_content, encoding="utf-8")
+                delegate_cli.remove_host_rule("codex", bad_dir, scope="project")
+                check(
+                    "audit_reversed_markers_no_corruption",
+                    "IMPORTANT_USER_RULE" in bad_agents.read_text(encoding="utf-8"),
+                )
+            finally:
+                Path.home = orig_home  # type: ignore[method-assign]
         finally:
             delegate_cli.CONFIG_PATH = orig_cfg_path
 

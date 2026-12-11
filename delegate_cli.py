@@ -498,9 +498,13 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         "worker_pid": os.getpid(),
     })
     if not ok_c or not isinstance(c_res, dict) or not c_res.get("task"):
-        err_msg = (c_res.get("message") or c_res.get("error") or str(c_res)) if isinstance(c_res, dict) else str(c_res)
-        exit_c = 2 if (isinstance(c_res, dict) and c_res.get("error") == "delegate_disabled") else 1
-        _print_result({"ok": False, "status": "failed", "exit_code": exit_c, "error": err_msg}, args.format)
+        err_code = str(c_res.get("error", "") or "") if isinstance(c_res, dict) else ""
+        err_msg = (c_res.get("message") or err_code or str(c_res)) if isinstance(c_res, dict) else str(c_res)
+        exit_c = 2 if err_code == "delegate_disabled" else 1
+        _print_result(
+            {"ok": False, "status": "failed", "exit_code": exit_c, "error_code": err_code, "error": err_msg},
+            args.format,
+        )
         return exit_c
 
     task_id = c_res["task"]["task_id"]
@@ -637,40 +641,68 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # Host-Agent Rule Installer (Antigravity & Codex First-Class Support)
 # ---------------------------------------------------------------------------
-def _render_rule(agent: str, cli_bat: Path) -> str:
+def _render_rule(agent: str, cli_bat: Path, scope: str = "project") -> str:
     cli_str = str(cli_bat)
-    if agent == "antigravity":
+    if agent == "antigravity" and scope == "global":
         return f"""---
-trigger: always_on
+name: wincontrol-delegate
+description: >-
+  通过本机 WinControl v0.3.0 将重度任务（跨多文件代码审查、深度架构分析、长文档/PDF/截图分析、大规模隔离改造）
+  0-Token-Wait 委派给 Gemini Web 独立额度执行。当用户明确提到「省额委派」「委派给 Gemini」「用 wincontrol」或面对重度长任务时激活。
 ---
-# WinControl v0.3.0 省 Token 双工委派规则 (Antigravity 专版)
+# WinControl v0.3.0 省额委派技能 (Antigravity 全局 Skill)
 
-当遇到以下重度任务且适合交由 Gemini Web 独立额度处理时，优先通过本机 `wincontrol` CLI 派单（等待期间本会话消耗 **0 Token**）：
-- 跨多文件深度代码审查、架构方案评估、长文档/PDF/图片视觉分析、大规模代码改造（搭配 `--isolate`）。
-- 简单 1~2 步本地查找或单行修改保留在 Antigravity 原生执行，避免过度委派。
+## 何时触发（明确指令 + 克制自动）
+1. **明确指令必触发**：用户提到「省额委派」「委派给 Gemini」「交给 Gemini 做」「wincontrol」等指令时，立即按下方流程派单。
+2. **重度任务自动建议/调用**：面对跨 5+ 文件深度阅读/代码审查、长文档/图片视觉分析、大规模重构（搭配 `--isolate`）时使用；简单 1~2 步本地查找或单行修改保留在 Antigravity 原生完成。
+3. **免重启秒停纪律**：若执行命令返回 HTTP `403` 或 `delegate_disabled`（说明用户在 WinControl 控制台关闭了「省额委派模式」总开关），**立即停止委派并直接回归本地原生处理，严禁重试或要求重启客户端**。
 
-## 推荐调用范式（利用 `run_command` 后台自动唤醒，严禁循环轮询）
-1. 将较长任务写入临时文件（如 `task.md`），避免 Windows PowerShell 引号转义问题。
-2. 执行单次同步命令（配合 `WaitMsBeforeAsync=10000`，让 Antigravity 后台自动唤醒以保住 5 分钟 Prompt Cache）：
+## 标准调用范式（利用 `run_command` 后台自动唤醒，严禁循环轮询）
+1. 将较长任务写入临时文件（如 `task.md`），规避 Windows PowerShell 引号转义问题。
+2. 执行单次命令（`WaitMsBeforeAsync=10000`，由宿主后台自动唤醒，等待期间 0 Token）：
 ```powershell
 & "{cli_str}" delegate --host-agent antigravity --cwd "<工作区路径>" --task-file "<task.md>" --mode auto --format json
 ```
-3. 代码改造型任务建议追加 `--isolate`（在仓库外 `git worktree` 隔离执行，完工后按返回的 `cherry_pick_cmd` 合入）或 `--allow-write "src/**"`.
+3. 改造型任务推荐加 `--isolate`（外部 `git worktree` 隔离，完成后按返回的 `cherry_pick_cmd` 合入）或 `--allow-write "src/**"`.
+4. **显式降级告知纪律**：若返回 JSON 中 `"downgraded": true`，必须将 `downgrade_reason`、`downgrade_message` 与 `fix_hint` 如实告知用户，绝不隐瞒。
+5. **退出码处理**：`0`=成功（只读 `summary` 或按需读 `report_path`）；`4`=`needs_human`（提示用户在 WinControl 控制台点「一键置顶浏览器窗口」完成 Allow/登录）；`15`=`rate_limited`（尊重 `retry_after_sec`）。
+"""
+
+    if agent == "antigravity":
+        return f"""---
+trigger: model_decision
+description: WinControl v0.3.0 省额委派规则：当用户要求省额委派/交给 Gemini 或遇重度多文件任务时，通过 wincontrol CLI 派单至 Gemini Web。
+---
+# WinControl v0.3.0 省 Token 双工委派规则 (Antigravity 项目级)
+
+## 触发与免重启秒停纪律
+- **明确指令必触发**：用户提到「省额委派」「委派给 Gemini」「用 wincontrol」时立即调用。
+- **重度任务按需触发**：跨多文件深度代码审查、架构评估、长文档/PDF/图片视觉分析、大规模隔离改造（`--isolate`）；简单 1~2 步本地改动保留在原生执行。
+- **免重启秒停**：若命令返回 `403` / `delegate_disabled`（用户在控制台关掉了总开关），立即停止委派并回归本地处理，严禁重试。
+
+## 推荐调用范式（利用 `run_command` 后台自动唤醒，严禁循环轮询）
+1. 将较长任务写入临时文件（如 `task.md`），避免 Windows PowerShell 引号转义问题。
+2. 执行单次同步命令（配合 `WaitMsBeforeAsync=10000`）：
+```powershell
+& "{cli_str}" delegate --host-agent antigravity --cwd "<工作区路径>" --task-file "<task.md>" --mode auto --format json
+```
+3. 代码改造型任务建议追加 `--isolate` 或 `--allow-write "src/**"`.
 4. **显式降级告知纪律**：若返回 JSON 中 `"downgraded": true`，**必须**将 `downgrade_reason`、`downgrade_message` 与 `fix_hint` 如实转告用户，绝不隐瞒降级。
-5. **退出码处理**：`0`=成功（仅读 `summary` 或按需读 `report_path`）；`4`=`needs_human`（提示用户在 WinControl 托盘点「一键置顶浏览器窗口」完成 Allow/登录）；`15`=`rate_limited`（尊重 `retry_after_sec`）。
+5. **退出码处理**：`0`=成功；`4`=`needs_human`（提示用户在 WinControl 托盘点「一键置顶浏览器窗口」完成 Allow/登录）；`15`=`rate_limited`（尊重 `retry_after_sec`）。
 """
 
     if agent == "codex":
         return f"""<!-- WINCONTROL-DELEGATE:START -->
 ## WinControl v0.3.0 Gemini Web Delegation (Codex CLI)
 
-You can offload heavy repo analysis, multimodal inspection (`--attach`), or isolated refactoring (`--isolate`) to Gemini Web via WinControl with **0 host tokens spent waiting**:
+You can offload heavy repo analysis, multimodal inspection (`--attach`), or isolated refactoring (`--isolate`) to Gemini Web via WinControl with **0 host tokens spent waiting** (trigger immediately when the user mentions `wincontrol` / `省额委派` / `委派给 Gemini`, or for large multi-file tasks):
 
 ```powershell
 # PowerShell-safe invocation (write long prompts to a UTF-8 file first)
 & "{cli_str}" delegate --host-agent codex --cwd "<repo_path>" --task-file "<task.md>" --mode auto --isolate --format json
 ```
 
+- **Instant kill-switch respect**: If the gateway returns `403` / `delegate_disabled` (master switch turned OFF in WinControl), immediately stop delegating and handle the task locally without retrying.
 - For async fan-out, pass `--detach` (returns `task_id`), then block with `& "{cli_str}" wait <task_id> --format json`.
 - **Mandatory downgrade transparency**: If the JSON response has `"downgraded": true`, report `downgrade_reason` and `fix_hint` clearly to the user.
 - Exit codes: `0` = completed (`<= 3 KiB` JSON report), `4` = `needs_human` (approval/login needed in browser), `15` = `rate_limited`.
@@ -680,26 +712,48 @@ You can offload heavy repo analysis, multimodal inspection (`--attach`), or isol
     return f"""<!-- WINCONTROL-DELEGATE:START -->
 ## WinControl v0.3.0 Universal Gemini Web Delegation ({agent})
 
-Offload heavy code review, document/image analysis (`--attach`), or isolated edits (`--isolate`) to Gemini Web at 0 host wait tokens:
+Offload heavy code review, document/image analysis (`--attach`), or isolated edits (`--isolate`) to Gemini Web at 0 host wait tokens (trigger when the user asks for `wincontrol` / `省额委派` / Gemini delegation, or for large multi-file work):
 
 ```powershell
 & "{cli_str}" delegate --host-agent {agent} --cwd "<workspace>" --task-file "<task.md>" --mode auto --format json
 ```
 
+- If the gateway returns `403` / `delegate_disabled`, immediately fall back to normal local execution without retrying.
 - Always surface `"downgraded": true`, `downgrade_reason`, and `fix_hint` to the user if fallback occurred.
 - Exit codes: `0` success, `4` needs human approval/login, `15` rate limited.
 <!-- WINCONTROL-DELEGATE:END -->
 """
 
 
-def _rule_file_for_agent(agent: str, target_dir: Path) -> Path:
-    if agent == "antigravity":
+def global_rule_target(agent: str) -> tuple[Path, Path] | None:
+    """Return (target_dir, rule_path) for global machine-wide installation, or None if agent is project-only."""
+    home = Path.home()
+    ag = (agent or "").strip().lower()
+    if ag == "antigravity":
+        tdir = home / ".gemini" / "config" / "skills" / "wincontrol-delegate"
+        return tdir, tdir / "SKILL.md"
+    if ag == "codex":
+        tdir = home / ".codex"
+        return tdir, tdir / "AGENTS.md"
+    if ag == "claude":
+        tdir = home / ".claude"
+        return tdir, tdir / "CLAUDE.md"
+    return None
+
+
+def _rule_file_for_agent(agent: str, target_dir: Path, scope: str = "project") -> Path:
+    ag = (agent or "").strip().lower()
+    if scope == "global":
+        gt = global_rule_target(ag)
+        if gt is not None:
+            return gt[1]
+    if ag == "antigravity":
         return target_dir / ".agent" / "rules" / "wincontrol-delegate.md"
-    if agent == "cursor":
+    if ag == "cursor":
         return target_dir / ".cursor" / "rules" / "wincontrol-delegate.mdc"
-    if agent == "codex":
+    if ag == "codex":
         return target_dir / "AGENTS.md"
-    if agent == "claude":
+    if ag == "claude":
         return target_dir / "CLAUDE.md"
     return target_dir / "WINCONTROL_DELEGATE.md"
 
@@ -724,7 +778,7 @@ def _save_config_atomic(cfg: dict[str, Any]) -> None:
     os.replace(tmp, CONFIG_PATH)
 
 
-def _record_connected_host(agent: str, target_dir: Path, rule_path: Path) -> None:
+def _record_connected_host(agent: str, target_dir: Path, rule_path: Path, scope: str = "project") -> None:
     if not CONFIG_PATH.is_file():
         return
     try:
@@ -739,6 +793,7 @@ def _record_connected_host(agent: str, target_dir: Path, rule_path: Path) -> Non
         ]
         hosts.append({
             "agent": agent,
+            "scope": scope,
             "target_dir": norm_target,
             "rule_path": norm_rule,
             "installed_at": time.time(),
@@ -750,7 +805,7 @@ def _record_connected_host(agent: str, target_dir: Path, rule_path: Path) -> Non
 
 
 def scan_connected_hosts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return real-time disk-verified list of connected host-agent rule integrations."""
+    """Return real-time disk-verified list of connected host-agent rule integrations (global + project)."""
     dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
     registered = dcfg.get("connected_hosts") if isinstance(dcfg.get("connected_hosts"), list) else []
 
@@ -761,12 +816,14 @@ def scan_connected_hosts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         ag = str(item.get("agent", "")).strip().lower()
         tdir = str(item.get("target_dir", "")).strip()
         rpath = str(item.get("rule_path", "")).strip()
+        scope = str(item.get("scope", "")).strip().lower() or "project"
         if not ag or not tdir:
             continue
-        rp = Path(rpath) if rpath else _rule_file_for_agent(ag, Path(tdir))
+        rp = Path(rpath) if rpath else _rule_file_for_agent(ag, Path(tdir), scope=scope)
         valid = _is_rule_file_valid(ag, rp)
         seen[(ag, tdir.lower())] = {
             "agent": ag,
+            "scope": scope,
             "target_dir": tdir,
             "rule_path": str(rp),
             "valid": valid,
@@ -774,16 +831,35 @@ def scan_connected_hosts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
             "installed_at": float(item.get("installed_at", 0) or 0),
         }
 
+    # Auto-discover live global integrations on disk
+    for ag in ("antigravity", "codex", "claude"):
+        gt = global_rule_target(ag)
+        if gt is None:
+            continue
+        g_tdir, g_rp = gt
+        key = (ag, str(g_tdir.resolve()).lower())
+        if key not in seen and _is_rule_file_valid(ag, g_rp):
+            seen[key] = {
+                "agent": ag,
+                "scope": "global",
+                "target_dir": str(g_tdir.resolve()),
+                "rule_path": str(g_rp.resolve()),
+                "valid": True,
+                "status_text": "规则有效 (全局自动发现)",
+                "installed_at": g_rp.stat().st_mtime,
+            }
+
     for root_str in (cfg.get("allowed_roots") or []):
         root_p = Path(str(root_str))
         if not root_p.is_dir():
             continue
         for ag in ("antigravity", "codex", "claude", "cursor"):
-            rp = _rule_file_for_agent(ag, root_p)
+            rp = _rule_file_for_agent(ag, root_p, scope="project")
             key = (ag, str(root_p.resolve()).lower())
             if key not in seen and _is_rule_file_valid(ag, rp):
                 seen[key] = {
                     "agent": ag,
+                    "scope": "project",
                     "target_dir": str(root_p.resolve()),
                     "rule_path": str(rp),
                     "valid": True,
@@ -791,26 +867,43 @@ def scan_connected_hosts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
                     "installed_at": rp.stat().st_mtime,
                 }
 
-    return sorted(seen.values(), key=lambda x: (not x["valid"], x["agent"], x["target_dir"]))
+    return sorted(seen.values(), key=lambda x: (not x["valid"], x.get("scope") != "global", x["agent"], x["target_dir"]))
 
 
-def remove_host_rule(agent: str, target_dir: str | Path) -> dict[str, Any]:
+def remove_host_rule(agent: str, target_dir: str | Path, scope: str = "project") -> dict[str, Any]:
     """Safely uninstall a host-agent rule without clobbering unrelated AGENTS.md/CLAUDE.md text."""
     ag = (agent or "").strip().lower()
-    tdir = Path(target_dir).resolve()
-    rp = _rule_file_for_agent(ag, tdir)
+    sc = (scope or "project").strip().lower()
+    if sc == "global":
+        gt = global_rule_target(ag)
+        if gt is not None:
+            tdir, rp = gt[0].resolve(), gt[1].resolve()
+        else:
+            tdir = Path(target_dir).resolve()
+            rp = _rule_file_for_agent(ag, tdir, scope=sc)
+    else:
+        tdir = Path(target_dir).resolve()
+        rp = _rule_file_for_agent(ag, tdir, scope=sc)
     removed_file = False
 
     if rp.is_file():
         if ag in ("antigravity", "cursor"):
             rp.unlink(missing_ok=True)
             removed_file = True
+            # Clean empty global skill folder if nothing else inside
+            if ag == "antigravity" and rp.name == "SKILL.md" and rp.parent.name == "wincontrol-delegate":
+                try:
+                    if not any(rp.parent.iterdir()):
+                        rp.parent.rmdir()
+                except Exception:
+                    pass
         else:
             old = rp.read_text(encoding="utf-8", errors="replace")
             start_m, end_m = "<!-- WINCONTROL-DELEGATE:START -->", "<!-- WINCONTROL-DELEGATE:END -->"
-            if start_m in old and end_m in old:
-                s = old.index(start_m)
-                e = old.index(end_m) + len(end_m)
+            s = old.find(start_m)
+            e_pos = old.find(end_m, s + len(start_m)) if s != -1 else -1
+            if s != -1 and e_pos != -1:
+                e = e_pos + len(end_m)
                 cleaned = (old[:s].rstrip() + "\n\n" + old[e:].lstrip()).strip()
                 if cleaned:
                     rp.write_text(cleaned + "\n", encoding="utf-8")
@@ -832,27 +925,37 @@ def remove_host_rule(agent: str, target_dir: str | Path) -> dict[str, Any]:
         except Exception:
             pass
 
-    return {"ok": True, "agent": ag, "target_dir": str(tdir), "rule_path": str(rp), "removed": removed_file}
+    return {"ok": True, "agent": ag, "scope": sc, "target_dir": str(tdir), "rule_path": str(rp), "removed": removed_file}
 
 
 def cmd_install_rule(args: argparse.Namespace) -> int:
     agent = (args.agent or "antigravity").strip().lower()
-    target_dir = Path(args.target or os.getcwd()).resolve()
+    scope = (getattr(args, "scope", "project") or "project").strip().lower()
+    if scope == "global":
+        gt = global_rule_target(agent)
+        if gt is None:
+            print(f"Agent '{agent}' only supports --scope project.", file=sys.stderr)
+            return 2
+        target_dir, out_path = gt[0].resolve(), gt[1].resolve()
+    else:
+        target_dir = Path(args.target or os.getcwd()).resolve()
+        out_path = _rule_file_for_agent(agent, target_dir, scope="project")
+
     cli_bat = (BASE_DIR / "wincontrol.bat").resolve()
-    content = _render_rule(agent, cli_bat)
+    content = _render_rule(agent, cli_bat, scope=scope)
 
     if agent in ("antigravity", "cursor"):
-        out_path = _rule_file_for_agent(agent, target_dir)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(content, encoding="utf-8")
     elif agent in ("codex", "claude", "generic"):
-        out_path = _rule_file_for_agent(agent, target_dir)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         if out_path.is_file():
             old = out_path.read_text(encoding="utf-8")
             start_m, end_m = "<!-- WINCONTROL-DELEGATE:START -->", "<!-- WINCONTROL-DELEGATE:END -->"
-            if start_m in old and end_m in old:
-                s = old.index(start_m)
-                e = old.index(end_m) + len(end_m)
+            s = old.find(start_m)
+            e_pos = old.find(end_m, s + len(start_m)) if s != -1 else -1
+            if s != -1 and e_pos != -1:
+                e = e_pos + len(end_m)
                 new_txt = old[:s] + content.strip() + old[e:]
             else:
                 new_txt = old.rstrip() + "\n\n" + content
@@ -863,21 +966,23 @@ def cmd_install_rule(args: argparse.Namespace) -> int:
         print(f"Unsupported agent: {agent}", file=sys.stderr)
         return 2
 
-    _record_connected_host(agent, target_dir, out_path)
+    _record_connected_host(agent, target_dir, out_path, scope=scope)
 
     res = {
         "ok": True,
         "agent": agent,
+        "scope": scope,
         "rule_path": str(out_path),
         "cli_path": str(cli_bat),
-        "note": "请在新对话中重新加载宿主 Agent 以使规则生效。",
+        "note": "新开一个对话即可生效（无需重启整个客户端）；随时可关闭顶部开关秒停或点移除无痕回滚。",
     }
     _print_result(res, args.format)
     return 0
 
 
 def cmd_uninstall_rule(args: argparse.Namespace) -> int:
-    res = remove_host_rule(args.agent, args.target or os.getcwd())
+    scope = (getattr(args, "scope", "project") or "project").strip().lower()
+    res = remove_host_rule(args.agent, args.target or os.getcwd(), scope=scope)
     _print_result(res, args.format)
     return 0
 
@@ -938,14 +1043,16 @@ def build_parser() -> argparse.ArgumentParser:
     # install-rule
     pir = sub.add_parser("install-rule", help="Install delegation rule for Antigravity, Codex, Claude, Cursor, or generic")
     pir.add_argument("--agent", choices=["antigravity", "codex", "claude", "cursor", "generic"], required=True)
-    pir.add_argument("--target", default="", help="Target project/workspace directory (defaults to CWD)")
+    pir.add_argument("--scope", choices=["global", "project"], default="project", help="global (all projects) or project (single folder)")
+    pir.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")
     pir.add_argument("--format", choices=["json", "text"], default="json")
     pir.set_defaults(func=cmd_install_rule)
 
     # uninstall-rule
     pur = sub.add_parser("uninstall-rule", help="Safely remove installed delegation rule")
     pur.add_argument("--agent", choices=["antigravity", "codex", "claude", "cursor", "generic"], required=True)
-    pur.add_argument("--target", default="", help="Target project/workspace directory (defaults to CWD)")
+    pur.add_argument("--scope", choices=["global", "project"], default="project", help="global or project")
+    pur.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")
     pur.add_argument("--format", choices=["json", "text"], default="json")
     pur.set_defaults(func=cmd_uninstall_rule)
 
