@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.0: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
+"""WinControl_MCP v0.3.1: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
 
 from __future__ import annotations
 
@@ -4005,7 +4005,9 @@ def _save_client_alias(client_id: str, account: str, task: str = "") -> tuple[st
     else:
         aliases.pop(client_id, None)
     cfg["client_aliases"] = aliases
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_cfg = CONFIG_PATH.with_suffix(".json.tmp")
+    tmp_cfg.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_cfg, CONFIG_PATH)
     _ALIASES_CACHE["mtime"] = 0.0
     _PROFILE_CACHE["mtime"] = 0.0
     with _CLIENTS_LOCK:

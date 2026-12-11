@@ -1,0 +1,349 @@
+"""Pure-Python UI state aggregation for WinControl_MCP v0.3.1.
+
+Single Source of Truth connecting:
+- Configured Gemini accounts (`delegate.accounts`)
+- Live forward MCP connections (`clients_snap`)
+- Reverse browser / DevMode readiness (`probes`)
+- Reverse delegation task queue (`delegate_snap`)
+- Local host-agent rule integrations (`scan_connected_hosts`)
+
+Zero Tkinter/GUI imports so every aggregation rule can be unit-tested directly.
+"""
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import delegate_cli
+
+
+REASON_SHORT_ZH: dict[str, str] = {
+    "tunnel_offline": "隧道未连通",
+    "devmode_unavailable": "未开启 DevMode",
+    "no_app_mention": "未填 @应用名",
+    "account_rate_limited_fallback": "主力号冷却中",
+}
+
+DELEGATE_STATUS_ZH: dict[str, str] = {
+    "queued": "排队中",
+    "dispatched": "已派发",
+    "running": "执行中",
+    "awaiting_human": "等待你确认",
+    "completed": "已完成",
+    "failed": "失败",
+    "cancelled": "已取消",
+    "needs_human": "需人工处理",
+    "rate_limited": "触发限流",
+}
+
+ACTIVE_DELEGATE_STATUSES = {"queued", "dispatched", "running", "awaiting_human"}
+
+
+def build_unified_accounts(
+    cfg: dict[str, Any],
+    clients_snap: dict[str, Any] | None,
+    probes: list[dict[str, Any]] | None,
+    delegate_snap: dict[str, Any] | None,
+    *,
+    include_local_unclaimed: bool = False,
+) -> dict[str, Any]:
+    """Merge configured Gemini accounts, CDP probes, and live MCP sessions into one canonical model.
+
+    Returns:
+        {
+            "accounts": [ ... ],          # One unified card per configured Google/Gemini account
+            "unclaimed_clients": [ ... ], # Remote unassigned MCP sessions that can be claimed into an account
+            "ready_count": int,           # Deduplicated count of ready accounts (CDP online OR MCP active/executing)
+            "executing_count": int,       # Deduplicated count of currently executing accounts
+        }
+    """
+    configured = delegate_cli.get_accounts(cfg)
+    probe_map: dict[str, dict[str, Any]] = {
+        str(p.get("account_id", "")): p for p in (probes or []) if isinstance(p, dict)
+    }
+    d_snap = delegate_snap if isinstance(delegate_snap, dict) else {}
+    cooldowns = d_snap.get("cooldowns") if isinstance(d_snap.get("cooldowns"), dict) else {}
+    tasks = d_snap.get("tasks") if isinstance(d_snap.get("tasks"), list) else []
+
+    # Active reverse delegation tasks keyed by account_id or label (lowercase)
+    active_del_by_key: dict[str, list[dict[str, Any]]] = {}
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        if str(t.get("status", "")) in ACTIVE_DELEGATE_STATUSES:
+            ak = str(t.get("account_id", "") or "").strip().lower()
+            if ak:
+                active_del_by_key.setdefault(ak, []).append(t)
+
+    # Build bidirectional lookup for configured accounts (match by BOTH id and label)
+    alias_to_acc_id: dict[str, str] = {}
+    for acc in configured:
+        aid = str(acc.get("id", "default")).strip()
+        lbl = str(acc.get("label", "") or "").strip()
+        if aid:
+            alias_to_acc_id[aid.lower()] = aid
+        if lbl and lbl.lower() not in alias_to_acc_id:
+            alias_to_acc_id[lbl.lower()] = aid
+
+    # Attach live forward MCP client buckets to configured accounts or unclaimed list
+    snap = clients_snap if isinstance(clients_snap, dict) else {}
+    raw_client_buckets = snap.get("accounts") if isinstance(snap.get("accounts"), list) else []
+
+    matched_mcp: dict[str, list[dict[str, Any]]] = {}
+    unclaimed: list[dict[str, Any]] = []
+
+    for bucket in raw_client_buckets:
+        if not isinstance(bucket, dict):
+            continue
+        is_local = bool(bucket.get("is_local"))
+        raw_acc = str(bucket.get("raw_account", "") or "").strip()
+        acc_name = str(bucket.get("account_name", "") or "").strip()
+        gkey = str(bucket.get("group_key", "") or "").strip()
+
+        target_aid: str | None = None
+        for cand in (raw_acc, acc_name):
+            if cand and cand.lower() in alias_to_acc_id:
+                target_aid = alias_to_acc_id[cand.lower()]
+                break
+        if target_aid is None and gkey.startswith("acc:"):
+            gk_tail = gkey[4:].strip().lower()
+            if gk_tail in alias_to_acc_id:
+                target_aid = alias_to_acc_id[gk_tail]
+
+        if target_aid is not None:
+            matched_mcp.setdefault(target_aid, []).append(bucket)
+        else:
+            if is_local and not include_local_unclaimed:
+                continue
+            unclaimed.append(bucket)
+
+    unified_list: list[dict[str, Any]] = []
+    ready_count = 0
+    executing_count = 0
+
+    for acc in configured:
+        aid = str(acc.get("id", "default")).strip()
+        label = str(acc.get("label", aid) or aid).strip()
+        rd = probe_map.get(aid) or {}
+
+        cdp_ok = bool(rd.get("cdp_reachable", False))
+        mcp_ready = bool(rd.get("mcp_ready", False))
+        downgrade_reason = str(rd.get("downgrade_reason", "") or "")
+        bmode = str(rd.get("browser_mode", acc.get("browser_mode", "managed_profile")) or "managed_profile")
+        authuser = int(rd.get("authuser", acc.get("authuser", 0)) or 0)
+        cdp_port = int(rd.get("cdp_port", acc.get("cdp_port", 9222)) or 9222)
+        cd_rem = int((cooldowns.get(f"account:{aid}") or {}).get("remaining_sec", 0) or 0)
+
+        mcp_buckets = matched_mcp.get(aid, [])
+        mcp_status = "offline"
+        mcp_tool_calls = 0
+        mcp_last_seen = 0.0
+        mcp_in_flight = 0
+        for b in mcp_buckets:
+            bst = str(b.get("status", "offline") or "offline")
+            mcp_tool_calls += int(b.get("tool_calls", 0) or 0)
+            mcp_last_seen = max(mcp_last_seen, float(b.get("last_seen", 0.0) or 0.0))
+            mcp_in_flight += len(b.get("current_calls") or []) + len(b.get("bg_tasks") or [])
+            if bst == "executing":
+                mcp_status = "executing"
+            elif bst == "active" and mcp_status != "executing":
+                mcp_status = "active"
+            elif bst == "idle" and mcp_status not in ("executing", "active"):
+                mcp_status = "idle"
+
+        del_active = active_del_by_key.get(aid.lower(), []) or active_del_by_key.get(label.lower(), [])
+        is_executing = (mcp_status == "executing") or (mcp_in_flight > 0) or bool(del_active)
+        is_ready = cdp_ok or (mcp_status in ("active", "executing")) or is_executing
+
+        if is_ready:
+            ready_count += 1
+        if is_executing:
+            executing_count += 1
+
+        unified_list.append({
+            "id": aid,
+            "label": label,
+            "raw_account_cfg": acc,
+            "browser_mode": bmode,
+            "authuser": authuser,
+            "cdp_port": cdp_port,
+            "cdp_reachable": cdp_ok,
+            "mcp_ready": mcp_ready,
+            "downgrade_reason": downgrade_reason,
+            "downgrade_short": REASON_SHORT_ZH.get(downgrade_reason, downgrade_reason),
+            "cooldown_sec": cd_rem,
+            "mcp_status": mcp_status,
+            "mcp_tool_calls": mcp_tool_calls,
+            "mcp_last_seen": mcp_last_seen,
+            "mcp_in_flight": mcp_in_flight,
+            "delegate_active_count": len(del_active),
+            "is_ready": is_ready,
+            "is_executing": is_executing,
+        })
+
+    # Unclaimed active/executing remote sessions also contribute to global pill counts
+    for u in unclaimed:
+        ust = str(u.get("status", "offline") or "offline")
+        if ust == "executing":
+            ready_count += 1
+            executing_count += 1
+        elif ust == "active":
+            ready_count += 1
+
+    return {
+        "accounts": unified_list,
+        "unclaimed_clients": unclaimed,
+        "ready_count": ready_count,
+        "executing_count": executing_count,
+    }
+
+
+def build_unified_activity_feed(
+    cfg: dict[str, Any],
+    clients_snap: dict[str, Any] | None,
+    delegate_snap: dict[str, Any] | None,
+    *,
+    filter_kind: str = "all",
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    """Build a single chronological activity stream merging forward MCP calls & reverse delegate tasks."""
+    # Map acc_id -> human label so forward `/a/acc_67638/mcp` displays cleanly as `deancyla`
+    id_to_label: dict[str, str] = {}
+    for acc in delegate_cli.get_accounts(cfg):
+        aid = str(acc.get("id", "")).strip()
+        lbl = str(acc.get("label", aid) or aid).strip()
+        if aid:
+            id_to_label[aid.lower()] = lbl
+
+    items: list[dict[str, Any]] = []
+    now = time.time()
+
+    # 1. Forward MCP calls (in-flight + recent actions)
+    if filter_kind in ("all", "forward"):
+        snap = clients_snap if isinstance(clients_snap, dict) else {}
+        for bucket in (snap.get("accounts") or []):
+            if not isinstance(bucket, dict) or bucket.get("is_local"):
+                continue
+            raw_acc = str(bucket.get("raw_account", "") or "").strip()
+            acc_name = str(bucket.get("account_name", "") or "Gemini").strip()
+            display_acc = id_to_label.get(raw_acc.lower()) or id_to_label.get(acc_name.lower()) or acc_name
+
+            for call in (bucket.get("current_calls") or []):
+                if not isinstance(call, dict):
+                    continue
+                ts = float(call.get("started_at", now) or now)
+                act_zh = str(call.get("action_zh") or call.get("tool") or "工具调用")
+                svc = str(call.get("service_label") or "MCP")
+                summ = str(call.get("summary") or "").strip()
+                items.append({
+                    "kind": "forward",
+                    "ts": ts,
+                    "source": display_acc,
+                    "status": "running",
+                    "status_cn": "执行中",
+                    "badge": f"正向 · {svc}",
+                    "title": f"{act_zh}" + (f" — {summ}" if summ else ""),
+                    "detail": "",
+                    "downgraded": False,
+                    "ok": True,
+                })
+
+            for act in (bucket.get("recent_actions") or []):
+                if not isinstance(act, dict):
+                    continue
+                ts = float(act.get("ts", 0.0) or 0.0)
+                act_zh = str(act.get("action_zh") or act.get("tool") or "操作")
+                svc = str(act.get("service_label") or "MCP")
+                summ = str(act.get("summary") or "").strip()
+                dur = int(act.get("duration_ms", 0) or 0)
+                ok = bool(act.get("ok", True))
+                dur_txt = f"{dur}ms" if dur > 0 else ""
+                items.append({
+                    "kind": "forward",
+                    "ts": ts,
+                    "source": display_acc,
+                    "status": "completed" if ok else "failed",
+                    "status_cn": "成功" if ok else "失败",
+                    "badge": f"正向 · {svc}",
+                    "title": f"{act_zh}" + (f" — {summ}" if summ else ""),
+                    "detail": dur_txt,
+                    "downgraded": False,
+                    "ok": ok,
+                })
+
+    # 2. Reverse delegation tasks
+    if filter_kind in ("all", "delegate"):
+        d_snap = delegate_snap if isinstance(delegate_snap, dict) else {}
+        for t in (d_snap.get("tasks") or [])[:25]:
+            if not isinstance(t, dict):
+                continue
+            ts = float(t.get("updated_at") or t.get("created_at") or 0.0)
+            st_raw = str(t.get("status", "") or "")
+            st_cn = DELEGATE_STATUS_ZH.get(st_raw, st_raw)
+            host = str(t.get("host_agent", "cli") or "cli")
+            tid = str(t.get("task_id", "") or "")
+            downgraded = bool(t.get("downgraded", False))
+            dg_reason = str(t.get("downgrade_reason", "") or "")
+            exec_mode = str(t.get("execution_mode", "") or "")
+            if downgraded:
+                mode_tag = f"反向 · 📦 简化模式({REASON_SHORT_ZH.get(dg_reason, dg_reason)})"
+            elif exec_mode == "mcp_duplex":
+                mode_tag = "反向 · ⚡ 完整模式"
+            else:
+                mode_tag = "反向 · 省额委派"
+
+            prompt = str(t.get("prompt", "") or "").replace("\n", " ").strip()
+            summary = str(t.get("summary", "") or "").replace("\n", " ").strip()
+            detail = summary[:140] if summary else str(t.get("downgrade_message", "") or "")[:140]
+            items.append({
+                "kind": "delegate",
+                "ts": ts,
+                "source": host,
+                "task_id": tid,
+                "status": st_raw,
+                "status_cn": st_cn,
+                "badge": mode_tag,
+                "title": prompt[:110] + ("..." if len(prompt) > 110 else ""),
+                "detail": detail,
+                "downgraded": downgraded,
+                "ok": st_raw not in ("failed", "cancelled", "rate_limited"),
+            })
+
+    items.sort(key=lambda x: (0 if x["status"] in ("running", "queued", "dispatched", "awaiting_human") else 1, -float(x.get("ts", 0.0))))
+    return items[:limit]
+
+
+def summarize_local_agents(hosts: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Group disk-verified host rules into fixed global rows (Antigravity/Codex/Claude) + project items."""
+    global_rows: dict[str, dict[str, Any]] = {}
+    for ag in ("antigravity", "codex", "claude"):
+        gt = delegate_cli.global_rule_target(ag)
+        global_rows[ag] = {
+            "agent": ag,
+            "connected": False,
+            "rule_path": str(gt[1]) if gt else "",
+            "target_dir": str(gt[0]) if gt else "",
+            "status_text": "未接入",
+        }
+
+    project_items: list[dict[str, Any]] = []
+    for h in (hosts or []):
+        if not isinstance(h, dict):
+            continue
+        ag = str(h.get("agent", "") or "").strip().lower()
+        sc = str(h.get("scope", "project") or "project").strip().lower()
+        is_v = bool(h.get("valid", False))
+        if sc == "global" and ag in global_rows:
+            if is_v:
+                global_rows[ag]["connected"] = True
+                global_rows[ag]["rule_path"] = str(h.get("rule_path", "") or global_rows[ag]["rule_path"])
+                global_rows[ag]["target_dir"] = str(h.get("target_dir", "") or global_rows[ag]["target_dir"])
+                global_rows[ag]["status_text"] = "全局已接入"
+        else:
+            project_items.append(h)
+
+    return {
+        "global_rows": global_rows,
+        "project_items": project_items,
+        "total_valid": sum(1 for r in global_rows.values() if r["connected"]) + sum(1 for p in project_items if p.get("valid")),
+    }
