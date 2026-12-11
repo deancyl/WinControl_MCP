@@ -4,6 +4,30 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.3.3] - 2026-12-11
+
+### 高稳态 CDP 双工浏览器引擎与零额度结果拾取 (`cdp_driver.py`, `task_bus.py`, `delegate_cli.py`)
+- **两段式 `@App` Mention 芯片注入**：将 `mention_app` 从整段提示词拆离为独立阶段（先清空草稿 → 插入 `@WinControl` → 等待 Mention 候选菜单并精准点击选中芯片 → 再写入任务正文），彻底根治“发送动作被 Mention 自动补全弹窗吃掉导致消息滞留输入框”的问题。
+- **4 重 `isSubmitted()` 发送确认 + 3 轮重试 + 快失败现场诊断**：发送前轮询最多 20s 等发送按钮脱离 `disabled` / `aria-disabled="true"`；最多 3 轮「点 Send 按钮 ↔ 回车」交替尝试并按 4 重条件校验送出（输入框清空 / Stop 按钮 / 回复数或用户消息数增长 / URL 跳至 `/app/<id>`）；3 轮未送出约 10 秒快失败（`send_not_submitted`）并自动保存脱敏 DOM 快照至 `.runtime/diag/`。
+- **双源进展「双超时」Watchdog + 25s 早期自检**：合并网页 DOM（回复长度 / 思考步骤 / 生成态）与本机 MCP 网关（`started_at` / `tool_calls` 活跃度）作为统一进展信号，默认无进展空闲超时 `90s`（`--idle-timeout-sec` 可配），后台连续调用 MCP 工具时自动续期绝不误熔断；增强内嵌 `Allow` / `Always allow` 审批按钮识别。
+- **`conversation_url` 持久化、终态完整报告自动补捞与零额度 `wincontrol harvest <task_id>`**：URL 一旦跳转 `/app/<conv_id>` 立即持久化到任务总线；当 Gemini 先调 `win_report_task_done` 仅传短摘要、后在网页继续输出长篇报告时，Watchdog 自动等待网页输出落定并将完整 Markdown 报告补捞升级到 `report_path`（同时保持返回 JSON 的 `summary` 精简省额）；超长任务若中断，可直接运行 `wincontrol harvest <task_id>` 零额度拾取结果。
+- **智能复用空白 `/app` 标签页 + 纯标准 CSS 选择器表**：修复独立专用浏览器 `/u/1/app` 被 Google 重定向到 `/u/0/app` 导致每次派单多开空白页的堆积缺陷；抽离可热覆盖的纯标准 CSS `DEFAULT_SELECTORS`；新增 `test_v033_cdp_resilience.py` 15 项专项单测（全库 80/80 PASS）。
+
+---
+
+## [v0.3.2] - 2026-12-11
+
+### 跨客户端统一原生 Skill 体系与引导式实机验证 (`delegate_cli.py`, `ui_state.py`, `tray_app.py`)
+- **三端全局接入全面升级为官方原生 `SKILL.md`（短名 `wincontrol`）**：
+  - **Antigravity**：`~/.gemini/config/skills/wincontrol/SKILL.md`（支持 `/wincontrol` 与按需自动发现，绝不触碰全局 `GEMINI.md`）。
+  - **Codex CLI / Desktop**：尊重 `CODEX_HOME` 环境变量，写入 `$CODEX_HOME/skills/wincontrol/SKILL.md` 与标准 `agents/openai.yaml`（`$wincontrol`，严格通过官方 `quick_validate.py` 5 键白名单与 LF 换行校验，附 Windows `unelevated` 沙箱提示）。
+  - **Claude Code**：`~/.claude/skills/wincontrol/SKILL.md`（`/wincontrol`）。
+- **反绕过红线与口语触发覆盖**：Skill 模板内置强制反绕过铁律（严禁 `import server`、读凭据或本地脚本冒充网关）、全量口语别名（`WinControl` / `winmcp` / `winworkmcp` / 省额委派）及显式点名无条件走网关规则。
+- **旧版规则一键无痕迁移与 3 处迁移缺陷修复**：重构规则形态抽象（`skill_dir` / `standalone_file` / `marker_block`），安装时自动剥离旧 `AGENTS.md` / `CLAUDE.md` 标记块与旧 `wincontrol-delegate` 目录，按 `(agent, global)` 去重彻底消除幽灵条目，且防误删用户自建非托管 `SKILL.md`。
+- **新增 `wincontrol ping --host-agent <agent>` 与控制台四态验证闭环**：新增轻量连通自检命令并原子写入 `.runtime/host_verify.json`（真实 `delegate` 成功派单亦同步刷新）；控制台「本地 AI 工具接入」升级为 4 态显示（`○ 未接入` → `◐ 已安装 · 待验证` → `● 已验证 · 刚刚` / `⚠ 升级迁移`），提供「验证」一键复制自检口令弹窗与「升级迁移」一键治理按钮；新增 `test_v032_skills.py` 21 项专项单测。
+
+---
+
 ## [v0.3.1] - 2026-12-11
 
 ### 4-Tab 统一驾驶舱重构与单一事实来源 (`ui_state.py`, `tray_app.py`, `server.py`)

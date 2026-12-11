@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.1: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
+"""WinControl_MCP v0.3.3: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
 
 from __future__ import annotations
 

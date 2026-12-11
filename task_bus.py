@@ -266,6 +266,8 @@ class TaskBus:
             "commands_run": [],
             "next_steps": "",
             "report_path": "",
+            "conversation_url": "",
+            "diag_path": "",
             "error": "",
             "exit_code": 0,
             "redacted_secrets": red_count,
@@ -643,6 +645,12 @@ class TaskBus:
             report["patch_path"] = str(task["patch_path"])
         if task.get("next_steps"):
             report["next_steps"] = str(task["next_steps"])
+        if task.get("conversation_url"):
+            report["conversation_url"] = str(task["conversation_url"])
+            if task.get("status") != "completed" and task.get("task_id"):
+                report["harvest_cmd"] = f"wincontrol harvest {task['task_id']} --format json"
+        if task.get("diag_path"):
+            report["diag_path"] = str(task["diag_path"])
 
         # Enforce hard <= max_bytes UTF-8 cap by trimming summary first
         def _size(d: dict[str, Any]) -> int:

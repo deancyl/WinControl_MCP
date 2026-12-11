@@ -44,22 +44,26 @@
 
 | 模式 | 怎么操作 | 优点 | 注意事项 |
 | :--- | :--- | :--- | :--- |
-| **全局开关（推荐）** | 直接拨开 `Antigravity` / `Codex CLI` / `Claude Code` 右侧的 **「全局」开关** | **点一次全电脑所有项目通用**，不用选文件夹；Antigravity 以按需 Skill 写入 `~/.gemini/config/skills/wincontrol-delegate/SKILL.md`（几乎 0 常驻 Token，**绝不碰全局 `GEMINI.md`**）；Codex / Claude 仅追加带标记块的片段 | 所有项目均可调用委派；随时可关总开关秒停，或关「全局」开关无痕移除 |
+| **全局开关（推荐）** | 直接拨开 `Antigravity` / `Codex CLI` / `Claude Code` 右侧的 **「全局」开关** | **点一次全电脑所有项目通用**，不用选文件夹；三端均写入官方原生按需 `SKILL.md`（Antigravity `~/.gemini/config/skills/wincontrol/`、Codex `$CODEX_HOME/skills/wincontrol/` 附 `agents/openai.yaml`、Claude `~/.claude/skills/wincontrol/`），几乎 0 常驻 Token，**绝不碰全局 `GEMINI.md` 或 `config.toml`** | 开启后点击右侧 **「验证」** 复制自检口令（`/wincontrol 自检` 或 `$wincontrol 自检`）即可在客户端实机点亮「● 已验证」绿灯；随时可关总开关秒停，或关「全局」开关无痕清理 |
 | **单项目隔离** | 点击某一行右侧的 **`+ 单项目`**（或右上角 **`+ Cursor / 其他（单项目）`**）并选择指定代码仓库目录 | **只在你选中的那一个项目生效**，不影响其他项目，适合先在单个仓库试点或提交给团队共享 | 换新项目需重新接入一次；Cursor 仅支持单项目模式 |
 
-### 如何在 Antigravity 中调用？是自动还是手动？
-**两种都支持，且保持克制：**
-- **明确指令调用（100% 必触发）**：接入后在 Antigravity **新开一个对话**，直接说：
-  - *“用 **wincontrol** 帮我审查 `src/` 下的代码问题”*
+### 如何在 Antigravity / Codex / Claude 中调用与验证？
+**显式斜杠/口语必触发 + 重度任务按需加载：**
+- **一步实机自检（推荐首次安装后执行）**：在控制台点击对应行右侧 **「验证」** 自动复制自检口令，到客户端新开对话粘贴发送：
+  - Antigravity / Claude Code：`/wincontrol 自检`
+  - Codex CLI / Desktop：`$wincontrol 自检`（若本机开启了 Windows `unelevated` 沙箱，首次调用工作区外 `wincontrol.bat` 弹窗点一次允许即可）
+  - 跑通后会执行只读命令 `wincontrol ping`，控制台对应行自动翻绿显示 **「● 已验证 · 刚刚」**。
+- **明确指令调用（100% 必触发）**：新开对话直接输入：
+  - *“**/wincontrol** 帮我审查 `src/` 下的代码问题”*（Codex 用 **`$wincontrol`**）
+  - *“用 **wincontrol / winworkmcp** 给电脑做一次全局体检”*
   - *“**省额委派**给 Gemini 做：梳理这个项目的完整架构”*
-  - *“把这个任务**委派给 Gemini** 改完并跑通测试”*
-- **重度任务自动按需触发**：遇到跨 5+ 文件深度审查、大规模重构、长文档/图片分析时，Antigravity 会按需加载该 Skill；日常 1~2 步小改动仍由本地直接完成，不画蛇添足。
+- **反绕过保护**：内置铁律严禁模型本地 `import server` 或写脚本冒充网关，所有委派强制走本机 `wincontrol.bat` 网关并如实回报 `task_id` 与 `execution_mode`。
 
 ### 如何随时关闭或彻底回滚？（免重启客户端）
 - **1 秒临时停用（免重启任何客户端）**：去 **「总览与控制」** 关掉 **「省额委派模式」** 总开关。本地网关会立即返回 `403 (delegate_disabled)`，本地 AI 收到后会立刻静默回归本地执行，无需重启 Antigravity / Codex。
 - **彻底无痕回滚**：去 **「账号与接入」** 关掉对应工具的 **「全局」开关**（或点单项目条目右侧的 **「移除」**）：
-  - Antigravity 会直接删掉独立的 Skill/规则文件与空目录，零残留；
-  - Codex / Claude 只会精准剥离 `<!-- WINCONTROL-DELEGATE:START -->` 到 `<!-- WINCONTROL-DELEGATE:END -->` 之间的内容，**你原本写的其他规则一个字都不会动**。
+  - 全局模式：安全删除 WinControl 托管的 `skills/wincontrol/SKILL.md`（及 Codex `agents/openai.yaml`）与空目录，并自动剥离早期旧版 `AGENTS.md` / `CLAUDE.md` 标记块，绝不动你原本写的其他规则；
+  - 单项目模式：仅删除独立规则文件或精准剥离 `WINCONTROL-DELEGATE` 标记块。
 
 ---
 

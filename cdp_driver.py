@@ -434,73 +434,280 @@ class CdpClient:
 
 
 # ---------------------------------------------------------------------------
-# Gemini Web DOM Probe & Automation Helpers
+# Pure-CSS Multi-Candidate Selectors & Gemini Web DOM Helpers (v0.3.3)
 # ---------------------------------------------------------------------------
-_PROBE_JS = r"""
-(() => {
+DEFAULT_SELECTORS: dict[str, list[str]] = {
+    "prompt_input": [
+        "div.ql-editor[contenteditable='true']",
+        "rich-textarea .ql-editor",
+        "rich-textarea div[contenteditable='true']",
+        "div[role='textbox'][contenteditable='true']",
+    ],
+    "send_button": [
+        "button[aria-label='Send message']",
+        "button[aria-label*='Send' i]",
+        "button[aria-label*='发送']",
+        "button.send-button",
+    ],
+    "stop_button": [
+        "button[aria-label*='Stop response' i]",
+        "button[aria-label*='Stop generating' i]",
+        "button[aria-label*='Stop' i]",
+        "button[aria-label*='停止']",
+        "button.stop-button",
+        ".stop-icon",
+    ],
+    "response_containers": [
+        "message-content",
+        "[data-test-id='message-content']",
+        ".model-response-text",
+        "model-response",
+        "[data-test-id='model-response']",
+    ],
+    "user_queries": [
+        "user-query",
+        ".user-query-container",
+        "[data-test-id='user-query']",
+    ],
+    "thinking_indicators": [
+        "remy-plan-pill",
+        "spark-thinking-steps",
+        "model-thoughts",
+        "[data-test-id*='thought']",
+    ],
+    "approval_cards": [
+        "remy-confirmation-card-v2",
+        "[data-test-id='confirmation-card']",
+        "[data-test-id*='confirm']",
+    ],
+    "mention_options": [
+        "[role='listbox'] [role='option']",
+        ".cdk-overlay-pane [role='option']",
+        ".cdk-overlay-pane mat-option",
+        ".cdk-overlay-pane button[role='menuitem']",
+        "mat-option",
+    ],
+}
+
+_CONV_ID_RE = re.compile(r"/app/([a-zA-Z0-9_-]{8,})")
+_BLANK_HOME_RE = re.compile(r"^https://gemini\.google\.com(/u/\d+)?/app/?(\?.*)?$", re.IGNORECASE)
+
+
+def load_selectors() -> dict[str, list[str]]:
+    """Return merged pure-CSS selectors, allowing optional hot-override via selectors.override.json."""
+    merged = {k: list(v) for k, v in DEFAULT_SELECTORS.items()}
+    override_path = Path(__file__).resolve().parent / "selectors.override.json"
+    if override_path.is_file():
+        try:
+            raw = json.loads(override_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if k in merged and isinstance(v, list) and all(isinstance(s, str) for s in v):
+                        merged[k] = list(v)
+        except Exception:
+            pass
+    return merged
+
+
+def extract_conversation_id(url: str) -> str:
+    m = _CONV_ID_RE.search(str(url or ""))
+    return m.group(1) if m else ""
+
+
+def is_blank_gemini_home(url: str) -> bool:
+    return bool(_BLANK_HOME_RE.match(str(url or "").strip()))
+
+
+def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
+    s = sel or load_selectors()
+    cfg_json = json.dumps(s, ensure_ascii=False)
+    return f"""
+(() => {{
+  const S = {cfg_json};
+  const isVisible = (el) => {{
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const cs = getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+  }};
+  const findFirst = (list) => {{
+    for (const q of list) {{
+      const nodes = Array.from(document.querySelectorAll(q));
+      const vis = nodes.find(isVisible);
+      if (vis) return vis;
+    }}
+    return null;
+  }};
+
   const readyState = document.readyState || "";
   const url = location.href || "";
   const bodyText = (document.body && document.body.innerText) ? document.body.innerText : "";
   const lowerBody = bodyText.toLowerCase();
 
+  const inputEl = findFirst(S.prompt_input);
+  const sendBtn = findFirst(S.send_button);
+  const stopBtn = findFirst(S.stop_button);
+
   const needsLogin =
     url.includes("accounts.google.com") ||
-    lowerBody.includes("sign in") && !document.querySelector("rich-textarea, [contenteditable='true']");
+    (lowerBody.includes("sign in") && !inputEl);
   const hasCaptcha =
-    Boolean(document.querySelector("iframe[src*='recaptcha'], #captcha-form")) ||
-    lowerBody.includes("verify you are human");
+    Boolean(document.querySelector("iframe[src*='recaptcha'], iframe[src*='signin/challenge'], #captcha-form")) ||
+    lowerBody.includes("verify you are human") ||
+    lowerBody.includes("verify it's you");
 
-  const inputEl = document.querySelector("rich-textarea .ql-editor, rich-textarea [contenteditable='true'], div[contenteditable='true'][role='textbox']");
-  const sendBtn = document.querySelector("button.send-button, button[aria-label*='Send'], button[aria-label*='发送']");
-  const stopBtn = document.querySelector("button[aria-label*='Stop'], button[aria-label*='停止'], .stop-icon");
-
-  // Detect active (non-disabled) inline Allow/Deny approval cards
-  const cards = Array.from(document.querySelectorAll("remy-confirmation-card-v2, [data-test-id='confirmation-card']"));
+  // Detect active Allow/Deny approval cards or visible inline allow buttons
   let activeApprovalCard = false;
-  for (const c of cards) {
-    const btns = Array.from(c.querySelectorAll("button"));
-    if (btns.some(b => !b.disabled && b.getAttribute("aria-disabled") !== "true")) {
-      activeApprovalCard = true;
-      break;
-    }
-  }
+  for (const q of S.approval_cards) {{
+    const cards = Array.from(document.querySelectorAll(q));
+    for (const c of cards) {{
+      const btns = Array.from(c.querySelectorAll("button"));
+      if (btns.some(b => isVisible(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true")) {{
+        activeApprovalCard = true;
+        break;
+      }}
+    }}
+    if (activeApprovalCard) break;
+  }}
+  if (!activeApprovalCard) {{
+    const allBtns = Array.from(document.querySelectorAll("main button, [role='dialog'] button"));
+    for (const b of allBtns) {{
+      if (!isVisible(b) || b.disabled || b.getAttribute("aria-disabled") === "true") continue;
+      const lbl = ((b.innerText || b.getAttribute("aria-label") || "").trim());
+      if (/^(allow|allow once|always allow|approve|允许|始终允许|仅允许一次)$/i.test(lbl)) {{
+        activeApprovalCard = true;
+        break;
+      }}
+    }}
+  }}
 
-  // Extract latest assistant message preferring inner content containers
-  const selectors = ["message-content", "[data-test-id='message-content']", ".model-response-text", "model-response"];
   let lastReply = "";
   let responseCount = 0;
-  for (const sel of selectors) {
-    const nodes = Array.from(document.querySelectorAll(sel));
-    if (nodes.length > 0) {
+  for (const q of S.response_containers) {{
+    const nodes = Array.from(document.querySelectorAll(q));
+    if (nodes.length > 0) {{
       responseCount = nodes.length;
       const last = nodes[nodes.length - 1];
       lastReply = (last.innerText || last.textContent || "").trim();
       break;
-    }
-  }
+    }}
+  }}
 
-  // Rate-limit detection
+  let userCount = 0;
+  for (const q of S.user_queries) {{
+    const nodes = Array.from(document.querySelectorAll(q));
+    if (nodes.length > 0) {{
+      userCount = nodes.length;
+      break;
+    }}
+  }}
+
+  let thinkingTextLen = 0;
+  for (const q of S.thinking_indicators) {{
+    const nodes = Array.from(document.querySelectorAll(q));
+    for (const n of nodes) {{
+      thinkingTextLen += ((n.innerText || n.textContent || "").trim().length);
+    }}
+  }}
+
+  const editorText = inputEl ? ((inputEl.innerText || inputEl.textContent || "").replace(/\\u200b/g, "").trim()) : "";
+  const editorTextLen = editorText.length;
+  const sendEnabled = Boolean(sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true");
+
   const rateLimited =
     lowerBody.includes("you've reached your limit") ||
     lowerBody.includes("reached your usage limit") ||
     lowerBody.includes("too many requests") ||
     lowerBody.includes("已达到使用上限");
 
-  return {
+  const convMatch = url.match(/\\/app\\/([a-zA-Z0-9_-]{{8,}})/);
+
+  return {{
     readyState,
     url,
+    conversationId: convMatch ? convMatch[1] : "",
     needsLogin,
     hasCaptcha,
     hasInput: Boolean(inputEl),
+    editorTextLen,
     hasSendBtn: Boolean(sendBtn),
+    sendEnabled,
     isGenerating: Boolean(stopBtn),
     activeApprovalCard,
     rateLimited,
     responseCount,
+    userCount,
+    thinkingTextLen,
     lastReply,
+  }};
+}})()
+"""
+
+
+_PROBE_JS = _build_probe_js(DEFAULT_SELECTORS)
+
+
+def capture_dom_diagnostics(
+    cdp: Any,
+    *,
+    task_id: str,
+    stage: str,
+    diag_dir: Path | None = None,
+    extra: dict[str, Any] | None = None,
+) -> str:
+    """Capture a lightweight, secret-free DOM diagnostic JSON snapshot for post-mortem debugging."""
+    if diag_dir is None:
+        return ""
+    diag_js = r"""
+(() => {
+  const editor = document.querySelector("div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true'], div[role='textbox'][contenteditable='true']");
+  const btns = Array.from(document.querySelectorAll("button"))
+    .filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
+    .map(b => ({
+      text: (b.innerText || "").trim().slice(0, 60),
+      aria: (b.getAttribute("aria-label") || "").trim().slice(0, 60),
+      disabled: Boolean(b.disabled || b.getAttribute("aria-disabled") === "true")
+    }))
+    .filter(x => x.text || x.aria)
+    .slice(0, 20);
+  const cards = Array.from(document.querySelectorAll("remy-confirmation-card-v2, [data-test-id*='confirm'], [role='dialog']"))
+    .map(e => (e.innerText || "").trim().slice(0, 200))
+    .filter(Boolean)
+    .slice(0, 5);
+  return {
+    url: location.href,
+    readyState: document.readyState,
+    editor_preview: editor ? (editor.innerText || "").trim().slice(0, 240) : "NO_EDITOR",
+    editor_len: editor ? (editor.innerText || "").trim().length : -1,
+    visible_buttons: btns,
+    dialogs_or_cards: cards
   };
 })()
 """
+    snap: dict[str, Any] = {
+        "task_id": task_id,
+        "stage": stage,
+        "captured_at": time.time(),
+    }
+    if extra:
+        snap.update(extra)
+    try:
+        dom_info = cdp.eval_js(diag_js, await_promise=False, timeout=5.0)
+        if isinstance(dom_info, dict):
+            snap["dom"] = dom_info
+    except Exception as exc:
+        snap["dom_error"] = str(exc)
+
+    try:
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        safe_tid = re.sub(r"[^a-zA-Z0-9_-]", "_", task_id or "unknown")
+        safe_stage = re.sub(r"[^a-zA-Z0-9_-]", "_", stage or "diag")
+        out_path = diag_dir / f"{safe_tid}_{safe_stage}.json"
+        out_path.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
+        return str(out_path)
+    except Exception:
+        return ""
 
 
 def _select_model_candidates_js(candidates: list[str]) -> str:
@@ -589,8 +796,14 @@ def validate_attach_files(
     return validated
 
 
-def open_or_reuse_gemini_tab(port: int, authuser: int | None = None, *, new_chat: bool = True) -> dict[str, Any]:
-    """Open or reuse a Gemini tab on the specified CDP port without touching other user tabs."""
+def open_or_reuse_gemini_tab(
+    port: int,
+    authuser: int | None = None,
+    *,
+    new_chat: bool = True,
+    browser_mode: str = "managed_profile",
+) -> dict[str, Any]:
+    """Open or reuse a Gemini tab on the specified CDP port without leaking blank /app tabs."""
     target_url = gemini_app_url(authuser)
     slot_prefix = f"/u/{int(authuser)}/" if (authuser is not None and int(authuser) >= 0) else "/app"
     targets = _http_get_json(f"http://127.0.0.1:{int(port)}/json/list", timeout=4.0)
@@ -603,16 +816,40 @@ def open_or_reuse_gemini_tab(port: int, authuser: int | None = None, *, new_chat
                 if t.get("webSocketDebuggerUrl"):
                     return t
 
-    # Reuse an idle fresh /app tab if available, otherwise open a new tab
+    # Exact URL match first
     for t in targets:
         u = str(t.get("url", "")).rstrip("/")
         if t.get("type") == "page" and u == target_url.rstrip("/") and t.get("webSocketDebuggerUrl"):
             return t
 
+    # For dedicated managed_profile browsers, Google often redirects /u/1/app -> /u/0/app or /app;
+    # reuse any blank Gemini home tab instead of leaking endless blank tabs.
+    if browser_mode == "managed_profile":
+        for t in targets:
+            u = str(t.get("url", ""))
+            if t.get("type") == "page" and is_blank_gemini_home(u) and t.get("webSocketDebuggerUrl"):
+                return t
+
     enc = urllib.parse.quote(target_url, safe=":/?&=%")
     created = _http_put_json(f"http://127.0.0.1:{int(port)}/json/new?{enc}", timeout=5.0)
     if not isinstance(created, dict) or not created.get("webSocketDebuggerUrl"):
         raise RuntimeError(f"无法在 CDP:{port} 创建 Gemini 标签页")
+    return created
+
+
+def open_or_attach_conversation_tab(port: int, conversation_url: str) -> dict[str, Any]:
+    """Attach to an existing Gemini conversation tab matching conversation_url, or open it for zero-quota harvest."""
+    target_id = extract_conversation_id(conversation_url)
+    targets = _http_get_json(f"http://127.0.0.1:{int(port)}/json/list", timeout=4.0)
+    if isinstance(targets, list) and target_id:
+        for t in targets:
+            u = str(t.get("url", ""))
+            if t.get("type") == "page" and target_id in u and t.get("webSocketDebuggerUrl"):
+                return t
+    enc = urllib.parse.quote(conversation_url, safe=":/?&=%")
+    created = _http_put_json(f"http://127.0.0.1:{int(port)}/json/new?{enc}", timeout=5.0)
+    if not isinstance(created, dict) or not created.get("webSocketDebuggerUrl"):
+        raise RuntimeError(f"无法在 CDP:{port} 打开会话页进行拾取: {conversation_url}")
     return created
 
 
@@ -657,22 +894,228 @@ def probe_account_readiness(
     }
 
 
+def _focus_and_clear_editor(cdp: Any, selectors: dict[str, list[str]]) -> dict[str, Any] | None:
+    s_json = json.dumps(selectors["prompt_input"], ensure_ascii=False)
+    js = f"""
+(() => {{
+  const sels = {s_json};
+  let el = null;
+  for (const q of sels) {{
+    const cand = Array.from(document.querySelectorAll(q)).find(n => {{
+      const r = n.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }});
+    if (cand) {{ el = cand; break; }}
+  }}
+  if (!el) return null;
+  el.focus();
+  if ((el.innerText || "").trim().length > 0) {{
+    try {{
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand("delete", false);
+    }} catch (_e) {{}}
+    if ((el.innerText || "").trim().length > 0) {{
+      while (el.firstChild) el.removeChild(el.firstChild);
+    }}
+    el.dispatchEvent(new InputEvent("input", {{ bubbles: true, inputType: "deleteContentBackward" }}));
+  }}
+  const r = el.getBoundingClientRect();
+  return {{ x: r.left + Math.min(40, r.width / 2), y: r.top + r.height / 2 }};
+}})()
+"""
+    pt = cdp.eval_js(js, await_promise=False, timeout=5.0)
+    return pt if isinstance(pt, dict) else None
+
+
+def _find_mention_option(cdp: Any, selectors: dict[str, list[str]], mention_app: str) -> dict[str, Any] | None:
+    s_json = json.dumps(selectors["mention_options"], ensure_ascii=False)
+    m_json = json.dumps(mention_app.strip().lstrip("@").lower(), ensure_ascii=False)
+    js = f"""
+(() => {{
+  const sels = {s_json};
+  const needle = {m_json};
+  for (const q of sels) {{
+    const opts = Array.from(document.querySelectorAll(q));
+    for (const o of opts) {{
+      const r = o.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const txt = (o.innerText || o.textContent || "").trim().toLowerCase();
+      if (txt && txt.includes(needle)) {{
+        return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, text: txt.slice(0, 80) }};
+      }}
+    }}
+  }}
+  return null;
+}})()
+"""
+    pt = cdp.eval_js(js, await_promise=False, timeout=4.0)
+    return pt if isinstance(pt, dict) else None
+
+
+def _find_send_button_point(cdp: Any, selectors: dict[str, list[str]]) -> dict[str, Any] | None:
+    s_json = json.dumps(selectors["send_button"], ensure_ascii=False)
+    js = f"""
+(() => {{
+  const sels = {s_json};
+  for (const q of sels) {{
+    const btns = Array.from(document.querySelectorAll(q));
+    for (const b of btns) {{
+      const r = b.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const cs = getComputedStyle(b);
+      if (cs.display === "none" || cs.visibility === "hidden") continue;
+      const disabled = Boolean(b.disabled || b.getAttribute("aria-disabled") === "true");
+      return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, disabled }};
+    }}
+  }}
+  return null;
+}})()
+"""
+    pt = cdp.eval_js(js, await_promise=False, timeout=4.0)
+    return pt if isinstance(pt, dict) else None
+
+
+def _insert_mention_and_prompt(
+    cdp: Any,
+    *,
+    selectors: dict[str, list[str]],
+    mention_app: str,
+    prompt: str,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bool, bool, str]:
+    """Two-stage insertion: select @App mention chip first, then insert prompt body.
+
+    Returns: (ok, mention_chip_confirmed, error_msg)
+    """
+    input_pt = _focus_and_clear_editor(cdp, selectors)
+    if not input_pt:
+        return False, False, "无法定位 Gemini 输入框"
+
+    cdp.mouse_click(float(input_pt["x"]), float(input_pt["y"]))
+    sleep_fn(0.15)
+
+    mention_clean = (mention_app or "").strip().lstrip("@")
+    chip_confirmed = False
+    if mention_clean:
+        cdp.insert_text(f"@{mention_clean}")
+        opt_deadline = time.time() + 3.5
+        while time.time() < opt_deadline:
+            opt_pt = _find_mention_option(cdp, selectors, mention_clean)
+            if opt_pt:
+                cdp.mouse_click(float(opt_pt["x"]), float(opt_pt["y"]))
+                sleep_fn(0.35)
+                chip_confirmed = True
+                break
+            sleep_fn(0.25)
+        if not chip_confirmed:
+            # Ensure editor stays focused and separate mention text from body
+            cdp.insert_text(" ")
+            sleep_fn(0.15)
+        else:
+            # Verify chip/text exists and append leading space before body
+            cdp.insert_text(" ")
+            sleep_fn(0.1)
+
+    body = prompt.lstrip()
+    if mention_clean and body.lower().startswith(f"@{mention_clean.lower()}"):
+        body = body[len(mention_clean) + 1:].lstrip()
+    if body:
+        cdp.insert_text(body)
+    sleep_fn(0.35)
+    return True, chip_confirmed, ""
+
+
+def _submit_with_verification(
+    cdp: Any,
+    *,
+    selectors: dict[str, list[str]],
+    probe_js: str,
+    baseline_responses: int,
+    baseline_users: int,
+    had_conv_id: bool,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    send_ready_timeout: float = 20.0,
+) -> tuple[bool, dict[str, Any]]:
+    """Wait for Send button readiness and run up to 3 Click/Enter attempts with 4-way submission verification."""
+    # 1. Wait for send button to become enabled (e.g., while attachments finish uploading)
+    ready_deadline = time.time() + max(1.0, float(send_ready_timeout))
+    while time.time() < ready_deadline:
+        pt = _find_send_button_point(cdp, selectors)
+        if pt and not pt.get("disabled"):
+            break
+        sleep_fn(0.3)
+
+    def _is_submitted() -> tuple[bool, dict[str, Any]]:
+        st = cdp.eval_js(probe_js, await_promise=False, timeout=6.0) or {}
+        if int(st.get("editorTextLen", 1) or 0) == 0:
+            return True, st
+        if st.get("isGenerating") or st.get("activeApprovalCard"):
+            return True, st
+        if int(st.get("responseCount", 0) or 0) > baseline_responses:
+            return True, st
+        if int(st.get("userCount", 0) or 0) > baseline_users:
+            return True, st
+        if not had_conv_id and bool(st.get("conversationId") or extract_conversation_id(str(st.get("url", "")))):
+            return True, st
+        return False, st
+
+    last_st: dict[str, Any] = {}
+    for _ in range(3):
+        pt = _find_send_button_point(cdp, selectors)
+        if pt and not pt.get("disabled"):
+            cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+            sleep_fn(0.95)
+            ok_sub, last_st = _is_submitted()
+            if ok_sub:
+                return True, last_st
+
+        # Fallback: focus editor and press Enter
+        cdp.eval_js(
+            "(() => { const el = document.querySelector(\"div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true']\"); if (el) el.focus(); })()",
+            await_promise=False,
+            timeout=3.0,
+        )
+        cdp.press_key("Enter", "Enter", 13)
+        sleep_fn(0.95)
+        ok_sub, last_st = _is_submitted()
+        if ok_sub:
+            return True, last_st
+
+    return False, last_st
+
+
 def run_gemini_web_turn(
     *,
     ws_url: str,
     prompt: str,
     nonce: str,
+    mention_app: str = "",
     model_candidates: list[str] | None = None,
     attach_files: list[Path] | None = None,
     timeout_sec: float = 240.0,
+    idle_timeout_sec: float = 90.0,
+    early_check_sec: float = 25.0,
     human_grace_sec: float = 120.0,
     poll_external_done: Callable[[], dict[str, Any] | None] | None = None,
+    poll_gateway_progress: Callable[[], tuple[float, int, bool]] | None = None,
+    on_conversation_url: Callable[[str], None] | None = None,
     on_awaiting_human: Callable[[str, str, str], None] | None = None,
     on_human_resolved: Callable[[], None] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
+    diag_dir: Path | None = None,
+    task_id: str = "",
+    cdp_factory: Callable[[str], Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Execute one full Gemini Web turn via CDP with approval grace-wait & nonce extraction."""
-    cdp = CdpClient(ws_url, timeout=10.0)
+    """Execute one resilient Gemini Web turn via CDP (two-stage mention, 4-way submit verify, dual timeout & diagnostics)."""
+    selectors = load_selectors()
+    probe_js = _build_probe_js(selectors)
+    cdp = cdp_factory(ws_url) if cdp_factory is not None else CdpClient(ws_url, timeout=10.0)
+    reported_conv_url = ""
     try:
         cdp.send("Page.enable", timeout=5.0)
         cdp.send("Runtime.enable", timeout=5.0)
@@ -686,17 +1129,19 @@ def run_gemini_web_turn(
         probe: dict[str, Any] = {}
         init_deadline = time.time() + 60.0
         while time.time() < init_deadline:
-            probe = cdp.eval_js(_PROBE_JS, await_promise=False, timeout=8.0) or {}
+            probe = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or {}
             if probe.get("needsLogin") or probe.get("hasCaptcha"):
                 kind = "captcha" if probe.get("hasCaptcha") else "login"
                 if on_awaiting_human:
                     on_awaiting_human(kind, "Gemini Web 需要登录或完成人机验证", str(probe.get("url", "")))
+                diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage=f"init_{kind}", diag_dir=diag_dir)
                 return {
                     "status": "needs_human",
                     "exit_code": 4,
                     "error": f"Gemini Web 需要人工处理 ({kind})",
                     "reply": "",
                     "resolved_model": "",
+                    "diag_path": diag_p,
                 }
             if probe.get("hasInput") and probe.get("readyState") in ("interactive", "complete"):
                 ready_hits += 1
@@ -704,14 +1149,16 @@ def run_gemini_web_turn(
                     break
             else:
                 ready_hits = 0
-            time.sleep(0.4)
+            sleep_fn(0.4)
         else:
+            diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage="init_timeout", diag_dir=diag_dir)
             return {
                 "status": "failed",
                 "exit_code": 1,
                 "error": "等待 Gemini Web 输入框就绪超时 (60s)",
                 "reply": "",
                 "resolved_model": "",
+                "diag_path": diag_p,
             }
 
         # 2. Multi-candidate model selection (filtering disabled/upsell options)
@@ -725,7 +1172,7 @@ def run_gemini_web_turn(
                     if not cand_l:
                         continue
                     cdp.mouse_click(float(pt["x"]), float(pt["y"]))
-                    time.sleep(0.5)
+                    sleep_fn(0.5)
                     opts = cdp.eval_js(_list_model_options_js(), await_promise=False, timeout=5.0) or []
                     matched = next(
                         (o for o in opts if not o.get("disabled") and cand_l in str(o.get("text", "")).lower()),
@@ -733,12 +1180,11 @@ def run_gemini_web_turn(
                     )
                     if matched:
                         cdp.mouse_click(float(matched["x"]), float(matched["y"]))
-                        time.sleep(0.4)
+                        sleep_fn(0.4)
                         resolved_model = str(matched.get("text", cand))
                         break
-                    # Close menu cleanly before trying next candidate
                     cdp.press_key("Escape", "Escape", 27)
-                    time.sleep(0.25)
+                    sleep_fn(0.25)
 
         # 3. Native file/image attachments via CDP DOM.setFileInputFiles
         if attach_files:
@@ -751,7 +1197,6 @@ def run_gemini_web_turn(
             if node_id:
                 cdp.send("DOM.setFileInputFiles", {"nodeId": node_id, "files": file_paths}, timeout=10.0)
             else:
-                # Fallback: intercept file chooser and click upload button
                 cdp.send("Page.setInterceptFileChooserDialog", {"enabled": True}, timeout=5.0)
                 upload_pt = cdp.eval_js(
                     "(() => { const b = document.querySelector(\"button[aria-label*='Upload'], button[aria-label*='上传'], button[aria-label*='Add file']\"); if (!b) return null; const r = b.getBoundingClientRect(); return {x: r.left+r.width/2, y: r.top+r.height/2}; })()",
@@ -768,10 +1213,9 @@ def run_gemini_web_turn(
                             if backend_id:
                                 cdp.send("DOM.setFileInputFiles", {"backendNodeId": backend_id, "files": file_paths}, timeout=10.0)
                             break
-                        time.sleep(0.2)
+                        sleep_fn(0.2)
                 cdp.send("Page.setInterceptFileChooserDialog", {"enabled": False}, timeout=5.0)
 
-            # Wait for preview chips / image decoding (`img.complete && naturalWidth > 0`)
             att_deadline = time.time() + 25.0
             while time.time() < att_deadline:
                 ok_img = cdp.eval_js(
@@ -789,55 +1233,170 @@ def run_gemini_web_turn(
                 )
                 if ok_img:
                     break
-                time.sleep(0.4)
+                sleep_fn(0.4)
 
-        # 4. Focus input box, insert prompt, and submit
+        # 4. Two-stage @Mention chip insertion + 4-way verified submission with 3 retries
         baseline_count = int(probe.get("responseCount", 0) or 0)
-        input_pt = cdp.eval_js(
-            "(() => { const el = document.querySelector(\"rich-textarea .ql-editor, rich-textarea [contenteditable='true'], div[contenteditable='true'][role='textbox']\"); if (!el) return null; el.focus(); const r = el.getBoundingClientRect(); return {x: r.left+Math.min(40, r.width/2), y: r.top+r.height/2}; })()",
-            await_promise=False,
-            timeout=5.0,
-        )
-        if not input_pt:
-            return {"status": "failed", "exit_code": 1, "error": "无法定位 Gemini 输入框", "reply": "", "resolved_model": resolved_model}
-        cdp.mouse_click(float(input_pt["x"]), float(input_pt["y"]))
-        cdp.insert_text(prompt)
-        time.sleep(0.3)
+        baseline_users = int(probe.get("userCount", 0) or 0)
+        had_conv_id = bool(probe.get("conversationId") or extract_conversation_id(str(probe.get("url", ""))))
 
-        send_pt = cdp.eval_js(
-            "(() => { const b = document.querySelector(\"button.send-button, button[aria-label*='Send'], button[aria-label*='发送']\"); if (!b || b.disabled) return null; const r = b.getBoundingClientRect(); return {x: r.left+r.width/2, y: r.top+r.height/2}; })()",
-            await_promise=False,
-            timeout=5.0,
+        ok_ins, chip_confirmed, ins_err = _insert_mention_and_prompt(
+            cdp,
+            selectors=selectors,
+            mention_app=mention_app,
+            prompt=prompt,
+            sleep_fn=sleep_fn,
         )
-        if send_pt:
-            cdp.mouse_click(float(send_pt["x"]), float(send_pt["y"]))
-        else:
-            cdp.press_key("Enter", "Enter", 13)
+        if not ok_ins:
+            diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage="insert_failed", diag_dir=diag_dir)
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "insert_failed",
+                "error": ins_err,
+                "reply": "",
+                "resolved_model": resolved_model,
+                "diag_path": diag_p,
+            }
 
-        # 5. Watchdog loop: monitor external MCP closure, nonce delimiters, approval cards, and rate limits
-        deadline = time.time() + max(15.0, float(timeout_sec))
+        submitted, sub_st = _submit_with_verification(
+            cdp,
+            selectors=selectors,
+            probe_js=probe_js,
+            baseline_responses=baseline_count,
+            baseline_users=baseline_users,
+            had_conv_id=had_conv_id,
+            sleep_fn=sleep_fn,
+        )
+        if not submitted:
+            diag_p = capture_dom_diagnostics(
+                cdp,
+                task_id=task_id,
+                stage="send_not_submitted",
+                diag_dir=diag_dir,
+                extra={"mention_app": mention_app, "mention_chip_confirmed": chip_confirmed},
+            )
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "send_not_submitted",
+                "error": "已填入提示词并重试 3 轮发送，但输入框仍未清空且未进入生成态（已保存现场诊断快照，未浪费等待时间）。",
+                "reply": "",
+                "resolved_model": resolved_model,
+                "diag_path": diag_p,
+            }
+
+        # Record conversation URL immediately if already navigated
+        cur_u = str(sub_st.get("url", "") or "")
+        if extract_conversation_id(cur_u):
+            reported_conv_url = cur_u
+            if on_conversation_url:
+                on_conversation_url(reported_conv_url)
+
+        # 5. Dual-source, dual-timeout Watchdog (DOM + MCP gateway progress)
+        start_ts = time.time()
+        deadline = start_ts + max(15.0, float(timeout_sec))
+        effective_idle = max(20.0, float(idle_timeout_sec))
         human_wait_started: float | None = None
-        last_hb = time.time()
+        last_hb = start_ts
+        last_progress_at = start_ts
+        last_dom_sig: tuple[Any, ...] = (0, 0, baseline_count, False)
+        last_gw_sig: tuple[Any, ...] = (0.0, 0, False)
+        last_gw_poll = 0.0
+        early_checked = False
         last_reply = ""
         stable_ticks = 0
+        pending_first_st: dict[str, Any] | None = sub_st if isinstance(sub_st, dict) and sub_st else None
 
         while time.time() < deadline:
+            now = time.time()
             if poll_external_done:
                 ext_task = poll_external_done()
                 if ext_task:
+                    ext_status = str(ext_task.get("status", "completed"))
+                    ext_summary = str(ext_task.get("summary", "") or "")
+                    web_full = last_reply
+                    # If Gemini called win_report_task_done BEFORE finishing its rich web reply
+                    # (leaving report_path with only a short summary), briefly wait for the web
+                    # response to settle so the full Markdown report is captured too.
+                    need_web_enrich = False
+                    if ext_status == "completed":
+                        rp_str = str(ext_task.get("report_path", "") or "")
+                        existing_len = len(ext_summary)
+                        if rp_str:
+                            try:
+                                rp_p = Path(rp_str)
+                                if rp_p.is_file():
+                                    existing_len = len(rp_p.read_text(encoding="utf-8", errors="replace").strip())
+                            except Exception:
+                                pass
+                        if existing_len < 600 or existing_len <= len(ext_summary) + 120:
+                            need_web_enrich = True
+
+                    if need_web_enrich:
+                        enrich_deadline = time.time() + 30.0
+                        enrich_stable = 0
+                        best_web = web_full
+                        while time.time() < enrich_deadline:
+                            est = cdp.eval_js(probe_js, await_promise=False, timeout=6.0) or {}
+                            e_url = str(est.get("url", "") or "")
+                            if not reported_conv_url and extract_conversation_id(e_url):
+                                reported_conv_url = e_url
+                                if on_conversation_url:
+                                    on_conversation_url(reported_conv_url)
+                            e_rep = str(est.get("lastReply", "") or "")
+                            e_gen = bool(est.get("isGenerating"))
+                            if e_rep and len(e_rep) >= len(best_web):
+                                if e_rep == best_web and not e_gen:
+                                    enrich_stable += 1
+                                    if enrich_stable >= 2:
+                                        break
+                                else:
+                                    best_web = e_rep
+                                    enrich_stable = 0
+                            elif not e_gen:
+                                enrich_stable += 1
+                                if enrich_stable >= 2:
+                                    break
+                            sleep_fn(1.0)
+                        web_full = best_web
+
                     return {
-                        "status": ext_task.get("status", "completed"),
+                        "status": ext_status,
                         "exit_code": int(ext_task.get("exit_code", 0)),
-                        "reply": ext_task.get("summary", ""),
+                        "reply": ext_summary,
+                        "raw_reply": web_full,
                         "external_closed": True,
+                        "external_task": ext_task,
                         "resolved_model": resolved_model,
+                        "conversation_url": reported_conv_url,
                     }
 
-            if on_heartbeat and (time.time() - last_hb) >= 5.0:
+            if on_heartbeat and (now - last_hb) >= 5.0:
                 on_heartbeat()
-                last_hb = time.time()
+                last_hb = now
 
-            st = cdp.eval_js(_PROBE_JS, await_promise=False, timeout=8.0) or {}
+            if poll_gateway_progress and (now - last_gw_poll) >= 2.5:
+                last_gw_poll = now
+                try:
+                    gw_sig = poll_gateway_progress()
+                    if gw_sig != last_gw_sig:
+                        last_gw_sig = gw_sig
+                        last_progress_at = now
+                except Exception:
+                    pass
+
+            if pending_first_st is not None:
+                st = pending_first_st
+                pending_first_st = None
+            else:
+                st = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or {}
+            st_url = str(st.get("url", "") or "")
+            if not reported_conv_url and extract_conversation_id(st_url):
+                reported_conv_url = st_url
+                if on_conversation_url:
+                    on_conversation_url(reported_conv_url)
+
             if st.get("rateLimited"):
                 return {
                     "status": "rate_limited",
@@ -846,50 +1405,85 @@ def run_gemini_web_turn(
                     "error": "Gemini Web 返回使用限流提示，已记录全局模型冷却。",
                     "reply": str(st.get("lastReply", "")),
                     "resolved_model": resolved_model,
+                    "conversation_url": reported_conv_url,
                 }
 
             if st.get("activeApprovalCard") or st.get("needsLogin") or st.get("hasCaptcha"):
                 kind = "approval" if st.get("activeApprovalCard") else ("captcha" if st.get("hasCaptcha") else "login")
+                last_progress_at = now  # do not trigger idle timeout while waiting on human grace period
                 if human_wait_started is None:
-                    human_wait_started = time.time()
+                    human_wait_started = now
                     if on_awaiting_human:
                         msg = (
                             "Gemini Web 弹出 Allow/Deny 审批卡片，请在浏览器点击确认"
                             if kind == "approval"
                             else f"Gemini Web 需要人工处理 ({kind})"
                         )
-                        on_awaiting_human(kind, msg, str(st.get("url", "")))
-                if (time.time() - human_wait_started) >= human_grace_sec:
+                        on_awaiting_human(kind, msg, st_url)
+                if (now - human_wait_started) >= human_grace_sec:
+                    diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage=f"human_{kind}_timeout", diag_dir=diag_dir)
                     return {
                         "status": "needs_human",
                         "exit_code": 4,
                         "error": f"等待人工确认 ({kind}) 超过宽限期 {int(human_grace_sec)}s",
                         "reply": str(st.get("lastReply", "")),
                         "resolved_model": resolved_model,
+                        "conversation_url": reported_conv_url,
+                        "diag_path": diag_p,
                     }
-                time.sleep(1.0)
+                sleep_fn(1.0)
                 continue
             elif human_wait_started is not None:
                 human_wait_started = None
+                last_progress_at = now
                 if on_human_resolved:
                     on_human_resolved()
 
             cur_reply = str(st.get("lastReply", "") or "")
-            has_new_reply = int(st.get("responseCount", 0) or 0) > baseline_count or (cur_reply and cur_reply != last_reply)
+            resp_cnt = int(st.get("responseCount", 0) or 0)
+            think_len = int(st.get("thinkingTextLen", 0) or 0)
+            is_gen = bool(st.get("isGenerating"))
+            dom_sig = (len(cur_reply), think_len, resp_cnt, is_gen)
+            if dom_sig != last_dom_sig:
+                last_dom_sig = dom_sig
+                last_progress_at = now
+
+            # Early 25s self-check if neither MCP nor DOM showed any sign of life
+            if (
+                not early_checked
+                and early_check_sec > 0
+                and (now - start_ts) >= early_check_sec
+                and not is_gen
+                and resp_cnt <= baseline_count
+                and think_len == 0
+                and not last_gw_sig[2]
+            ):
+                early_checked = True
+                if int(st.get("editorTextLen", 0) or 0) > 0:
+                    # Residual prompt still in editor — attempt one automatic nudge
+                    pt = _find_send_button_point(cdp, selectors)
+                    if pt and not pt.get("disabled"):
+                        cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+                        last_progress_at = now
+                        sleep_fn(1.0)
+                        continue
+
+            has_new_reply = resp_cnt > baseline_count or (cur_reply and cur_reply != last_reply)
 
             # Check HTML-safe nonce sentinel
             if cur_reply:
                 extracted = extract_nonce_result(cur_reply, nonce)
-                if extracted is not None and not st.get("isGenerating"):
+                if extracted is not None and not is_gen:
                     return {
                         "status": "completed",
                         "exit_code": 0,
                         "reply": extracted,
                         "raw_reply": cur_reply,
                         "resolved_model": resolved_model,
+                        "conversation_url": reported_conv_url,
                     }
 
-            if has_new_reply and not st.get("isGenerating") and cur_reply:
+            if has_new_reply and not is_gen and cur_reply:
                 if cur_reply == last_reply:
                     stable_ticks += 1
                     if stable_ticks >= 4:
@@ -899,19 +1493,131 @@ def run_gemini_web_turn(
                             "reply": cur_reply,
                             "raw_reply": cur_reply,
                             "resolved_model": resolved_model,
+                            "conversation_url": reported_conv_url,
                         }
                 else:
                     last_reply = cur_reply
                     stable_ticks = 0
 
-            time.sleep(1.0)
+            # Dual-source idle timeout check (only when neither DOM nor MCP gateway made progress)
+            idle_elapsed = now - last_progress_at
+            if idle_elapsed >= effective_idle and not is_gen:
+                diag_p = capture_dom_diagnostics(
+                    cdp,
+                    task_id=task_id,
+                    stage="idle_timeout",
+                    diag_dir=diag_dir,
+                    extra={
+                        "elapsed_sec": round(now - start_ts, 1),
+                        "idle_sec": round(idle_elapsed, 1),
+                        "mcp_started": bool(last_gw_sig[2]),
+                        "mcp_tool_calls": int(last_gw_sig[1]),
+                        "conversation_url": reported_conv_url,
+                    },
+                )
+                hint = f" 可执行 `wincontrol harvest {task_id}` 零额度拾取结果。" if reported_conv_url and task_id else ""
+                return {
+                    "status": "failed",
+                    "exit_code": 1,
+                    "error_code": "idle_timeout",
+                    "error": f"等待 Gemini Web 无进展超时（已运行 {int(now - start_ts)}s，连续 {int(idle_elapsed)}s 无 DOM/MCP 进展）。{hint}",
+                    "reply": last_reply,
+                    "resolved_model": resolved_model,
+                    "conversation_url": reported_conv_url,
+                    "diag_path": diag_p,
+                }
 
+            sleep_fn(1.0)
+
+        diag_p = capture_dom_diagnostics(
+            cdp,
+            task_id=task_id,
+            stage="hard_timeout",
+            diag_dir=diag_dir,
+            extra={"elapsed_sec": round(time.time() - start_ts, 1), "conversation_url": reported_conv_url},
+        )
+        hint = f" 可执行 `wincontrol harvest {task_id}` 零额度拾取结果。" if reported_conv_url and task_id else ""
         return {
             "status": "failed",
             "exit_code": 1,
-            "error": f"等待 Gemini Web 响应超时 ({int(timeout_sec)}s)",
+            "error_code": "hard_timeout",
+            "error": f"等待 Gemini Web 响应超过硬上限 ({int(timeout_sec)}s)。{hint}",
             "reply": last_reply,
             "resolved_model": resolved_model,
+            "conversation_url": reported_conv_url,
+            "diag_path": diag_p,
+        }
+    finally:
+        cdp.close()
+
+
+def harvest_gemini_conversation(
+    *,
+    ws_url: str,
+    nonce: str = "",
+    wait_finish_sec: float = 60.0,
+    cdp_factory: Callable[[str], Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Zero-quota harvest: read the latest reply from an existing Gemini conversation tab without sending a new prompt."""
+    selectors = load_selectors()
+    probe_js = _build_probe_js(selectors)
+    cdp = cdp_factory(ws_url) if cdp_factory is not None else CdpClient(ws_url, timeout=10.0)
+    try:
+        cdp.send("Page.enable", timeout=5.0)
+        cdp.send("Runtime.enable", timeout=5.0)
+
+        deadline = time.time() + max(5.0, float(wait_finish_sec))
+        last_reply = ""
+        stable_ticks = 0
+        final_url = ""
+        while time.time() < deadline:
+            st = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or {}
+            final_url = str(st.get("url", "") or final_url)
+            if st.get("needsLogin") or st.get("hasCaptcha"):
+                return {
+                    "ok": False,
+                    "status": "needs_human",
+                    "exit_code": 4,
+                    "error": "拾取会话页需要人工登录或验证",
+                    "conversation_url": final_url,
+                }
+            cur_reply = str(st.get("lastReply", "") or "")
+            is_gen = bool(st.get("isGenerating"))
+            if cur_reply and not is_gen:
+                if cur_reply == last_reply:
+                    stable_ticks += 1
+                    if stable_ticks >= 2:
+                        extracted = extract_nonce_result(cur_reply, nonce) if nonce else None
+                        return {
+                            "ok": True,
+                            "status": "completed",
+                            "exit_code": 0,
+                            "reply": extracted if extracted is not None else cur_reply,
+                            "raw_reply": cur_reply,
+                            "conversation_url": final_url,
+                        }
+                else:
+                    last_reply = cur_reply
+                    stable_ticks = 0
+            sleep_fn(1.0)
+
+        if last_reply:
+            extracted = extract_nonce_result(last_reply, nonce) if nonce else None
+            return {
+                "ok": True,
+                "status": "completed",
+                "exit_code": 0,
+                "reply": extracted if extracted is not None else last_reply,
+                "raw_reply": last_reply,
+                "conversation_url": final_url,
+            }
+        return {
+            "ok": False,
+            "status": "failed",
+            "exit_code": 1,
+            "error": "未在目标会话页读到有效助手回复（可能页面尚未加载完或未产生回复）。",
+            "conversation_url": final_url,
         }
     finally:
         cdp.close()

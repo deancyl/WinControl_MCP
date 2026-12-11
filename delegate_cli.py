@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.0 — Universal Host-Agent Delegate CLI & Rule Installer.
+"""WinControl_MCP v0.3.2 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
 
 Gives Antigravity, Codex, Claude Code, Cursor, and any terminal/scripted agent a
 0-token-wait delegation workflow powered by Gemini Web (Mode 2A: Live MCP Duplex,
@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -20,10 +22,16 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+APP_VERSION = "0.3.3"
+SKILL_NAME = "wincontrol"
+SKILL_VERSION = "0.3.3"
+SKILL_MANAGED_BY = "wincontrol-mcp"
+
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("WINCONTROL_CONFIG", str(BASE_DIR / "config.json")))
 CHECKPOINT_DIR = BASE_DIR / ".checkpoints"
 RUNTIME_DIR = BASE_DIR / ".runtime"
+HOST_VERIFY_PATH = RUNTIME_DIR / "host_verify.json"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 import bundle_fallback
@@ -112,6 +120,9 @@ class GatewayClient:
     def list_tasks(self) -> tuple[bool, Any]:
         return self._req("GET", "/_internal/delegate/tasks", timeout=6.0)
 
+    def list_clients(self) -> tuple[bool, Any]:
+        return self._req("GET", "/_internal/clients", timeout=3.0)
+
     def wait_once(self, task_id: str, timeout_sec: float = 20.0) -> tuple[bool, Any]:
         return self._req("POST", "/_internal/delegate/wait", {"task_id": task_id, "timeout_sec": timeout_sec}, timeout=timeout_sec + 5.0)
 
@@ -131,7 +142,7 @@ def check_tunnel_online(cfg: dict[str, Any]) -> tuple[bool, str]:
         req = urllib.request.Request(
             f"{pub}/health",
             method="GET",
-            headers={"User-Agent": "WinControl-Doctor/0.3.0", "Accept": "application/json"},
+            headers={"User-Agent": f"WinControl-Doctor/{APP_VERSION}", "Accept": "application/json"},
         )
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             if resp.status == 200:
@@ -291,7 +302,8 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
 
         port = int(acc.get("cdp_port", 9222) or 9222)
         authuser = acc.get("authuser")
-        tab = cdp_driver.open_or_reuse_gemini_tab(port, authuser, new_chat=True)
+        bmode = str(acc.get("browser_mode", "managed_profile") or "managed_profile")
+        tab = cdp_driver.open_or_reuse_gemini_tab(port, authuser, new_chat=True, browser_mode=bmode)
         ws_url = str(tab["webSocketDebuggerUrl"])
 
         # Validate user attachments
@@ -306,14 +318,15 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         nonce = uuid.uuid4().hex[:10]
         start_tag, end_tag = cdp_driver.result_delimiters(nonce)
         model_cands = list(task.get("model_candidates") or dcfg.get("default_model_candidates") or ["Neon", "Hydrogen", "Auto"])
+        mention_app = ""
 
         if exec_mode == "mcp_duplex":
-            mention = str(acc.get("app_mention", "WinControl") or "WinControl").lstrip("@")
+            mention_app = str(acc.get("app_mention", "WinControl") or "WinControl").lstrip("@")
             web_prompt = (
-                f"@{mention} 请调用 `win_get_pending_task(task_id=\"{task_id}\")` 获取完整委派任务指令与工作区约束，"
+                f"请调用 `win_get_pending_task(task_id=\"{task_id}\")` 获取完整委派任务指令与工作区约束，"
                 f"在工作区 `{effective_cwd}` 内自主使用 WinControl 工具完成任务后，调用 "
-                f"`win_report_task_done(task_id=\"{task_id}\", status=\"completed\", summary=..., files_changed=[...])` 提交结果。"
-                f"同时在最终回复末尾用纯文本标记 {start_tag} 与 {end_tag} 包裹精简总结作为兜底。"
+                f"`win_report_task_done(task_id=\"{task_id}\", status=\"completed\", summary=\"简短结论摘要\", full_markdown=\"完整结构化 Markdown 报告\", files_changed=[...])` 提交结果。"
+                f"务必将完整详尽报告填入 `full_markdown`，同时在最终回复末尾用纯文本标记 {start_tag} 与 {end_tag} 包裹精简总结作为兜底。"
             )
             all_attaches = validated_attaches
         else:
@@ -366,22 +379,70 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         def _on_heartbeat() -> None:
             gw.update_task({"task_id": task_id, "heartbeat": True})
 
+        def _on_conversation_url(conv_url: str) -> None:
+            if conv_url:
+                gw.update_task({"task_id": task_id, "conversation_url": conv_url})
+
+        def _poll_gateway_progress() -> tuple[float, int, bool]:
+            started = False
+            last_act = 0.0
+            total_calls = 0
+            ok_g, res_g = gw.get_task(task_id)
+            if ok_g and isinstance(res_g, dict):
+                t_now = res_g.get("task") or {}
+                s_ts = float(t_now.get("started_at", 0.0) or 0.0)
+                if s_ts > 0:
+                    started = True
+                    last_act = max(last_act, s_ts)
+            ok_c, csnap = gw.list_clients()
+            if ok_c and isinstance(csnap, dict):
+                acc_lbl = str(acc.get("label", "") or "").strip().lower()
+                for b in (csnap.get("accounts") or []):
+                    if not isinstance(b, dict) or b.get("is_local"):
+                        continue
+                    b_raw = str(b.get("raw_account", "") or "").strip().lower()
+                    b_name = str(b.get("account_name", "") or "").strip().lower()
+                    if b_raw in (acc_id.lower(), acc_lbl) or b_name in (acc_id.lower(), acc_lbl):
+                        total_calls += int(b.get("tool_calls", 0) or 0)
+                        if b.get("current_calls"):
+                            last_act = max(last_act, time.time())
+            return (round(last_act, 1), total_calls, started)
+
+        idle_sec = float(
+            getattr(args, "idle_timeout_sec", None)
+            or dcfg.get("idle_timeout_sec", 90)
+            or 90
+        )
+
         turn = cdp_driver.run_gemini_web_turn(
             ws_url=ws_url,
             prompt=web_prompt,
             nonce=nonce,
+            mention_app=mention_app,
             model_candidates=model_cands,
             attach_files=all_attaches,
             timeout_sec=float(getattr(args, "max_wait_sec", 240) or 240),
+            idle_timeout_sec=idle_sec,
             human_grace_sec=float(human_grace_sec),
             poll_external_done=_poll_external_done,
+            poll_gateway_progress=_poll_gateway_progress if exec_mode == "mcp_duplex" else None,
+            on_conversation_url=_on_conversation_url,
             on_awaiting_human=_on_human,
             on_human_resolved=_on_human_resolved,
             on_heartbeat=_on_heartbeat,
+            diag_dir=RUNTIME_DIR / "diag",
+            task_id=task_id,
         )
 
+        upd_meta: dict[str, Any] = {"task_id": task_id}
         if turn.get("resolved_model"):
-            gw.update_task({"task_id": task_id, "resolved_model": turn["resolved_model"]})
+            upd_meta["resolved_model"] = turn["resolved_model"]
+        if turn.get("conversation_url"):
+            upd_meta["conversation_url"] = turn["conversation_url"]
+        if turn.get("diag_path"):
+            upd_meta["diag_path"] = turn["diag_path"]
+        if len(upd_meta) > 1:
+            gw.update_task(upd_meta)
 
         if turn.get("status") == "rate_limited":
             retry_after = int(turn.get("retry_after_sec", 300) or 300)
@@ -443,6 +504,30 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                 "files_changed": files_changed,
                 "exit_code": 0,
             })
+        else:
+            # If Watchdog captured a much richer full report from the Gemini Web DOM after
+            # win_report_task_done was called with only a short summary, upgrade report_path safely.
+            web_raw = str(turn.get("raw_reply") or "").strip()
+            ext_t = turn.get("external_task") if isinstance(turn.get("external_task"), dict) else {}
+            cur_sum = str(ext_t.get("summary") or turn.get("reply") or "").strip()
+            rp_str = str(ext_t.get("report_path") or "").strip()
+            cur_rep_len = len(cur_sum)
+            if rp_str and Path(rp_str).is_file():
+                try:
+                    cur_rep_len = len(Path(rp_str).read_text(encoding="utf-8", errors="replace").strip())
+                except Exception:
+                    pass
+            if web_raw and len(web_raw) > cur_rep_len + 120:
+                gw.report_done({
+                    "task_id": task_id,
+                    "status": str(ext_t.get("status") or "completed"),
+                    "summary": cur_sum or web_raw[:400],
+                    "full_markdown": web_raw,
+                    "files_changed": list(ext_t.get("files_changed") or files_changed),
+                    "commands_run": list(ext_t.get("commands_run") or []),
+                    "next_steps": str(ext_t.get("next_steps") or ""),
+                    "exit_code": int(ext_t.get("exit_code", 0)),
+                })
         return 0
     except Exception as exc:
         patch_saved = ""
@@ -508,6 +593,13 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         return exit_c
 
     task_id = c_res["task"]["task_id"]
+    record_host_verification(
+        args.host_agent or "cli",
+        source="delegate",
+        gateway_online=True,
+        delegate_enabled=True,
+        task_id=task_id,
+    )
 
     if args.detach:
         worker_cmd = [
@@ -518,6 +610,8 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             task_id,
             "--max-wait-sec",
             str(args.max_wait_sec),
+            "--idle-timeout-sec",
+            str(getattr(args, "idle_timeout_sec", 90) or 90),
         ]
         if args.attach_any:
             worker_cmd.append("--attach-any")
@@ -594,6 +688,61 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_harvest(args: argparse.Namespace) -> int:
+    """Zero-quota harvest: read latest reply from an already-created Gemini conversation without re-dispatching."""
+    cfg = load_config()
+    gw = GatewayClient(cfg)
+    ok_t, t_res = gw.get_task(args.task_id)
+    if not ok_t or not isinstance(t_res, dict) or not t_res.get("task"):
+        _print_result({"ok": False, "task_id": args.task_id, "error": "未找到该任务记录"}, args.format)
+        return 1
+    task = t_res["task"]
+    conv_url = str(getattr(args, "url", "") or task.get("conversation_url", "") or "").strip()
+    if not conv_url:
+        _print_result({"ok": False, "task_id": args.task_id, "error": "该任务未记录 conversation_url，无法执行零额度拾取"}, args.format)
+        return 2
+
+    acc_id = str(task.get("resolved_account") or task.get("account_id") or "")
+    accounts = get_accounts(cfg)
+    acc = next((a for a in accounts if str(a.get("id", "")) == acc_id or str(a.get("label", "")) == acc_id), accounts[0] if accounts else None)
+    if not acc:
+        _print_result({"ok": False, "task_id": args.task_id, "error": "未找到可用账号配置"}, args.format)
+        return 1
+
+    dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+    ok_ch, ch_msg = cdp_driver.launch_account_chrome(acc, chrome_path=str(dcfg.get("chrome_path", "") or ""), visible=False)
+    if not ok_ch:
+        _print_result({"ok": False, "task_id": args.task_id, "error": ch_msg}, args.format)
+        return 1
+
+    port = int(acc.get("cdp_port", 9222) or 9222)
+    tab = cdp_driver.open_or_attach_conversation_tab(port, conv_url)
+    hv = cdp_driver.harvest_gemini_conversation(
+        ws_url=str(tab["webSocketDebuggerUrl"]),
+        wait_finish_sec=float(getattr(args, "wait_finish_sec", 60) or 60),
+    )
+    if not hv.get("ok"):
+        _print_result(hv, args.format)
+        return int(hv.get("exit_code", 1))
+
+    existing_summary = str(task.get("summary", "") or "").strip()
+    full_md = str(hv.get("raw_reply") or hv.get("reply") or "")
+    gw.report_done({
+        "task_id": args.task_id,
+        "status": "completed",
+        "summary": existing_summary or str(hv.get("reply", "")),
+        "full_markdown": full_md,
+        "files_changed": list(task.get("files_changed") or []),
+        "commands_run": list(task.get("commands_run") or []),
+        "next_steps": str(task.get("next_steps") or ""),
+        "exit_code": 0,
+    })
+    ok_f, f_res = gw.get_task(args.task_id)
+    report = (f_res.get("report") if ok_f and isinstance(f_res, dict) else None) or hv
+    _print_result(report, args.format)
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = load_config()
     gw = GatewayClient(cfg)
@@ -616,7 +765,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     report = {
         "ok": gw_ok and bool(chrome_exe),
-        "version": "0.3.0",
+        "version": APP_VERSION,
         "gateway": {"online": gw_ok, "url": gw.base_url, "info": gw_info},
         "tunnel": {"online": tunnel_ok, "detail": tunnel_detail},
         "chrome": {"found": bool(chrome_exe), "path": chrome_exe},
@@ -625,7 +774,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if args.format == "json":
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        print(f"=== WinControl_MCP v0.3.0 Doctor ===")
+        print(f"=== WinControl_MCP v{APP_VERSION} Doctor ===")
         print(f"[{'PASS' if gw_ok else 'FAIL'}] 本地网关: {gw.base_url}")
         print(f"[{'PASS' if tunnel_ok else 'WARN'}] 公网隧道: {tunnel_detail}")
         print(f"[{'PASS' if chrome_exe else 'FAIL'}] 本机浏览器: {chrome_exe or '未找到 Chrome/Edge'}")
@@ -639,106 +788,345 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Host-Agent Rule Installer (Antigravity & Codex First-Class Support)
+# Host-Agent Unified Skill & Rule Installer (v0.3.2 SSOT + Real-Machine Verification)
 # ---------------------------------------------------------------------------
-def _render_rule(agent: str, cli_bat: Path, scope: str = "project") -> str:
+def _codex_home() -> Path:
+    env_home = os.environ.get("CODEX_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    return Path.home() / ".codex"
+
+
+def _write_text_atomic_lf(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text with LF newlines (required for cross-client SKILL.md compliance)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(normalized)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+
+
+def trigger_syntax_for_agent(agent: str) -> str:
+    ag = (agent or "").strip().lower()
+    if ag == "codex":
+        return f"${SKILL_NAME}"
+    return f"/{SKILL_NAME}"
+
+
+def detect_host_installed(agent: str) -> bool:
+    ag = (agent or "").strip().lower()
+    home = Path.home()
+    if ag == "antigravity":
+        return (home / ".gemini" / "config").is_dir() or (home / ".gemini" / "antigravity").is_dir()
+    if ag == "codex":
+        return _codex_home().is_dir() or shutil.which("codex") is not None
+    if ag == "claude":
+        return (home / ".claude").is_dir() or shutil.which("claude") is not None
+    if ag == "cursor":
+        return (home / ".cursor").is_dir() or shutil.which("cursor") is not None
+    return False
+
+
+def load_host_verifications() -> dict[str, dict[str, Any]]:
+    if not HOST_VERIFY_PATH.is_file():
+        return {}
+    try:
+        raw = json.loads(HOST_VERIFY_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k).lower(): v for k, v in raw.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def record_host_verification(
+    agent: str,
+    *,
+    source: str = "ping",
+    gateway_online: bool = True,
+    delegate_enabled: bool = True,
+    ready_accounts: int | None = None,
+    task_id: str = "",
+) -> dict[str, Any]:
+    ag = (agent or "cli").strip().lower()
+    entry: dict[str, Any] = {
+        "agent": ag,
+        "last_verified_at": time.time(),
+        "source": source,
+        "gateway_online": bool(gateway_online),
+        "delegate_enabled": bool(delegate_enabled),
+        "cli_version": APP_VERSION,
+        "skill_version": SKILL_VERSION,
+    }
+    if ready_accounts is not None:
+        entry["ready_accounts"] = int(ready_accounts)
+    if task_id:
+        entry["last_task_id"] = task_id
+    try:
+        data = load_host_verifications()
+        data[ag] = entry
+        _write_text_atomic_lf(HOST_VERIFY_PATH, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    except Exception:
+        pass
+    return entry
+
+
+def cmd_ping(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    gw = GatewayClient(cfg)
+    gw_ok, gw_info = gw.health()
+    dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+    delegate_enabled = bool(dcfg.get("enabled", True))
+    ready_accounts = 0
+    accounts_summary: list[dict[str, Any]] = []
+    for acc in get_accounts(cfg):
+        port = int(acc.get("cdp_port", 9222) or 9222)
+        cdp_ok, _ = cdp_driver.is_cdp_reachable(port)
+        if cdp_ok:
+            ready_accounts += 1
+        accounts_summary.append({
+            "id": str(acc.get("id", "")),
+            "label": str(acc.get("label", "")),
+            "cdp_port": port,
+            "cdp_reachable": bool(cdp_ok),
+        })
+
+    host_agent = (getattr(args, "host_agent", "") or "cli").strip().lower()
+    verify_rec = None
+    if gw_ok:
+        verify_rec = record_host_verification(
+            host_agent,
+            source="ping",
+            gateway_online=True,
+            delegate_enabled=delegate_enabled,
+            ready_accounts=ready_accounts,
+        )
+
+    res = {
+        "ok": bool(gw_ok),
+        "version": APP_VERSION,
+        "skill_version": SKILL_VERSION,
+        "host_agent": host_agent,
+        "gateway_online": bool(gw_ok),
+        "gateway_url": gw.base_url,
+        "delegate_enabled": delegate_enabled,
+        "ready_accounts": ready_accounts,
+        "accounts": accounts_summary,
+        "verified_at": verify_rec["last_verified_at"] if verify_rec else 0.0,
+        "note": (
+            "WinControl 网关连通正常，已在控制台点亮该客户端的「已验证」状态。"
+            if gw_ok and delegate_enabled
+            else ("WinControl 网关在线，但「省额委派模式」总开关当前为关闭状态。" if gw_ok else "WinControl 本地网关未运行，请先启动 WinControl 服务。")
+        ),
+    }
+    _print_result(res, args.format)
+    return 0 if gw_ok else 1
+
+
+def _render_codex_openai_yaml() -> str:
+    return (
+        "interface:\n"
+        '  display_name: "WinControl 省额委派"\n'
+        '  short_description: "通过 WinControl 网关将任务委派给 Gemini Web 执行 (MCP)"\n'
+        f'  default_prompt: "使用 ${SKILL_NAME} 检查本机 WinControl 网关连通性并汇报状态。"\n'
+        "policy:\n"
+        "  allow_implicit_invocation: true\n"
+    )
+
+
+def _render_unified_skill(agent: str, cli_bat: Path) -> str:
+    ag = (agent or "antigravity").strip().lower()
     cli_str = str(cli_bat)
-    if agent == "antigravity" and scope == "global":
-        return f"""---
-name: wincontrol-delegate
-description: >-
-  通过本机 WinControl v0.3.0 将重度任务（跨多文件代码审查、深度架构分析、长文档/PDF/截图分析、大规模隔离改造）
-  0-Token-Wait 委派给 Gemini Web 独立额度执行。当用户明确提到「省额委派」「委派给 Gemini」「用 wincontrol」或面对重度长任务时激活。
----
-# WinControl v0.3.0 省额委派技能 (Antigravity 全局 Skill)
+    trig = trigger_syntax_for_agent(ag)
+    codex_sandbox_note = (
+        "\n- **Codex Windows 沙箱提示**：若本机开启了 `unelevated` 沙箱，首次调用工作区外的 `wincontrol.bat` 访问本机 `127.0.0.1` 网关可能需要确认放行；请按宿主正常审批流程申请，切勿尝试绕过沙箱。\n"
+        if ag == "codex"
+        else ""
+    )
+    return (
+        "---\n"
+        f"name: {SKILL_NAME}\n"
+        "description: >-\n"
+        "  将重度任务或本机操控委派给本机 WinControl_MCP 网关驱动的 Gemini Web（支持完整操控电脑与省额委派，等待期间 0 宿主 Token）。\n"
+        f"  当用户提到 WinControl、winmcp、winworkmcp、省额委派、委派给 Gemini、交给 Gemini 做，或显式输入 {trig} 时激活。\n"
+        "metadata:\n"
+        f'  version: "{SKILL_VERSION}"\n'
+        f'  managed-by: "{SKILL_MANAGED_BY}"\n'
+        f'  host-agent: "{ag}"\n'
+        "---\n"
+        f"# WinControl v{SKILL_VERSION} 统一省额委派技能 ({ag})\n\n"
+        "## 1. 触发原则（明确点名必委派 + 重任务按需）\n"
+        f"- **显式点名无条件走网关**：只要用户输入 `{trig}`，或口语提到 `WinControl` / `winmcp` / `winworkmcp` / `省额委派` / `交给 Gemini`，**无论任务大小一律走下方网关命令委派**，严禁以“任务简单”为由擅自本地处理。\n"
+        "- **重度任务按需委派**：面对跨多文件代码审查、深度架构评估、长文档/PDF/截图分析、大规模重构（配合 `--isolate`）时可主动调用；日常 1~2 步简单本地修改保留在原生执行。\n"
+        "- **免重启秒停纪律**：若执行命令返回 HTTP `403` 或 `delegate_disabled`（用户在控制台关闭了「省额委派模式」总开关），**立即停止委派并回归本地原生处理，严禁重试或要求重启客户端**。\n\n"
+        "## 2. 反绕过红线（严禁违规直连）\n"
+        "- **绝对禁止**直接 `import server`、调用 `WinControl_MCP` 源码内部函数、读取 `config.json` 中的凭据，或自己写本地脚本冒充 WinControl 网关执行。\n"
+        f"- 所有委派与自检**必须且仅允许**通过下方官方 CLI 入口 `& \"{cli_str}\"` 完成。\n\n"
+        "## 3. 自检连通性（用户要求自检 / ping / 测试连通时）\n"
+        "执行以下只读命令，并原样向用户汇报 `gateway_online`、`delegate_enabled` 与 `ready_accounts`：\n"
+        "```powershell\n"
+        f'& "{cli_str}" ping --host-agent {ag} --format json\n'
+        "```\n\n"
+        "## 4. 标准委派调用范式（0-Token-Wait，严禁循环轮询）\n"
+        "1. 将较长任务说明写入 UTF-8 临时文件（如 `task.md`），避免 Windows PowerShell 引号转义问题。\n"
+        "2. 执行单次命令（等待期间由宿主后台自动唤醒，0 Token 消耗）：\n"
+        "```powershell\n"
+        f'& "{cli_str}" delegate --host-agent {ag} --cwd "<工作区路径>" --task-file "<task.md>" --mode auto --format json\n'
+        "```\n"
+        "3. 代码改造型任务推荐加 `--isolate`（外部 `git worktree` 隔离）或 `--allow-write \"src/**\"`。\n"
+        "4. **强制透明汇报**：每次委派完成后必须向用户汇报 `task_id`、`execution_mode`、`downgraded`；若 `\"downgraded\": true`，**必须**如实告知 `downgrade_reason`、`downgrade_message` 与 `fix_hint`。\n"
+        f"5. **退出码与零额度拾取**：`0`=成功（优先读 `summary` 或按需读 `report_path`）；`4`=`needs_human`（提示用户在 WinControl 控制台点击「一键置顶浏览器窗口」完成登录/授权）；`15`=`rate_limited`（尊重 `retry_after_sec`）。若遇超时且返回中含 `harvest_cmd` / `conversation_url`，优先运行 `& \"{cli_str}\" harvest <task_id> --format json` 零额度拾取结果，切勿盲目重跑。"
+        f"{codex_sandbox_note}"
+    )
 
-## 何时触发（明确指令 + 克制自动）
-1. **明确指令必触发**：用户提到「省额委派」「委派给 Gemini」「交给 Gemini 做」「wincontrol」等指令时，立即按下方流程派单。
-2. **重度任务自动建议/调用**：面对跨 5+ 文件深度阅读/代码审查、长文档/图片视觉分析、大规模重构（搭配 `--isolate`）时使用；简单 1~2 步本地查找或单行修改保留在 Antigravity 原生完成。
-3. **免重启秒停纪律**：若执行命令返回 HTTP `403` 或 `delegate_disabled`（说明用户在 WinControl 控制台关闭了「省额委派模式」总开关），**立即停止委派并直接回归本地原生处理，严禁重试或要求重启客户端**。
 
-## 标准调用范式（利用 `run_command` 后台自动唤醒，严禁循环轮询）
-1. 将较长任务写入临时文件（如 `task.md`），规避 Windows PowerShell 引号转义问题。
-2. 执行单次命令（`WaitMsBeforeAsync=10000`，由宿主后台自动唤醒，等待期间 0 Token）：
-```powershell
-& "{cli_str}" delegate --host-agent antigravity --cwd "<工作区路径>" --task-file "<task.md>" --mode auto --format json
-```
-3. 改造型任务推荐加 `--isolate`（外部 `git worktree` 隔离，完成后按返回的 `cherry_pick_cmd` 合入）或 `--allow-write "src/**"`.
-4. **显式降级告知纪律**：若返回 JSON 中 `"downgraded": true`，必须将 `downgrade_reason`、`downgrade_message` 与 `fix_hint` 如实告知用户，绝不隐瞒。
-5. **退出码处理**：`0`=成功（只读 `summary` 或按需读 `report_path`）；`4`=`needs_human`（提示用户在 WinControl 控制台点「一键置顶浏览器窗口」完成 Allow/登录）；`15`=`rate_limited`（尊重 `retry_after_sec`）。
-"""
+def _render_rule(agent: str, cli_bat: Path, scope: str = "project") -> str:
+    ag = (agent or "antigravity").strip().lower()
+    cli_str = str(cli_bat)
+    if scope == "global" and ag in ("antigravity", "codex", "claude"):
+        return _render_unified_skill(ag, cli_bat)
 
-    if agent == "antigravity":
+    if ag == "antigravity":
         return f"""---
 trigger: model_decision
-description: WinControl v0.3.0 省额委派规则：当用户要求省额委派/交给 Gemini 或遇重度多文件任务时，通过 wincontrol CLI 派单至 Gemini Web。
+description: WinControl v{SKILL_VERSION} 省额委派规则：当用户提到 WinControl/winmcp/winworkmcp/省额委派或遇重度多文件任务时，通过 wincontrol CLI 派单至 Gemini Web。
 ---
-# WinControl v0.3.0 省 Token 双工委派规则 (Antigravity 项目级)
+<!-- wincontrol-version: {SKILL_VERSION}; managed-by: {SKILL_MANAGED_BY} -->
+# WinControl v{SKILL_VERSION} 省 Token 双工委派规则 (Antigravity 项目级)
 
-## 触发与免重启秒停纪律
-- **明确指令必触发**：用户提到「省额委派」「委派给 Gemini」「用 wincontrol」时立即调用。
-- **重度任务按需触发**：跨多文件深度代码审查、架构评估、长文档/PDF/图片视觉分析、大规模隔离改造（`--isolate`）；简单 1~2 步本地改动保留在原生执行。
+## 触发与反绕过铁律
+- **明确指令必委派**：用户提到「省额委派」「委派给 Gemini」「WinControl」「winmcp」「winworkmcp」时，无论任务大小一律走下方网关命令委派。
+- **严禁绕过网关**：绝对禁止 `import server`、读取 `config.json` 或用本地脚本冒充 WinControl 网关执行。
 - **免重启秒停**：若命令返回 `403` / `delegate_disabled`（用户在控制台关掉了总开关），立即停止委派并回归本地处理，严禁重试。
 
-## 推荐调用范式（利用 `run_command` 后台自动唤醒，严禁循环轮询）
-1. 将较长任务写入临时文件（如 `task.md`），避免 Windows PowerShell 引号转义问题。
-2. 执行单次同步命令（配合 `WaitMsBeforeAsync=10000`）：
+## 自检与标准调用范式（严禁循环轮询）
 ```powershell
+# 自检连通性
+& "{cli_str}" ping --host-agent antigravity --format json
+
+# 委派任务（较长提示词请先写入 UTF-8 文件 task.md）
 & "{cli_str}" delegate --host-agent antigravity --cwd "<工作区路径>" --task-file "<task.md>" --mode auto --format json
 ```
-3. 代码改造型任务建议追加 `--isolate` 或 `--allow-write "src/**"`.
-4. **显式降级告知纪律**：若返回 JSON 中 `"downgraded": true`，**必须**将 `downgrade_reason`、`downgrade_message` 与 `fix_hint` 如实转告用户，绝不隐瞒降级。
-5. **退出码处理**：`0`=成功；`4`=`needs_human`（提示用户在 WinControl 托盘点「一键置顶浏览器窗口」完成 Allow/登录）；`15`=`rate_limited`（尊重 `retry_after_sec`）。
+- 改造型任务建议追加 `--isolate` 或 `--allow-write "src/**"`.
+- 必须汇报 `task_id`、`execution_mode`；若 `"downgraded": true`，**必须**如实告知 `downgrade_reason`、`downgrade_message` 与 `fix_hint`。
+- 退出码：`0`=成功；`4`=`needs_human`；`15`=`rate_limited`。
 """
 
-    if agent == "codex":
-        return f"""<!-- WINCONTROL-DELEGATE:START -->
-## WinControl v0.3.0 Gemini Web Delegation (Codex CLI)
+    if ag == "cursor":
+        return f"""---
+description: WinControl v{SKILL_VERSION} Gemini Web delegation rule (trigger on WinControl/winmcp/winworkmcp/省额委派 or heavy multi-file tasks)
+alwaysApply: false
+---
+<!-- wincontrol-version: {SKILL_VERSION}; managed-by: {SKILL_MANAGED_BY} -->
+# WinControl v{SKILL_VERSION} Gemini Web Delegation (Cursor)
 
-You can offload heavy repo analysis, multimodal inspection (`--attach`), or isolated refactoring (`--isolate`) to Gemini Web via WinControl with **0 host tokens spent waiting** (trigger immediately when the user mentions `wincontrol` / `省额委派` / `委派给 Gemini`, or for large multi-file tasks):
+- When the user mentions `WinControl`, `winmcp`, `winworkmcp`, `省额委派`, or asks to delegate to Gemini Web, ALWAYS delegate via the CLI below regardless of task size.
+- **No bypass**: Never `import server`, read `config.json` secrets, or emulate the gateway locally.
+- **Instant kill-switch**: If HTTP `403` / `delegate_disabled` is returned, stop delegating immediately and handle locally.
 
 ```powershell
-# PowerShell-safe invocation (write long prompts to a UTF-8 file first)
+& "{cli_str}" ping --host-agent cursor --format json
+& "{cli_str}" delegate --host-agent cursor --cwd "<workspace>" --task-file "<task.md>" --mode auto --format json
+```
+
+- Always report `task_id`, `execution_mode`, and any `"downgraded": true` (`downgrade_reason` + `fix_hint`).
+- Exit codes: `0` success, `4` needs human approval/login, `15` rate limited.
+"""
+
+    if ag == "codex":
+        return f"""<!-- WINCONTROL-DELEGATE:START -->
+<!-- wincontrol-version: {SKILL_VERSION}; managed-by: {SKILL_MANAGED_BY} -->
+## WinControl v{SKILL_VERSION} Gemini Web Delegation (Codex CLI)
+
+Offload heavy repo analysis, multimodal inspection (`--attach`), or isolated refactoring (`--isolate`) to Gemini Web via WinControl with **0 host tokens spent waiting** (trigger immediately whenever the user mentions `WinControl` / `winmcp` / `winworkmcp` / `省额委派` / `委派给 Gemini`, regardless of task size):
+
+```powershell
+# Self-check
+& "{cli_str}" ping --host-agent codex --format json
+# PowerShell-safe delegation (write long prompts to a UTF-8 file first)
 & "{cli_str}" delegate --host-agent codex --cwd "<repo_path>" --task-file "<task.md>" --mode auto --isolate --format json
 ```
 
-- **Instant kill-switch respect**: If the gateway returns `403` / `delegate_disabled` (master switch turned OFF in WinControl), immediately stop delegating and handle the task locally without retrying.
-- For async fan-out, pass `--detach` (returns `task_id`), then block with `& "{cli_str}" wait <task_id> --format json`.
-- **Mandatory downgrade transparency**: If the JSON response has `"downgraded": true`, report `downgrade_reason` and `fix_hint` clearly to the user.
-- Exit codes: `0` = completed (`<= 3 KiB` JSON report), `4` = `needs_human` (approval/login needed in browser), `15` = `rate_limited`.
+- **No bypass**: Never `import server`, read `config.json` secrets, or run local scripts pretending to be WinControl.
+- **Instant kill-switch respect**: If the gateway returns `403` / `delegate_disabled`, immediately stop delegating and handle the task locally without retrying.
+- **Mandatory downgrade transparency**: Report `task_id`, `execution_mode`, and if `"downgraded": true`, clearly surface `downgrade_reason` and `fix_hint`.
+- Exit codes: `0` = completed (`<= 3 KiB` JSON report), `4` = `needs_human`, `15` = `rate_limited`.
 <!-- WINCONTROL-DELEGATE:END -->
 """
 
     return f"""<!-- WINCONTROL-DELEGATE:START -->
-## WinControl v0.3.0 Universal Gemini Web Delegation ({agent})
+<!-- wincontrol-version: {SKILL_VERSION}; managed-by: {SKILL_MANAGED_BY} -->
+## WinControl v{SKILL_VERSION} Universal Gemini Web Delegation ({ag})
 
-Offload heavy code review, document/image analysis (`--attach`), or isolated edits (`--isolate`) to Gemini Web at 0 host wait tokens (trigger when the user asks for `wincontrol` / `省额委派` / Gemini delegation, or for large multi-file work):
+Offload heavy code review, document/image analysis (`--attach`), or isolated edits (`--isolate`) to Gemini Web at 0 host wait tokens (trigger immediately when the user mentions `WinControl` / `winmcp` / `winworkmcp` / `省额委派` / Gemini delegation):
 
 ```powershell
-& "{cli_str}" delegate --host-agent {agent} --cwd "<workspace>" --task-file "<task.md>" --mode auto --format json
+& "{cli_str}" ping --host-agent {ag} --format json
+& "{cli_str}" delegate --host-agent {ag} --cwd "<workspace>" --task-file "<task.md>" --mode auto --format json
 ```
 
+- Never `import server` or bypass the WinControl gateway locally.
 - If the gateway returns `403` / `delegate_disabled`, immediately fall back to normal local execution without retrying.
-- Always surface `"downgraded": true`, `downgrade_reason`, and `fix_hint` to the user if fallback occurred.
+- Always surface `task_id`, `execution_mode`, and any `"downgraded": true` (`downgrade_reason` + `fix_hint`).
 - Exit codes: `0` success, `4` needs human approval/login, `15` rate limited.
 <!-- WINCONTROL-DELEGATE:END -->
 """
 
 
 def global_rule_target(agent: str) -> tuple[Path, Path] | None:
-    """Return (target_dir, rule_path) for global machine-wide installation, or None if agent is project-only."""
+    """Return (target_dir, rule_path) for global machine-wide native Skill installation, or None if project-only."""
     home = Path.home()
     ag = (agent or "").strip().lower()
     if ag == "antigravity":
-        tdir = home / ".gemini" / "config" / "skills" / "wincontrol-delegate"
+        tdir = home / ".gemini" / "config" / "skills" / SKILL_NAME
         return tdir, tdir / "SKILL.md"
     if ag == "codex":
-        tdir = home / ".codex"
-        return tdir, tdir / "AGENTS.md"
+        tdir = _codex_home() / "skills" / SKILL_NAME
+        return tdir, tdir / "SKILL.md"
     if ag == "claude":
-        tdir = home / ".claude"
-        return tdir, tdir / "CLAUDE.md"
+        tdir = home / ".claude" / "skills" / SKILL_NAME
+        return tdir, tdir / "SKILL.md"
     return None
+
+
+def _rule_kind(agent: str, scope: str = "project", path: Path | None = None) -> str:
+    ag = (agent or "").strip().lower()
+    sc = (scope or "project").strip().lower()
+    if path is not None and path.name == "SKILL.md":
+        return "skill_dir"
+    if sc == "global" and ag in ("antigravity", "codex", "claude"):
+        return "skill_dir"
+    if ag in ("antigravity", "cursor"):
+        return "standalone_file"
+    return "marker_block"
+
+
+def _legacy_global_targets(agent: str) -> list[tuple[str, Path]]:
+    """Return list of (kind, file_path) for legacy pre-v0.3.2 global rules/skills to detect and migrate cleanly."""
+    home = Path.home()
+    ag = (agent or "").strip().lower()
+    if ag == "antigravity":
+        return [("skill_dir", home / ".gemini" / "config" / "skills" / "wincontrol-delegate" / "SKILL.md")]
+    if ag == "codex":
+        ch = _codex_home()
+        return [
+            ("marker_block", ch / "AGENTS.md"),
+            ("skill_dir", ch / "skills" / "wincontrol-delegate" / "SKILL.md"),
+        ]
+    if ag == "claude":
+        return [
+            ("marker_block", home / ".claude" / "CLAUDE.md"),
+            ("skill_dir", home / ".claude" / "skills" / "wincontrol-delegate" / "SKILL.md"),
+        ]
+    return []
 
 
 def _rule_file_for_agent(agent: str, target_dir: Path, scope: str = "project") -> Path:
@@ -758,16 +1146,160 @@ def _rule_file_for_agent(agent: str, target_dir: Path, scope: str = "project") -
     return target_dir / "WINCONTROL_DELEGATE.md"
 
 
-def _is_rule_file_valid(agent: str, path: Path) -> bool:
+def _extract_rule_metadata(txt: str) -> tuple[str, bool, bool]:
+    """Return (installed_version, managed_by_wincontrol, cli_path_valid)."""
+    ver = ""
+    m_ver = re.search(r'(?m)^\s*version:\s*["\']?([0-9]+\.[0-9]+\.[0-9]+)["\']?', txt)
+    if m_ver:
+        ver = m_ver.group(1)
+    if not ver:
+        m_c = re.search(r'wincontrol-version:\s*([0-9]+\.[0-9]+\.[0-9]+)', txt)
+        if m_c:
+            ver = m_c.group(1)
+    if not ver:
+        m_v = re.search(r'WinControl\s+v([0-9]+\.[0-9]+\.[0-9]+)', txt)
+        if m_v:
+            ver = m_v.group(1)
+
+    low = txt.lower()
+    managed = (
+        f'managed-by: "{SKILL_MANAGED_BY}"' in low
+        or f"managed-by: {SKILL_MANAGED_BY}" in low
+        or "<!-- wincontrol-delegate:start -->" in low
+        or ("name: wincontrol-delegate" in low and "wincontrol" in low)
+        or ("name: wincontrol" in low and "wincontrol_mcp" in low)
+    )
+
+    m_cli = re.search(r'&\s*"([^"]+wincontrol\.bat)"', txt, flags=re.IGNORECASE)
+    if m_cli:
+        cli_ok = Path(m_cli.group(1)).is_file()
+    else:
+        cli_ok = (BASE_DIR / "wincontrol.bat").is_file()
+    return ver, managed, cli_ok
+
+
+def _inspect_rule_file(agent: str, path: Path, scope: str = "project") -> dict[str, Any]:
+    kind = _rule_kind(agent, scope=scope, path=path)
+    out = {
+        "valid": False,
+        "kind": kind,
+        "managed": False,
+        "installed_version": "",
+        "latest_version": SKILL_VERSION,
+        "needs_upgrade": False,
+        "cli_path_valid": True,
+        "codex_yaml_ok": True,
+    }
     if not path.is_file():
-        return False
+        return out
     try:
         txt = path.read_text(encoding="utf-8", errors="replace")
     except Exception:
+        return out
+
+    ver, managed, cli_ok = _extract_rule_metadata(txt)
+    out["installed_version"] = ver
+    out["managed"] = managed
+    out["cli_path_valid"] = cli_ok
+
+    if kind == "marker_block":
+        start_m, end_m = "<!-- WINCONTROL-DELEGATE:START -->", "<!-- WINCONTROL-DELEGATE:END -->"
+        s = txt.find(start_m)
+        e = txt.find(end_m, s + len(start_m)) if s != -1 else -1
+        valid = s != -1 and e != -1 and "wincontrol" in txt[s:e].lower()
+    elif kind == "skill_dir":
+        valid = txt.startswith("---") and "name:" in txt and "wincontrol" in txt.lower() and "delegate" in txt.lower()
+        if (agent or "").strip().lower() == "codex":
+            yaml_path = path.parent / "agents" / "openai.yaml"
+            out["codex_yaml_ok"] = yaml_path.is_file()
+    else:
+        valid = "wincontrol" in txt.lower() and "delegate" in txt.lower()
+
+    out["valid"] = bool(valid)
+    out["needs_upgrade"] = bool(
+        valid
+        and (
+            ver != SKILL_VERSION
+            or not cli_ok
+            or (kind == "skill_dir" and (agent or "").strip().lower() == "codex" and not out["codex_yaml_ok"])
+        )
+    )
+    return out
+
+
+def _is_rule_file_valid(agent: str, path: Path, scope: str = "project") -> bool:
+    return bool(_inspect_rule_file(agent, path, scope=scope)["valid"])
+
+
+def _has_legacy_global_rule(agent: str) -> list[str]:
+    found: list[str] = []
+    for kind, lp in _legacy_global_targets(agent):
+        if not lp.is_file():
+            continue
+        info = _inspect_rule_file(agent, lp, scope="project" if kind == "marker_block" else "global")
+        if info["valid"]:
+            found.append(str(lp))
+    return found
+
+
+def _strip_marker_block(path: Path) -> bool:
+    if not path.is_file():
         return False
-    if agent in ("codex", "claude", "generic"):
-        return "<!-- WINCONTROL-DELEGATE:START -->" in txt and "wincontrol" in txt.lower()
-    return "wincontrol" in txt.lower() and "delegate" in txt.lower()
+    old = path.read_text(encoding="utf-8", errors="replace")
+    start_m, end_m = "<!-- WINCONTROL-DELEGATE:START -->", "<!-- WINCONTROL-DELEGATE:END -->"
+    s = old.find(start_m)
+    e_pos = old.find(end_m, s + len(start_m)) if s != -1 else -1
+    if s == -1 or e_pos == -1:
+        return False
+    e = e_pos + len(end_m)
+    cleaned = (old[:s].rstrip() + "\n\n" + old[e:].lstrip()).strip()
+    if cleaned:
+        _write_text_atomic_lf(path, cleaned + "\n")
+    else:
+        path.unlink(missing_ok=True)
+    return True
+
+
+def _remove_managed_skill_dir(skill_md: Path) -> bool:
+    if not skill_md.is_file():
+        return False
+    try:
+        txt = skill_md.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+    _, managed, _ = _extract_rule_metadata(txt)
+    if not managed:
+        return False
+    skill_md.unlink(missing_ok=True)
+    skill_dir = skill_md.parent
+    openai_yaml = skill_dir / "agents" / "openai.yaml"
+    if openai_yaml.is_file():
+        openai_yaml.unlink(missing_ok=True)
+        try:
+            if not any(openai_yaml.parent.iterdir()):
+                openai_yaml.parent.rmdir()
+        except Exception:
+            pass
+    try:
+        if not any(skill_dir.iterdir()):
+            skill_dir.rmdir()
+    except Exception:
+        pass
+    return True
+
+
+def _cleanup_legacy_global_rules(agent: str) -> list[str]:
+    cleaned: list[str] = []
+    for kind, lp in _legacy_global_targets(agent):
+        if not lp.is_file():
+            continue
+        if kind == "marker_block":
+            if _strip_marker_block(lp):
+                cleaned.append(str(lp))
+        elif kind == "skill_dir":
+            if _remove_managed_skill_dir(lp):
+                cleaned.append(str(lp))
+    return cleaned
 
 
 def _save_config_atomic(cfg: dict[str, Any]) -> None:
@@ -785,31 +1317,93 @@ def _record_connected_host(agent: str, target_dir: Path, rule_path: Path, scope:
         cfg = load_config()
         dcfg = cfg.setdefault("delegate", {})
         hosts = dcfg.setdefault("connected_hosts", [])
+        ag = (agent or "").strip().lower()
+        sc = (scope or "project").strip().lower()
         norm_target = str(target_dir.resolve())
         norm_rule = str(rule_path.resolve())
-        hosts = [
-            h for h in hosts
-            if not (isinstance(h, dict) and str(h.get("agent", "")).lower() == agent and str(h.get("target_dir", "")).lower() == norm_target.lower())
-        ]
-        hosts.append({
-            "agent": agent,
-            "scope": scope,
+        filtered = []
+        for h in hosts:
+            if not isinstance(h, dict):
+                continue
+            h_ag = str(h.get("agent", "")).strip().lower()
+            h_sc = str(h.get("scope", "project")).strip().lower() or "project"
+            h_td = str(h.get("target_dir", "")).strip().lower()
+            # Deduplicate global entries by (agent, "global") to eliminate ghost entries on migration
+            if sc == "global" and h_sc == "global" and h_ag == ag:
+                continue
+            if h_ag == ag and h_td == norm_target.lower():
+                continue
+            filtered.append(h)
+        filtered.append({
+            "agent": ag,
+            "scope": sc,
             "target_dir": norm_target,
             "rule_path": norm_rule,
+            "skill_version": SKILL_VERSION,
             "installed_at": time.time(),
         })
-        dcfg["connected_hosts"] = hosts
+        dcfg["connected_hosts"] = filtered
         _save_config_atomic(cfg)
     except Exception:
         pass
 
 
 def scan_connected_hosts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return real-time disk-verified list of connected host-agent rule integrations (global + project)."""
+    """Return real-time disk-verified list of connected host-agent integrations (global Skills + project rules)."""
     dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
     registered = dcfg.get("connected_hosts") if isinstance(dcfg.get("connected_hosts"), list) else []
+    verifications = load_host_verifications()
 
     seen: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _build_entry(
+        ag: str,
+        scope: str,
+        tdir: str,
+        rp: Path,
+        installed_at: float,
+        discovered: bool = False,
+    ) -> dict[str, Any]:
+        info = _inspect_rule_file(ag, rp, scope=scope)
+        legacy_list = _has_legacy_global_rule(ag) if scope == "global" else []
+        vrec = verifications.get(ag) or {}
+        last_ver = float(vrec.get("last_verified_at", 0.0) or 0.0)
+        needs_up = bool(info["needs_upgrade"] or (scope == "global" and legacy_list))
+        if not info["valid"]:
+            st_txt = "规则文件丢失或已失效"
+        elif not info["cli_path_valid"]:
+            st_txt = "Skill 内嵌 CLI 路径已失效"
+        elif legacy_list:
+            st_txt = f"已安装 v{info['installed_version'] or '?'} · 检测到旧规则待迁移"
+        elif info["needs_upgrade"]:
+            st_txt = f"已安装 v{info['installed_version'] or '?'} · 可升级至 v{SKILL_VERSION}"
+        elif discovered:
+            st_txt = f"Skill v{info['installed_version'] or SKILL_VERSION} 有效 (自动发现)"
+        else:
+            st_txt = f"Skill v{info['installed_version'] or SKILL_VERSION} 有效" if info["kind"] == "skill_dir" else "规则有效"
+
+        return {
+            "agent": ag,
+            "scope": scope,
+            "kind": info["kind"],
+            "target_dir": tdir,
+            "rule_path": str(rp),
+            "valid": info["valid"],
+            "installed_version": info["installed_version"],
+            "latest_version": SKILL_VERSION,
+            "needs_upgrade": needs_up,
+            "cli_path_valid": info["cli_path_valid"],
+            "codex_yaml_ok": info["codex_yaml_ok"],
+            "legacy_rule_found": bool(legacy_list),
+            "legacy_paths": legacy_list,
+            "host_detected": detect_host_installed(ag),
+            "trigger_syntax": trigger_syntax_for_agent(ag),
+            "last_verified_at": last_ver,
+            "last_verified_source": str(vrec.get("source", "") or ""),
+            "status_text": st_txt,
+            "installed_at": installed_at,
+        }
+
     for item in registered:
         if not isinstance(item, dict):
             continue
@@ -819,35 +1413,40 @@ def scan_connected_hosts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         scope = str(item.get("scope", "")).strip().lower() or "project"
         if not ag or not tdir:
             continue
+        if scope == "global":
+            gt = global_rule_target(ag)
+            if gt is not None:
+                # Prefer canonical global target; if old registered path differs and canonical exists, migrate view seamlessly
+                canon_tdir, canon_rp = gt[0].resolve(), gt[1].resolve()
+                rp = canon_rp if canon_rp.is_file() else (Path(rpath) if rpath else canon_rp)
+                tdir_use = str(canon_tdir) if canon_rp.is_file() else tdir
+                seen[(ag, "__global__")] = _build_entry(
+                    ag, "global", tdir_use, rp, float(item.get("installed_at", 0) or 0)
+                )
+                continue
         rp = Path(rpath) if rpath else _rule_file_for_agent(ag, Path(tdir), scope=scope)
-        valid = _is_rule_file_valid(ag, rp)
-        seen[(ag, tdir.lower())] = {
-            "agent": ag,
-            "scope": scope,
-            "target_dir": tdir,
-            "rule_path": str(rp),
-            "valid": valid,
-            "status_text": "规则有效" if valid else "规则文件丢失或已失效",
-            "installed_at": float(item.get("installed_at", 0) or 0),
-        }
+        seen[(ag, tdir.lower())] = _build_entry(
+            ag, scope, tdir, rp, float(item.get("installed_at", 0) or 0)
+        )
 
-    # Auto-discover live global integrations on disk
+    # Auto-discover live global native Skills (or legacy global rules) on disk
     for ag in ("antigravity", "codex", "claude"):
         gt = global_rule_target(ag)
         if gt is None:
             continue
-        g_tdir, g_rp = gt
-        key = (ag, str(g_tdir.resolve()).lower())
-        if key not in seen and _is_rule_file_valid(ag, g_rp):
-            seen[key] = {
-                "agent": ag,
-                "scope": "global",
-                "target_dir": str(g_tdir.resolve()),
-                "rule_path": str(g_rp.resolve()),
-                "valid": True,
-                "status_text": "规则有效 (全局自动发现)",
-                "installed_at": g_rp.stat().st_mtime,
-            }
+        g_tdir, g_rp = gt[0].resolve(), gt[1].resolve()
+        key = (ag, "__global__")
+        if key not in seen:
+            if _is_rule_file_valid(ag, g_rp, scope="global"):
+                seen[key] = _build_entry(ag, "global", str(g_tdir), g_rp, g_rp.stat().st_mtime, discovered=True)
+            else:
+                # Check if a legacy global rule exists so UI can offer one-click migration
+                legacy_list = _has_legacy_global_rule(ag)
+                if legacy_list:
+                    lp = Path(legacy_list[0])
+                    seen[key] = _build_entry(
+                        ag, "global", str(lp.parent.resolve()), lp, lp.stat().st_mtime, discovered=True
+                    )
 
     for root_str in (cfg.get("allowed_roots") or []):
         root_p = Path(str(root_str))
@@ -856,22 +1455,16 @@ def scan_connected_hosts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         for ag in ("antigravity", "codex", "claude", "cursor"):
             rp = _rule_file_for_agent(ag, root_p, scope="project")
             key = (ag, str(root_p.resolve()).lower())
-            if key not in seen and _is_rule_file_valid(ag, rp):
-                seen[key] = {
-                    "agent": ag,
-                    "scope": "project",
-                    "target_dir": str(root_p.resolve()),
-                    "rule_path": str(rp),
-                    "valid": True,
-                    "status_text": "规则有效 (自动发现)",
-                    "installed_at": rp.stat().st_mtime,
-                }
+            if key not in seen and _is_rule_file_valid(ag, rp, scope="project"):
+                seen[key] = _build_entry(
+                    ag, "project", str(root_p.resolve()), rp, rp.stat().st_mtime, discovered=True
+                )
 
     return sorted(seen.values(), key=lambda x: (not x["valid"], x.get("scope") != "global", x["agent"], x["target_dir"]))
 
 
 def remove_host_rule(agent: str, target_dir: str | Path, scope: str = "project") -> dict[str, Any]:
-    """Safely uninstall a host-agent rule without clobbering unrelated AGENTS.md/CLAUDE.md text."""
+    """Safely uninstall a host-agent Skill or rule without clobbering user-owned content."""
     ag = (agent or "").strip().lower()
     sc = (scope or "project").strip().lower()
     if sc == "global":
@@ -884,32 +1477,24 @@ def remove_host_rule(agent: str, target_dir: str | Path, scope: str = "project")
     else:
         tdir = Path(target_dir).resolve()
         rp = _rule_file_for_agent(ag, tdir, scope=sc)
+
+    kind = _rule_kind(ag, scope=sc, path=rp)
     removed_file = False
 
-    if rp.is_file():
-        if ag in ("antigravity", "cursor"):
+    if kind == "skill_dir":
+        removed_file = _remove_managed_skill_dir(rp)
+    elif kind == "standalone_file":
+        if rp.is_file():
             rp.unlink(missing_ok=True)
             removed_file = True
-            # Clean empty global skill folder if nothing else inside
-            if ag == "antigravity" and rp.name == "SKILL.md" and rp.parent.name == "wincontrol-delegate":
-                try:
-                    if not any(rp.parent.iterdir()):
-                        rp.parent.rmdir()
-                except Exception:
-                    pass
-        else:
-            old = rp.read_text(encoding="utf-8", errors="replace")
-            start_m, end_m = "<!-- WINCONTROL-DELEGATE:START -->", "<!-- WINCONTROL-DELEGATE:END -->"
-            s = old.find(start_m)
-            e_pos = old.find(end_m, s + len(start_m)) if s != -1 else -1
-            if s != -1 and e_pos != -1:
-                e = e_pos + len(end_m)
-                cleaned = (old[:s].rstrip() + "\n\n" + old[e:].lstrip()).strip()
-                if cleaned:
-                    rp.write_text(cleaned + "\n", encoding="utf-8")
-                else:
-                    rp.unlink(missing_ok=True)
-                removed_file = True
+    else:
+        removed_file = _strip_marker_block(rp)
+
+    cleaned_legacy: list[str] = []
+    if sc == "global":
+        cleaned_legacy = _cleanup_legacy_global_rules(ag)
+        if cleaned_legacy:
+            removed_file = True
 
     if CONFIG_PATH.is_file():
         try:
@@ -917,15 +1502,32 @@ def remove_host_rule(agent: str, target_dir: str | Path, scope: str = "project")
             dcfg = cfg.setdefault("delegate", {})
             hosts = dcfg.get("connected_hosts")
             if isinstance(hosts, list):
-                dcfg["connected_hosts"] = [
-                    h for h in hosts
-                    if not (isinstance(h, dict) and str(h.get("agent", "")).lower() == ag and str(h.get("target_dir", "")).lower() == str(tdir).lower())
-                ]
+                new_hosts = []
+                for h in hosts:
+                    if not isinstance(h, dict):
+                        continue
+                    h_ag = str(h.get("agent", "")).strip().lower()
+                    h_sc = str(h.get("scope", "project")).strip().lower() or "project"
+                    h_td = str(h.get("target_dir", "")).strip().lower()
+                    if sc == "global" and h_sc == "global" and h_ag == ag:
+                        continue
+                    if h_ag == ag and h_td == str(tdir).lower():
+                        continue
+                    new_hosts.append(h)
+                dcfg["connected_hosts"] = new_hosts
                 _save_config_atomic(cfg)
         except Exception:
             pass
 
-    return {"ok": True, "agent": ag, "scope": sc, "target_dir": str(tdir), "rule_path": str(rp), "removed": removed_file}
+    return {
+        "ok": True,
+        "agent": ag,
+        "scope": sc,
+        "target_dir": str(tdir),
+        "rule_path": str(rp),
+        "removed": removed_file,
+        "cleaned_legacy": cleaned_legacy,
+    }
 
 
 def cmd_install_rule(args: argparse.Namespace) -> int:
@@ -943,14 +1545,21 @@ def cmd_install_rule(args: argparse.Namespace) -> int:
 
     cli_bat = (BASE_DIR / "wincontrol.bat").resolve()
     content = _render_rule(agent, cli_bat, scope=scope)
+    kind = _rule_kind(agent, scope=scope, path=out_path)
+    extra_files: list[str] = []
 
-    if agent in ("antigravity", "cursor"):
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(content, encoding="utf-8")
-    elif agent in ("codex", "claude", "generic"):
+    if kind == "skill_dir":
+        _write_text_atomic_lf(out_path, content)
+        if agent == "codex":
+            yaml_path = out_path.parent / "agents" / "openai.yaml"
+            _write_text_atomic_lf(yaml_path, _render_codex_openai_yaml())
+            extra_files.append(str(yaml_path))
+    elif kind == "standalone_file":
+        _write_text_atomic_lf(out_path, content)
+    elif kind == "marker_block":
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if out_path.is_file():
-            old = out_path.read_text(encoding="utf-8")
+            old = out_path.read_text(encoding="utf-8", errors="replace")
             start_m, end_m = "<!-- WINCONTROL-DELEGATE:START -->", "<!-- WINCONTROL-DELEGATE:END -->"
             s = old.find(start_m)
             e_pos = old.find(end_m, s + len(start_m)) if s != -1 else -1
@@ -959,22 +1568,33 @@ def cmd_install_rule(args: argparse.Namespace) -> int:
                 new_txt = old[:s] + content.strip() + old[e:]
             else:
                 new_txt = old.rstrip() + "\n\n" + content
-            out_path.write_text(new_txt, encoding="utf-8")
+            _write_text_atomic_lf(out_path, new_txt)
         else:
-            out_path.write_text(content, encoding="utf-8")
+            _write_text_atomic_lf(out_path, content)
     else:
         print(f"Unsupported agent: {agent}", file=sys.stderr)
         return 2
 
+    cleaned_legacy: list[str] = []
+    if scope == "global":
+        cleaned_legacy = _cleanup_legacy_global_rules(agent)
+
     _record_connected_host(agent, target_dir, out_path, scope=scope)
 
+    trig = trigger_syntax_for_agent(agent)
     res = {
         "ok": True,
         "agent": agent,
         "scope": scope,
+        "kind": kind,
+        "skill_version": SKILL_VERSION,
         "rule_path": str(out_path),
+        "extra_files": extra_files,
+        "cleaned_legacy": cleaned_legacy,
         "cli_path": str(cli_bat),
-        "note": "新开一个对话即可生效（无需重启整个客户端）；随时可关闭顶部开关秒停或点移除无痕回滚。",
+        "trigger_syntax": trig,
+        "verify_prompt": f"{trig} 自检",
+        "note": f"新开一个对话输入「{trig} 自检」即可完成双向验证（无需重启客户端）；随时可关闭顶部开关秒停或点移除无痕回滚。",
     }
     _print_result(res, args.format)
     return 0
@@ -988,7 +1608,7 @@ def cmd_uninstall_rule(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="wincontrol", description="WinControl_MCP v0.3.0 Unified Duplex CLI")
+    p = argparse.ArgumentParser(prog="wincontrol", description=f"WinControl_MCP v{APP_VERSION} Unified Duplex CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     # delegate
@@ -1012,6 +1632,7 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--verify", default="", help="Verification command to run in bundle fallback mode")
     pd.add_argument("--detach", action="store_true", help="Run in background worker and return task_id immediately")
     pd.add_argument("--max-wait-sec", type=int, default=240, help="Max wait seconds")
+    pd.add_argument("--idle-timeout-sec", type=int, default=90, help="Idle no-progress timeout seconds (resets on DOM or MCP activity)")
     pd.add_argument("--format", choices=["json", "text"], default="json")
     pd.set_defaults(func=cmd_delegate)
 
@@ -1019,6 +1640,7 @@ def build_parser() -> argparse.ArgumentParser:
     pwk = sub.add_parser("_worker", help=argparse.SUPPRESS)
     pwk.add_argument("--task-id", required=True)
     pwk.add_argument("--max-wait-sec", type=int, default=240)
+    pwk.add_argument("--idle-timeout-sec", type=int, default=90)
     pwk.add_argument("--attach-any", action="store_true")
     pwk.add_argument("--context-file", action="append", default=[])
     pwk.set_defaults(func=cmd_worker)
@@ -1030,10 +1652,24 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("--format", choices=["json", "text"], default="json")
     pw.set_defaults(func=cmd_wait)
 
+    # harvest (zero-quota recovery from recorded conversation_url)
+    phv = sub.add_parser("harvest", help="Zero-quota harvest reply from an existing Gemini conversation URL")
+    phv.add_argument("task_id")
+    phv.add_argument("--url", default="", help="Optional explicit conversation URL override")
+    phv.add_argument("--wait-finish-sec", type=int, default=60, help="Max seconds to wait if Gemini is still finishing")
+    phv.add_argument("--format", choices=["json", "text"], default="json")
+    phv.set_defaults(func=cmd_harvest)
+
     # status
     ps = sub.add_parser("status", help="Show delegate task queue, human events, and cooldowns")
     ps.add_argument("--format", choices=["json", "text"], default="json")
     ps.set_defaults(func=cmd_status)
+
+    # ping
+    pp = sub.add_parser("ping", help="Verify gateway reachability and mark host-agent as verified")
+    pp.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/cursor/cli)")
+    pp.add_argument("--format", choices=["json", "text"], default="json")
+    pp.set_defaults(func=cmd_ping)
 
     # doctor
     pdoc = sub.add_parser("doctor", help="End-to-end health check for gateway, tunnel, Chrome CDP, and DevMode")
@@ -1041,15 +1677,15 @@ def build_parser() -> argparse.ArgumentParser:
     pdoc.set_defaults(func=cmd_doctor)
 
     # install-rule
-    pir = sub.add_parser("install-rule", help="Install delegation rule for Antigravity, Codex, Claude, Cursor, or generic")
+    pir = sub.add_parser("install-rule", help="Install unified Skill or project rule for Antigravity, Codex, Claude, Cursor, or generic")
     pir.add_argument("--agent", choices=["antigravity", "codex", "claude", "cursor", "generic"], required=True)
-    pir.add_argument("--scope", choices=["global", "project"], default="project", help="global (all projects) or project (single folder)")
+    pir.add_argument("--scope", choices=["global", "project"], default="project", help="global (native Skill for all projects) or project (single folder)")
     pir.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")
     pir.add_argument("--format", choices=["json", "text"], default="json")
     pir.set_defaults(func=cmd_install_rule)
 
     # uninstall-rule
-    pur = sub.add_parser("uninstall-rule", help="Safely remove installed delegation rule")
+    pur = sub.add_parser("uninstall-rule", help="Safely remove installed Skill or delegation rule")
     pur.add_argument("--agent", choices=["antigravity", "codex", "claude", "cursor", "generic"], required=True)
     pur.add_argument("--scope", choices=["global", "project"], default="project", help="global or project")
     pur.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")

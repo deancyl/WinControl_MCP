@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.1 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.3.3 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -402,7 +402,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.3.1")
+        self.root.title("WinControl MCP 控制台 v0.3.3")
         self.root.geometry("940x690")
         self.root.minsize(860, 620)
         self._tk_icon_photo: Any = None
@@ -506,7 +506,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.3.1 · 统一账号池 + 实时活动流 + 省额委派",
+            text="统一双工桌面引擎 v0.3.3 · 高稳态 CDP 引擎 + 跨端原生 Skill + 零额度拾取",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -1620,7 +1620,7 @@ class WinControlDesktopApp:
 
         ctk.CTkLabel(
             host_card,
-            text="💡 全局开关：点一次全机所有项目通用（Antigravity 写按需 Skill，绝不碰全局 GEMINI.md；Codex/Claude 仅追加标记块）；关掉开关即无痕回滚。如需仅限单个仓库试用，点右侧「+ 单项目」。",
+            text="💡 全局开关：三端均写入官方原生按需 Skill（零常驻污染，绝不碰全局 GEMINI.md / config.toml）；开启后点「验证」复制自检口令即可实机验通，关掉开关即无痕回滚。",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=11),
             anchor="w",
@@ -1632,17 +1632,17 @@ class WinControlDesktopApp:
         fixed_box = ctk.CTkFrame(host_card, fg_color="transparent")
         fixed_box.pack(fill="x", padx=10, pady=(0, 6))
         for ag_key, ag_title, ag_desc in [
-            ("antigravity", "Antigravity", "全局 Skill (~/.gemini/config/skills/wincontrol-delegate/)"),
-            ("codex", "Codex CLI", "全局规则 (~/.codex/AGENTS.md 标记块)"),
-            ("claude", "Claude Code", "全局规则 (~/.claude/CLAUDE.md 标记块)"),
+            ("antigravity", "Antigravity", "原生 Skill (~/.gemini/config/skills/wincontrol/ · /wincontrol)"),
+            ("codex", "Codex CLI", "原生 Skill ($CODEX_HOME/skills/wincontrol/ · $wincontrol)"),
+            ("claude", "Claude Code", "原生 Skill (~/.claude/skills/wincontrol/ · /wincontrol)"),
         ]:
             row = ctk.CTkFrame(fixed_box, corner_radius=6, fg_color="#172033")
             row.pack(fill="x", pady=3)
             var_sw = ctk.BooleanVar(value=False)
             self._local_agent_vars[ag_key] = var_sw
 
-            lbl_name = ctk.CTkLabel(row, text=ag_title, width=96, anchor="w", font=ctk.CTkFont(size=12, weight="bold"))
-            lbl_name.pack(side="left", padx=(10, 6), pady=6)
+            lbl_name = ctk.CTkLabel(row, text=ag_title, width=92, anchor="w", font=ctk.CTkFont(size=12, weight="bold"))
+            lbl_name.pack(side="left", padx=(10, 4), pady=6)
             lbl_st = ctk.CTkLabel(row, text="○ 未接入", text_color="#94a3b8", font=ctk.CTkFont(size=11))
             lbl_st.pack(side="left", padx=(0, 8))
             ctk.CTkLabel(row, text=ag_desc, text_color="#64748b", font=ctk.CTkFont(size=10)).pack(side="left")
@@ -1650,17 +1650,17 @@ class WinControlDesktopApp:
             ctk.CTkButton(
                 row,
                 text="+ 单项目",
-                width=68,
+                width=64,
                 height=22,
                 fg_color="#334155",
                 hover_color="#475569",
                 font=ctk.CTkFont(size=11),
                 command=lambda a=ag_key: self._install_host_rule_ui(a, force_scope="project"),
-            ).pack(side="right", padx=(4, 8), pady=5)
+            ).pack(side="right", padx=(3, 8), pady=5)
             btn_open = ctk.CTkButton(
                 row,
-                text="看规则",
-                width=56,
+                text="看 Skill",
+                width=58,
                 height=22,
                 fg_color="#1e293b",
                 hover_color="#334155",
@@ -1669,16 +1669,34 @@ class WinControlDesktopApp:
                 command=lambda a=ag_key: self._open_global_agent_rule(a),
             )
             btn_open.pack(side="right", padx=3, pady=5)
+            btn_act = ctk.CTkButton(
+                row,
+                text="验证",
+                width=66,
+                height=22,
+                fg_color="#0369a1",
+                hover_color="#0284c7",
+                font=ctk.CTkFont(size=11),
+                state="disabled",
+                command=lambda a=ag_key: self._handle_global_agent_action(a),
+            )
+            btn_act.pack(side="right", padx=3, pady=5)
             sw = ctk.CTkSwitch(
                 row,
                 text="全局",
-                width=74,
+                width=70,
                 variable=var_sw,
                 font=ctk.CTkFont(size=11, weight="bold"),
                 command=lambda a=ag_key: self._toggle_global_agent_switch(a),
             )
-            sw.pack(side="right", padx=(6, 6), pady=5)
-            self._local_agent_widgets[ag_key] = {"status": lbl_st, "open_btn": btn_open, "switch": sw}
+            sw.pack(side="right", padx=(6, 4), pady=5)
+            self._local_agent_widgets[ag_key] = {
+                "status": lbl_st,
+                "open_btn": btn_open,
+                "action_btn": btn_act,
+                "switch": sw,
+                "action_mode": "verify",
+            }
 
         # Project-scoped rules list (dynamically packed ONLY when single-project / Cursor integrations exist)
         self.delegate_hosts_frame = ctk.CTkFrame(host_card, corner_radius=6, fg_color="#0b1220", height=0)
@@ -1698,6 +1716,48 @@ class WinControlDesktopApp:
         if gt and gt[1].is_file():
             os.startfile(str(gt[1]))
 
+    def _handle_global_agent_action(self, agent: str) -> None:
+        wmap = self._local_agent_widgets.get(agent) or {}
+        mode = str(wmap.get("action_mode") or "verify")
+        if mode == "upgrade":
+            def _do_upgrade() -> None:
+                rc = delegate_cli.main(["install-rule", "--agent", agent, "--scope", "global", "--format", "json"])
+                if rc == 0:
+                    self.root.after(0, lambda: self._set_subtitle_flash(f"已将 {agent} 升级迁移至 v{delegate_cli.SKILL_VERSION} 原生 Skill（旧规则已无痕清理）"))
+                else:
+                    self.root.after(0, lambda: messagebox.showerror("升级失败", f"升级 {agent} Skill 失败，请检查目录写权限。", parent=self.root))
+                self._invalidate_delegate_cache()
+                self._refresh_once()
+
+            threading.Thread(target=_do_upgrade, daemon=True).start()
+            return
+
+        trig = delegate_cli.trigger_syntax_for_agent(agent)
+        verify_prompt = f"{trig} 自检"
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(verify_prompt)
+        except Exception:
+            pass
+
+        title_map = {"antigravity": "Antigravity", "codex": "Codex CLI / Desktop", "claude": "Claude Code"}
+        cname = title_map.get(agent, agent)
+        sandbox_tip = (
+            "\n\n• Codex Windows 提示：若开启了 unelevated 沙箱，首次调用工作区外 wincontrol.bat 时宿主可能会弹确认框，允许一次即可。"
+            if agent == "codex"
+            else ""
+        )
+        msg = (
+            f"已自动复制 {cname} 验证口令到剪贴板：\n\n"
+            f"    {verify_prompt}\n\n"
+            f"验证步骤（免重启客户端）：\n"
+            f"1. 在 {cname} 中新开一个对话，直接 Ctrl+V 发送上面这句口令。\n"
+            f"2. 客户端将执行只读命令 `wincontrol ping --host-agent {agent}`。\n"
+            f"3. 跑通后，控制台本行状态会自动点亮为「● 已验证 · 刚刚」！{sandbox_tip}"
+        )
+        self._set_subtitle_flash(f"已复制验证口令「{verify_prompt}」到剪贴板")
+        messagebox.showinfo(f"{cname} 双向实机验证", msg, parent=self.root)
+
     def _toggle_global_agent_switch(self, agent: str) -> None:
         want_on = bool(self._local_agent_vars[agent].get())
 
@@ -1707,15 +1767,16 @@ class WinControlDesktopApp:
                 if rc != 0:
                     self.root.after(0, lambda: (
                         self._local_agent_vars[agent].set(False),
-                        messagebox.showerror("接入失败", f"写入 {agent} 全局规则失败，请检查目录写权限。", parent=self.root),
+                        messagebox.showerror("接入失败", f"写入 {agent} 全局 Skill 失败，请检查目录写权限。", parent=self.root),
                     ))
                     return
-                self.root.after(0, lambda: self._set_subtitle_flash(f"已全局接入 {agent}（新开对话即生效，免重启客户端）"))
+                trig = delegate_cli.trigger_syntax_for_agent(agent)
+                self.root.after(0, lambda t=trig: self._set_subtitle_flash(f"已安装 {agent} 原生 Skill（新开对话输入「{t} 自检」即可验通）"))
             else:
                 gt = delegate_cli.global_rule_target(agent)
                 tdir = gt[0] if gt else Path.home()
                 delegate_cli.remove_host_rule(agent, tdir, scope="global")
-                self.root.after(0, lambda: self._set_subtitle_flash(f"已无痕移除 {agent} 全局接入"))
+                self.root.after(0, lambda: self._set_subtitle_flash(f"已无痕移除 {agent} 全局 Skill"))
             self._invalidate_delegate_cache()
             self._refresh_once()
 
@@ -1748,16 +1809,23 @@ class WinControlDesktopApp:
             headers = {"Content-Type": "application/json"}
             if token:
                 headers["Authorization"] = f"Bearer {token}"
-            for cid in client_ids:
-                payload = json.dumps({"client_id": cid, "account": target_acc_label, "task": ""}).encode("utf-8")
-                req = urllib.request.Request(f"http://{host}:{port}/_internal/clients/rename", data=payload, headers=headers, method="POST")
-                try:
-                    with delegate_cli._NO_PROXY_OPENER.open(req, timeout=4.0):
-                        pass
-                except Exception:
-                    pass
+            payload = json.dumps({"client_ids": client_ids, "account": target_acc_label, "task": ""}).encode("utf-8")
+            req = urllib.request.Request(f"http://{host}:{port}/_internal/clients/alias", data=payload, headers=headers, method="POST")
+            ok_claim = False
+            err_msg = ""
+            try:
+                with delegate_cli._NO_PROXY_OPENER.open(req, timeout=4.0) as resp:
+                    body = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+                    ok_claim = bool(body.get("ok"))
+                    if not ok_claim:
+                        err_msg = str(body.get("error") or "未知错误")
+            except Exception as exc:
+                err_msg = str(exc)
             self._invalidate_delegate_cache()
-            self.root.after(0, lambda: self._set_subtitle_flash(f"已将未认领连接归入账号「{target_acc_label}」"))
+            if ok_claim:
+                self.root.after(0, lambda: self._set_subtitle_flash(f"已将未认领连接归入账号「{target_acc_label}」"))
+            else:
+                self.root.after(0, lambda e=err_msg: messagebox.showerror("归入失败", f"归入账号失败：{e}", parent=self.root))
             self._refresh_once()
 
         threading.Thread(target=_do, daemon=True).start()
@@ -1988,12 +2056,14 @@ class WinControlDesktopApp:
                 if scope == "global":
                     gt = delegate_cli.global_rule_target(agent)
                     loc = str(gt[1]) if gt else "全局目录"
+                    trig = delegate_cli.trigger_syntax_for_agent(agent)
                     tip = (
-                        f"已为 {agent} 完成【全局接入】！\n写入位置：{loc}\n\n"
-                        f"使用方式（无需重启客户端，新开一个对话即生效）：\n"
-                        f"• 明确调用：直接说「用 wincontrol 省额委派给 Gemini 做：...」\n"
+                        f"已为 {agent} 安装【全局原生 Skill v{delegate_cli.SKILL_VERSION}】！\n写入位置：{loc}\n\n"
+                        f"使用与验证（免重启客户端，新开对话即生效）：\n"
+                        f"• 一键自检：在新对话发送「{trig} 自检」即可点亮控制台「已验证」绿灯\n"
+                        f"• 明确调用：直接输入「{trig} 帮我...」或「用 wincontrol ...」\n"
                         f"• 随时秒停：关闭顶部「省额委派模式」总开关立即拦截（免重启）\n"
-                        f"• 无痕回滚：点击下方列表右侧「移除」即可彻底还原"
+                        f"• 无痕回滚：关闭对应开关即可彻底清理 Skill 目录"
                     )
                 else:
                     tip = (
@@ -2011,9 +2081,9 @@ class WinControlDesktopApp:
         scope_cn = "全局" if scope == "global" else "单项目"
         if not messagebox.askyesno(
             "无痕移除接入",
-            f"确定移除 {agent} 的【{scope_cn}】派单规则吗？\n目录：{target_dir}\n\n"
-            "• Antigravity：直接删除独立规则/Skill 文件\n"
-            "• Codex / Claude：仅精准剥离 WinControl 标记块，绝不动你原有内容",
+            f"确定移除 {agent} 的【{scope_cn}】派单 Skill / 规则吗？\n目录：{target_dir}\n\n"
+            "• 全局模式：安全删除 WinControl 托管的 SKILL.md（及 Codex agents/openai.yaml）并剥离历史旧标记块\n"
+            "• 单项目模式：仅删除独立规则文件或精准剥离标记块，绝不动你原有内容",
             parent=self.root,
         ):
             return
@@ -2300,15 +2370,35 @@ class WinControlDesktopApp:
             if var_sw is not None and bool(var_sw.get()) != bool(info["connected"]):
                 var_sw.set(bool(info["connected"]))
             if wmap:
-                if info["connected"]:
-                    self._cfg_if_changed(f"ag_st_{ag_key}", wmap["status"], text="● 全局已接入", text_color="#4ade80")
+                st_lvl = str(info.get("status_level", "uninstalled"))
+                st_txt = str(info.get("status_text", "未接入"))
+                if st_lvl == "verified":
+                    self._cfg_if_changed(f"ag_st_{ag_key}", wmap["status"], text=f"● {st_txt}", text_color="#4ade80")
                     self._cfg_if_changed(f"ag_ob_{ag_key}", wmap["open_btn"], state="normal")
+                    wmap["action_mode"] = "verify"
+                    self._cfg_if_changed(f"ag_act_{ag_key}", wmap["action_btn"], text="验证", fg_color="#0369a1", hover_color="#0284c7", state="normal")
+                elif st_lvl == "installed_unverified":
+                    self._cfg_if_changed(f"ag_st_{ag_key}", wmap["status"], text=f"◐ {st_txt}", text_color="#38bdf8")
+                    self._cfg_if_changed(f"ag_ob_{ag_key}", wmap["open_btn"], state="normal")
+                    wmap["action_mode"] = "verify"
+                    self._cfg_if_changed(f"ag_act_{ag_key}", wmap["action_btn"], text="验证", fg_color="#0369a1", hover_color="#0284c7", state="normal")
+                elif st_lvl == "needs_attention":
+                    self._cfg_if_changed(f"ag_st_{ag_key}", wmap["status"], text=f"⚠ {st_txt}", text_color="#fbbf24")
+                    self._cfg_if_changed(f"ag_ob_{ag_key}", wmap["open_btn"], state="normal")
+                    wmap["action_mode"] = "upgrade"
+                    self._cfg_if_changed(f"ag_act_{ag_key}", wmap["action_btn"], text="升级迁移", fg_color="#d97706", hover_color="#b45309", state="normal")
                 else:
-                    self._cfg_if_changed(f"ag_st_{ag_key}", wmap["status"], text="○ 未接入", text_color="#94a3b8")
+                    un_txt = "○ 未接入" if info.get("host_detected", True) else "○ 未检测到客户端"
+                    self._cfg_if_changed(f"ag_st_{ag_key}", wmap["status"], text=un_txt, text_color="#94a3b8")
                     self._cfg_if_changed(f"ag_ob_{ag_key}", wmap["open_btn"], state="disabled")
+                    wmap["action_mode"] = "verify"
+                    self._cfg_if_changed(f"ag_act_{ag_key}", wmap["action_btn"], text="验证", fg_color="#1e293b", hover_color="#334155", state="disabled")
 
         proj_items = local_sum["project_items"]
-        hosts_sig = json.dumps([(h.get("agent"), h.get("scope"), h.get("target_dir"), h.get("valid")) for h in proj_items], sort_keys=True)
+        hosts_sig = json.dumps(
+            [(h.get("agent"), h.get("scope"), h.get("target_dir"), h.get("valid"), h.get("needs_upgrade"), h.get("status_text")) for h in proj_items],
+            sort_keys=True,
+        )
         if hosts_sig != self._last_delegate_hosts_sig:
             self._last_delegate_hosts_sig = hosts_sig
             for w in self.delegate_hosts_frame.winfo_children():
@@ -2325,8 +2415,9 @@ class WinControlDesktopApp:
                     h_row = ctk.CTkFrame(self.delegate_hosts_frame, corner_radius=5, fg_color="#172033")
                     h_row.pack(fill="x", padx=2, pady=2)
                     is_v = bool(h.get("valid"))
+                    needs_up = bool(h.get("needs_upgrade"))
                     dot = "●" if is_v else "○"
-                    col = "#4ade80" if is_v else "#f97316"
+                    col = "#fbbf24" if (is_v and needs_up) else ("#4ade80" if is_v else "#f97316")
                     ag = str(h.get("agent", "")).capitalize()
                     sc = str(h.get("scope", "project") or "project")
                     tdir = str(h.get("target_dir", ""))
@@ -2355,6 +2446,23 @@ class WinControlDesktopApp:
                             fg_color="#334155",
                             command=lambda p=rpath: os.startfile(p),
                         ).pack(side="right", padx=3, pady=3)
+                        if needs_up:
+                            ctk.CTkButton(
+                                h_row,
+                                text="升级",
+                                width=52,
+                                height=20,
+                                fg_color="#d97706",
+                                hover_color="#b45309",
+                                command=lambda a=h["agent"], td=tdir, s=sc: threading.Thread(
+                                    target=lambda: (
+                                        delegate_cli.main(["install-rule", "--agent", a, "--scope", s, "--target", td, "--format", "json"]),
+                                        self.root.after(0, lambda: self._set_subtitle_flash(f"已升级 {a} 单项目规则至 v{delegate_cli.SKILL_VERSION}")),
+                                        self._refresh_delegate_async(),
+                                    ),
+                                    daemon=True,
+                                ).start(),
+                            ).pack(side="right", padx=3, pady=3)
                     else:
                         ctk.CTkButton(
                             h_row,

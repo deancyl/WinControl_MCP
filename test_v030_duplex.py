@@ -413,8 +413,13 @@ def test_audit_hardening() -> None:
 
                 rc_g1 = delegate_cli.main(["install-rule", "--agent", "antigravity", "--scope", "global", "--format", "json"])
                 rc_g2 = delegate_cli.main(["install-rule", "--agent", "codex", "--scope", "global", "--format", "json"])
-                agy_skill = fake_home / ".gemini" / "config" / "skills" / "wincontrol-delegate" / "SKILL.md"
-                check("audit_global_install_ok", rc_g1 == 0 and rc_g2 == 0 and agy_skill.is_file())
+                agy_skill = fake_home / ".gemini" / "config" / "skills" / "wincontrol" / "SKILL.md"
+                codex_skill = fake_home / ".codex" / "skills" / "wincontrol" / "SKILL.md"
+                codex_yaml = fake_home / ".codex" / "skills" / "wincontrol" / "agents" / "openai.yaml"
+                check(
+                    "audit_global_install_ok",
+                    rc_g1 == 0 and rc_g2 == 0 and agy_skill.is_file() and codex_skill.is_file() and codex_yaml.is_file(),
+                )
                 check("audit_global_never_touches_gemini_md", not (fake_home / ".gemini" / "GEMINI.md").exists())
 
                 found_g = delegate_cli.scan_connected_hosts({"allowed_roots": [], "delegate": {}})
@@ -425,12 +430,14 @@ def test_audit_hardening() -> None:
                 )
 
                 delegate_cli.remove_host_rule("antigravity", agy_skill.parent, scope="global")
-                delegate_cli.remove_host_rule("codex", codex_dir, scope="global")
+                delegate_cli.remove_host_rule("codex", codex_skill.parent, scope="global")
                 codex_after = (codex_dir / "AGENTS.md").read_text(encoding="utf-8")
                 check(
                     "audit_global_clean_rollback",
                     (not agy_skill.exists())
                     and (not agy_skill.parent.exists())
+                    and (not codex_skill.exists())
+                    and (not codex_skill.parent.exists())
                     and ("Do not delete me." in codex_after)
                     and ("WINCONTROL-DELEGATE:START" not in codex_after),
                 )

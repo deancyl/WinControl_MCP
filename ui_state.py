@@ -251,12 +251,16 @@ def build_unified_activity_feed(
             for act in (bucket.get("recent_actions") or []):
                 if not isinstance(act, dict):
                     continue
+                ok = bool(act.get("ok", True))
+                tool_name = str(act.get("tool") or "").strip().lower()
+                # Skip noisy protocol-level handshakes (initialize / tools/list) unless failed
+                if ok and tool_name in ("initialize", "tools/list", "notifications/initialized"):
+                    continue
                 ts = float(act.get("ts", 0.0) or 0.0)
                 act_zh = str(act.get("action_zh") or act.get("tool") or "操作")
                 svc = str(act.get("service_label") or "MCP")
                 summ = str(act.get("summary") or "").strip()
                 dur = int(act.get("duration_ms", 0) or 0)
-                ok = bool(act.get("ok", True))
                 dur_txt = f"{dur}ms" if dur > 0 else ""
                 items.append({
                     "kind": "forward",
@@ -313,16 +317,45 @@ def build_unified_activity_feed(
     return items[:limit]
 
 
-def summarize_local_agents(hosts: list[dict[str, Any]] | None) -> dict[str, Any]:
+def _format_relative_age(ts: float, now: float | None = None) -> str:
+    if ts <= 0:
+        return ""
+    cur = time.time() if now is None else float(now)
+    diff = max(0, int(cur - ts))
+    if diff < 60:
+        return "刚刚"
+    if diff < 3600:
+        return f"{diff // 60} 分钟前"
+    if diff < 86400:
+        return f"{diff // 3600} 小时前"
+    return f"{diff // 86400} 天前"
+
+
+def summarize_local_agents(hosts: list[dict[str, Any]] | None, *, now: float | None = None) -> dict[str, Any]:
     """Group disk-verified host rules into fixed global rows (Antigravity/Codex/Claude) + project items."""
+    verifications = delegate_cli.load_host_verifications()
     global_rows: dict[str, dict[str, Any]] = {}
     for ag in ("antigravity", "codex", "claude"):
         gt = delegate_cli.global_rule_target(ag)
+        vrec = verifications.get(ag) or {}
+        last_ver = float(vrec.get("last_verified_at", 0.0) or 0.0)
+        trig = delegate_cli.trigger_syntax_for_agent(ag)
         global_rows[ag] = {
             "agent": ag,
             "connected": False,
             "rule_path": str(gt[1]) if gt else "",
             "target_dir": str(gt[0]) if gt else "",
+            "installed_version": "",
+            "latest_version": delegate_cli.SKILL_VERSION,
+            "needs_upgrade": False,
+            "cli_path_valid": True,
+            "legacy_rule_found": False,
+            "host_detected": delegate_cli.detect_host_installed(ag),
+            "trigger_syntax": trig,
+            "verify_prompt": f"{trig} 自检",
+            "last_verified_at": last_ver,
+            "verified_age_text": _format_relative_age(last_ver, now=now) if last_ver > 0 else "",
+            "status_level": "uninstalled",
             "status_text": "未接入",
         }
 
@@ -334,11 +367,41 @@ def summarize_local_agents(hosts: list[dict[str, Any]] | None) -> dict[str, Any]
         sc = str(h.get("scope", "project") or "project").strip().lower()
         is_v = bool(h.get("valid", False))
         if sc == "global" and ag in global_rows:
+            row = global_rows[ag]
             if is_v:
-                global_rows[ag]["connected"] = True
-                global_rows[ag]["rule_path"] = str(h.get("rule_path", "") or global_rows[ag]["rule_path"])
-                global_rows[ag]["target_dir"] = str(h.get("target_dir", "") or global_rows[ag]["target_dir"])
-                global_rows[ag]["status_text"] = "全局已接入"
+                row["connected"] = True
+                row["rule_path"] = str(h.get("rule_path", "") or row["rule_path"])
+                row["target_dir"] = str(h.get("target_dir", "") or row["target_dir"])
+                inst_ver = str(h.get("installed_version", "") or "")
+                needs_up = bool(h.get("needs_upgrade", False))
+                cli_ok = bool(h.get("cli_path_valid", True))
+                legacy = bool(h.get("legacy_rule_found", False))
+                last_ver = float(h.get("last_verified_at", 0.0) or row["last_verified_at"] or 0.0)
+                if "host_detected" in h:
+                    row["host_detected"] = bool(h.get("host_detected"))
+                row["installed_version"] = inst_ver
+                row["needs_upgrade"] = needs_up
+                row["cli_path_valid"] = cli_ok
+                row["legacy_rule_found"] = legacy
+                row["last_verified_at"] = last_ver
+                row["verified_age_text"] = _format_relative_age(last_ver, now=now) if last_ver > 0 else ""
+
+                if not cli_ok:
+                    row["status_level"] = "needs_attention"
+                    row["status_text"] = "Skill 路径失效 · 需修复"
+                elif legacy or needs_up:
+                    row["status_level"] = "needs_attention"
+                    row["status_text"] = (
+                        f"旧规则待迁移至 v{delegate_cli.SKILL_VERSION}"
+                        if legacy
+                        else f"v{inst_ver or '?'} · 可升级至 v{delegate_cli.SKILL_VERSION}"
+                    )
+                elif last_ver > 0:
+                    row["status_level"] = "verified"
+                    row["status_text"] = f"已验证 · {row['verified_age_text']}"
+                else:
+                    row["status_level"] = "installed_unverified"
+                    row["status_text"] = f"已安装 v{inst_ver or delegate_cli.SKILL_VERSION} · 待验证"
         else:
             project_items.append(h)
 
@@ -346,4 +409,5 @@ def summarize_local_agents(hosts: list[dict[str, Any]] | None) -> dict[str, Any]
         "global_rows": global_rows,
         "project_items": project_items,
         "total_valid": sum(1 for r in global_rows.values() if r["connected"]) + sum(1 for p in project_items if p.get("valid")),
+        "total_verified": sum(1 for r in global_rows.values() if r["status_level"] == "verified"),
     }
