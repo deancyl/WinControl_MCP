@@ -539,18 +539,8 @@ class WinControlDesktopApp:
 
         right_st = ctk.CTkFrame(bar, fg_color="transparent")
         right_st.grid(row=0, column=3, padx=(6, 14), pady=8, sticky="e")
-        self.lbl_badge = ctk.CTkLabel(right_st, text="L1 | Remote: OFF", text_color="#38bdf8", font=ctk.CTkFont(size=12, weight="bold"))
+        self.lbl_badge = ctk.CTkLabel(right_st, text="L1 | Remote: OFF | 委派: OFF", text_color="#38bdf8", font=ctk.CTkFont(size=12, weight="bold"))
         self.lbl_badge.pack(side="left", padx=(0, 8))
-        self.btn_delegate_mode = ctk.CTkButton(
-            right_st,
-            text="委派: 关闭",
-            width=88,
-            fg_color="#334155",
-            hover_color="#15803d",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=self._toggle_delegate_mode,
-        )
-        self.btn_delegate_mode.pack(side="left", padx=(0, 6))
         self.btn_pause_writes = ctk.CTkButton(
             right_st,
             text="暂停写入",
@@ -1617,38 +1607,42 @@ class WinControlDesktopApp:
         parent.grid_rowconfigure(1, weight=1)
         parent.grid_rowconfigure(3, weight=1)
 
-        # 0. Three Honest Status Lamps Bar
+        # 0. Unified Top Bar: Left = Standard Switch (Control), Right = Read-only Status Chips
         lamps = ctk.CTkFrame(parent, corner_radius=8, fg_color="#0f172a", border_width=1, border_color="#1e293b")
         lamps.grid(row=0, column=0, padx=6, pady=(6, 6), sticky="ew")
-        lamps.grid_columnconfigure((0, 1, 2), weight=1)
 
-        self.btn_lamp_mode = ctk.CTkButton(
+        self.sw_delegate_tab = ctk.CTkSwitch(
             lamps,
-            text="○ 委派模式：已关闭（点此开启）",
-            height=28,
-            fg_color="#1e293b",
-            hover_color="#15803d",
-            text_color="#fbbf24",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            command=self._toggle_delegate_mode,
+            text="省额委派模式",
+            variable=self.var_delegate_enabled,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._on_delegate_switch_toggled,
         )
-        self.btn_lamp_mode.grid(row=0, column=0, padx=8, pady=7, sticky="ew")
-
-        self.lbl_lamp_browser = ctk.CTkLabel(
-            lamps,
-            text="○ Gemini 通道：检测中...",
-            text_color="#94a3b8",
-            font=ctk.CTkFont(size=12, weight="bold"),
-        )
-        self.lbl_lamp_browser.grid(row=0, column=1, padx=8, pady=7)
+        self.sw_delegate_tab.pack(side="left", padx=(14, 16), pady=8)
 
         self.lbl_lamp_hosts = ctk.CTkLabel(
             lamps,
-            text="○ 本地工具：检测中...",
+            text="本地工具：检测中...",
+            fg_color="#1e293b",
+            corner_radius=6,
             text_color="#94a3b8",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=ctk.CTkFont(size=11, weight="bold"),
+            padx=10,
+            pady=4,
         )
-        self.lbl_lamp_hosts.grid(row=0, column=2, padx=8, pady=7)
+        self.lbl_lamp_hosts.pack(side="right", padx=(6, 12), pady=7)
+
+        self.lbl_lamp_browser = ctk.CTkLabel(
+            lamps,
+            text="Gemini 通道：检测中...",
+            fg_color="#1e293b",
+            corner_radius=6,
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            padx=10,
+            pady=4,
+        )
+        self.lbl_lamp_browser.pack(side="right", padx=6, pady=7)
 
         # 1. Step 1 Card: Prepare Gemini Accounts
         step1 = ctk.CTkFrame(parent, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
@@ -1991,13 +1985,14 @@ class WinControlDesktopApp:
         hosts: list[dict[str, Any]],
     ) -> None:
         del_enabled = bool((cfg.get("delegate") or {}).get("enabled", False))
-        # Sync top bar pill & home tab switch
-        if del_enabled:
-            self._cfg_if_changed("btn_delegate_mode", self.btn_delegate_mode, text="委派: 开启", fg_color="#15803d", hover_color="#166534", text_color="#ffffff")
-        else:
-            self._cfg_if_changed("btn_delegate_mode", self.btn_delegate_mode, text="委派: 关闭", fg_color="#334155", hover_color="#15803d", text_color="#cbd5e1")
+        # Sync home & tab switches (same BooleanVar)
         if bool(self.var_delegate_enabled.get()) != del_enabled:
             self.var_delegate_enabled.set(del_enabled)
+        # Update compact top status badge cleanly without extra cluttered buttons
+        prof_b = str(st.get("profile", "L1"))
+        ui_b = str(st.get("ui_mode", "off")).upper()
+        del_b = "ON" if del_enabled else "OFF"
+        self._cfg_if_changed("lbl_badge_full", self.lbl_badge, text=f"{prof_b} | Remote: {ui_b} | 委派: {del_b}")
 
         human_events = list(d_snap.get("human_events") or [])
         if human_events:
@@ -2019,20 +2014,15 @@ class WinControlDesktopApp:
         if self._current_tab != "省额委派":
             return
 
-        # Update 3 Honest Status Lamps
-        if del_enabled:
-            self._cfg_if_changed("btn_lamp_mode", self.btn_lamp_mode, text="● 委派模式：已开启（点此关闭）", fg_color="#14532d", text_color="#4ade80")
-        else:
-            self._cfg_if_changed("btn_lamp_mode", self.btn_lamp_mode, text="○ 委派模式：已关闭（点此开启）", fg_color="#1e293b", text_color="#fbbf24")
-
+        # Update unified read-only status chips on the right of the master switch
         n_cdp = sum(1 for p in probes if p.get("cdp_reachable"))
         n_mcp = sum(1 for p in probes if p.get("cdp_reachable") and p.get("mcp_ready"))
         if n_mcp > 0:
-            self._cfg_if_changed("lbl_lamp_browser", self.lbl_lamp_browser, text=f"● Gemini 通道：已连上 ({n_mcp} 完整模式)", text_color="#4ade80")
+            self._cfg_if_changed("lbl_lamp_browser", self.lbl_lamp_browser, text=f"● Gemini 通道：已连上 ({n_mcp} 完整模式)", text_color="#4ade80", fg_color="#14532d")
         elif n_cdp > 0:
-            self._cfg_if_changed("lbl_lamp_browser", self.lbl_lamp_browser, text=f"● Gemini 通道：已连上 ({n_cdp} 简化模式)", text_color="#fbbf24")
+            self._cfg_if_changed("lbl_lamp_browser", self.lbl_lamp_browser, text=f"● Gemini 通道：已连上 ({n_cdp} 简化模式)", text_color="#fbbf24", fg_color="#451a03")
         else:
-            self._cfg_if_changed("lbl_lamp_browser", self.lbl_lamp_browser, text="○ Gemini 通道：浏览器未启动", text_color="#f97316")
+            self._cfg_if_changed("lbl_lamp_browser", self.lbl_lamp_browser, text="○ Gemini 通道：浏览器未启动", text_color="#f97316", fg_color="#1e293b")
 
         valid_hosts = [h for h in hosts if h.get("valid")]
         last_ok = d_snap.get("last_verified")
@@ -2041,9 +2031,9 @@ class WinControlDesktopApp:
             hhmm = time.strftime("%H:%M", time.localtime(float(last_ok["finished_at"])))
             ver_tag = f" · ✓ 已跑通 {hhmm}"
         if valid_hosts:
-            self._cfg_if_changed("lbl_lamp_hosts", self.lbl_lamp_hosts, text=f"● 本地工具：已接入 {len(valid_hosts)} 项{ver_tag}", text_color="#4ade80")
+            self._cfg_if_changed("lbl_lamp_hosts", self.lbl_lamp_hosts, text=f"● 本地工具：已接入 {len(valid_hosts)} 项{ver_tag}", text_color="#4ade80", fg_color="#14532d")
         else:
-            self._cfg_if_changed("lbl_lamp_hosts", self.lbl_lamp_hosts, text=f"○ 本地工具：尚未接入{ver_tag}", text_color="#94a3b8")
+            self._cfg_if_changed("lbl_lamp_hosts", self.lbl_lamp_hosts, text=f"○ 本地工具：尚未接入{ver_tag}", text_color="#94a3b8", fg_color="#1e293b")
 
         tasks = list(d_snap.get("tasks") or [])
         cooldowns = dict(d_snap.get("cooldowns") or {})
