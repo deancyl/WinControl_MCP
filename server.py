@@ -430,29 +430,58 @@ def _is_under_root(target: Path, root: Path) -> bool:
 
 
 def _effective_allowed_roots() -> list[Path]:
-    """Return configured ALLOWED_ROOTS plus active isolated worktree paths."""
+    """Return configured ALLOWED_ROOTS plus active isolated worktree paths (fast in-memory path)."""
     roots = list(ALLOWED_ROOTS)
     try:
-        for t in TASK_BUS.list_tasks(limit=20):
-            if t.get("status") in task_bus.ACTIVE_STATES and t.get("worktree_path"):
-                wp = Path(str(t["worktree_path"])).resolve()
-                if wp.exists() and wp not in roots:
-                    roots.append(wp)
+        for wp_str in TASK_BUS.get_active_worktree_paths():
+            wp = Path(wp_str).resolve()
+            if wp.exists() and wp not in roots:
+                roots.append(wp)
     except Exception:
         pass
     return roots
 
 
-def _check_task_write_fences(fp: Path) -> tuple[bool, str]:
-    """Enforce active delegate task write fences (allow_write / forbid_write)."""
+def _is_delegate_enabled() -> bool:
+    """Hot-read `delegate.enabled` from config.json (default False for fail-closed safety)."""
     try:
+        cfg_now = _load_config()
+        dcfg = cfg_now.get("delegate")
+        if isinstance(dcfg, dict):
+            return bool(dcfg.get("enabled", False))
+    except Exception:
+        pass
+    return False
+
+
+def _set_delegate_enabled(enabled: bool) -> bool:
+    cfg_now = _load_config()
+    dcfg = cfg_now.setdefault("delegate", {})
+    if not isinstance(dcfg, dict):
+        dcfg = {}
+        cfg_now["delegate"] = dcfg
+    dcfg["enabled"] = bool(enabled)
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg_now, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)
+    _audit("delegate_mode_toggle", f"enabled={bool(enabled)}")
+    return bool(enabled)
+
+
+def _check_task_write_fences(fp: Path) -> tuple[bool, str]:
+    """Enforce active delegate task write fences ONLY for files inside that task's cwd."""
+    try:
+        fp_res = fp.resolve()
         fences = TASK_BUS.get_active_write_fences()
         for f in fences:
             cwd = f.get("cwd", "")
             if not cwd:
                 continue
+            cwd_res = Path(cwd).resolve()
+            if not _is_under_root(fp_res, cwd_res):
+                continue
             ok, msg = task_bus.check_write_fence(
-                fp, cwd, allow_write=f.get("allow_write", []), forbid_write=f.get("forbid_write", [])
+                fp_res, cwd_res, allow_write=f.get("allow_write", []), forbid_write=f.get("forbid_write", [])
             )
             if not ok:
                 return False, msg
@@ -3713,6 +3742,14 @@ def win_git(
 def win_get_pending_task(task_id: str = "") -> str:
     """Claim the pending delegated task dispatched by a local host agent (Antigravity/Codex/CLI) and return its instructions, working directory, and write fence constraints."""
     try:
+        if not _is_delegate_enabled():
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "省额委派模式当前已关闭，请在 WinControl 控制台开启「省额委派」开关后重试。",
+                },
+                ensure_ascii=False,
+            )
         task = TASK_BUS.claim_pending_task(task_id.strip())
         if not task:
             return json.dumps({"ok": False, "error": "No pending delegated task found."}, ensure_ascii=False)
@@ -4738,6 +4775,7 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             "/_internal/delegate/wait",
             "/_internal/delegate/cooldown",
             "/_internal/delegate/cancel",
+            "/_internal/delegate/toggle",
         ):
             headers = dict(scope.get("headers", []))
             if not _is_strict_local_request(scope, headers):
@@ -4835,10 +4873,18 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             if path == "/_internal/delegate/tasks":
                 resp = JSONResponse({
                     "ok": True,
+                    "enabled": _is_delegate_enabled(),
+                    "last_verified": TASK_BUS.get_last_verified_success(),
                     "tasks": TASK_BUS.list_tasks(limit=40),
                     "human_events": TASK_BUS.get_active_human_events(),
                     "cooldowns": TASK_BUS.list_cooldowns(),
                 })
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/delegate/toggle" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                new_en = _set_delegate_enabled(bool(body.get("enabled", False)))
+                resp = JSONResponse({"ok": True, "enabled": new_en})
                 await resp(scope, receive, send)
                 return
             if path == "/_internal/delegate/task":
@@ -4852,6 +4898,17 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 await resp(scope, receive, send)
                 return
             if path == "/_internal/delegate/create" and scope.get("method", "GET") == "POST":
+                if not _is_delegate_enabled():
+                    resp = JSONResponse(
+                        {
+                            "ok": False,
+                            "error": "delegate_disabled",
+                            "message": "省额委派模式当前已关闭。请在 WinControl 控制台顶部或首页开启「省额委派」总开关后重试。",
+                        },
+                        status_code=403,
+                    )
+                    await resp(scope, receive, send)
+                    return
                 body = await _read_json_body()
                 t = TASK_BUS.create_task(
                     prompt=str(body.get("prompt", "") or ""),

@@ -98,19 +98,28 @@ def default_profiles_dir() -> Path:
     return Path(local_app) / "WinControl_MCP" / "profiles"
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _http_get_json(url: str, timeout: float = 3.0) -> Any:
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
 def _http_put_json(url: str, timeout: float = 4.0) -> Any:
     req = urllib.request.Request(url, method="PUT")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
-def is_cdp_reachable(port: int, host: str = "127.0.0.1", timeout: float = 1.5) -> tuple[bool, dict[str, Any]]:
+def is_cdp_reachable(port: int, host: str = "127.0.0.1", timeout: float = 0.8) -> tuple[bool, dict[str, Any]]:
+    try:
+        # Fast TCP pre-check (0.2s) so unopened ports on Windows never stall tray polling for 2s
+        with socket.create_connection((host, int(port)), timeout=min(0.2, float(timeout))):
+            pass
+    except OSError:
+        return False, {}
     try:
         info = _http_get_json(f"http://{host}:{int(port)}/json/version", timeout=timeout)
         return isinstance(info, dict) and bool(info.get("webSocketDebuggerUrl")), info if isinstance(info, dict) else {}

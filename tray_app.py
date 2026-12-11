@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.1 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.3.0 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -401,7 +401,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.3.1")
+        self.root.title("WinControl MCP 控制台 v0.3.0")
         self.root.geometry("940x690")
         self.root.minsize(860, 620)
         self._tk_icon_photo: Any = None
@@ -452,6 +452,8 @@ class WinControlDesktopApp:
         self._last_cf_heal_ts = 0.0
         self._delegate_snap: dict[str, Any] = {}
         self._delegate_probe: list[dict[str, Any]] = []
+        self._delegate_hosts: list[dict[str, Any]] = []
+        self._last_cdp_probe_mono: float = 0.0
         self._last_delegate_sig: str = ""
         self._notified_human_tasks: set[str] = set()
 
@@ -498,7 +500,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.3.1 · Gemini 控本机 + Antigravity / Codex 省额委派",
+            text="统一双工桌面引擎 v0.3.0 · Gemini 控本机 + Antigravity / Codex 省额委派",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
         )
@@ -539,6 +541,16 @@ class WinControlDesktopApp:
         right_st.grid(row=0, column=3, padx=(6, 14), pady=8, sticky="e")
         self.lbl_badge = ctk.CTkLabel(right_st, text="L1 | Remote: OFF", text_color="#38bdf8", font=ctk.CTkFont(size=12, weight="bold"))
         self.lbl_badge.pack(side="left", padx=(0, 8))
+        self.btn_delegate_mode = ctk.CTkButton(
+            right_st,
+            text="委派: 关闭",
+            width=88,
+            fg_color="#334155",
+            hover_color="#15803d",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._toggle_delegate_mode,
+        )
+        self.btn_delegate_mode.pack(side="left", padx=(0, 6))
         self.btn_pause_writes = ctk.CTkButton(
             right_st,
             text="暂停写入",
@@ -633,9 +645,44 @@ class WinControlDesktopApp:
             anchor="w",
         ).grid(row=2, column=0, padx=14, pady=(4, 12), sticky="ew")
 
+        # Card 2.5: Delegate Mode Master Switch (Hot-Reload)
+        c_del = ctk.CTkFrame(parent, corner_radius=10)
+        c_del.grid(row=2, column=0, padx=10, pady=8, sticky="ew")
+        c_del.grid_columnconfigure(0, weight=1)
+
+        r_del = ctk.CTkFrame(c_del, fg_color="transparent")
+        r_del.grid(row=0, column=0, padx=14, pady=(10, 4), sticky="ew")
+        self.var_delegate_enabled = ctk.BooleanVar(value=False)
+        self.sw_delegate_home = ctk.CTkSwitch(
+            r_del,
+            text="省额委派模式（允许本地 Antigravity / Codex 把重活派给 Gemini 网页端）",
+            variable=self.var_delegate_enabled,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._on_delegate_switch_toggled,
+        )
+        self.sw_delegate_home.pack(side="left")
+        ctk.CTkButton(
+            r_del,
+            text="管理账号与接入 →",
+            width=132,
+            height=26,
+            fg_color="#1e293b",
+            hover_color="#334155",
+            command=lambda: (self.tabs.set("省额委派"), self._on_tab_changed()),
+        ).pack(side="right")
+
+        self.lbl_delegate_home_hint = ctk.CTkLabel(
+            c_del,
+            text="关闭时：仅做 Gemini 控本机网关，禁止任何本地 AI 自动派单；开启时：放行已接入项目的省额委派。",
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=11),
+            anchor="w",
+        )
+        self.lbl_delegate_home_hint.grid(row=1, column=0, padx=14, pady=(0, 10), sticky="ew")
+
         # Card 3: Quick Actions & Interactive Approval Switch
         c3 = ctk.CTkFrame(parent, corner_radius=10)
-        c3.grid(row=2, column=0, padx=10, pady=8, sticky="ew")
+        c3.grid(row=3, column=0, padx=10, pady=8, sticky="ew")
         c3.grid_columnconfigure(0, weight=1)
 
         row_q = ctk.CTkFrame(c3, fg_color="transparent")
@@ -1545,68 +1592,107 @@ class WinControlDesktopApp:
             threading.Thread(target=self._refresh_once, daemon=True).start()
 
     # ------------------------------------------------------------------
-    # v0.3.1 Plain-Language 3-Step Guided Delegation Tab
+    # v0.3.0 Plain-Language 3-Step Guided Delegation Tab + Status Lamps
     # ------------------------------------------------------------------
+    def _toggle_delegate_mode(self) -> None:
+        cfg = _read_cfg()
+        cur = bool((cfg.get("delegate") or {}).get("enabled", False))
+        self._apply_delegate_enabled(not cur)
+
+    def _on_delegate_switch_toggled(self) -> None:
+        self._apply_delegate_enabled(bool(self.var_delegate_enabled.get()))
+
+    def _apply_delegate_enabled(self, enabled: bool) -> None:
+        cfg = _read_cfg()
+        dcfg = cfg.setdefault("delegate", {})
+        dcfg["enabled"] = bool(enabled)
+        _write_cfg(cfg)
+        self.var_delegate_enabled.set(bool(enabled))
+        self._set_subtitle_flash("已开启「省额委派模式」" if enabled else "已关闭「省额委派模式」（本地 AI 自动派单已禁止）")
+        self._last_delegate_sig = ""
+        threading.Thread(target=self._refresh_once, daemon=True).start()
+
     def _build_delegate_tab(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_rowconfigure(1, weight=1)
         parent.grid_rowconfigure(3, weight=1)
 
-        # 0. Plain-language intro banner
-        intro = ctk.CTkLabel(
-            parent,
-            text="把代码审查、长文分析或改代码交给 Gemini 网页端干，Antigravity / Codex 等待时不耗额度。按下面 ① → ② → ③ 步配置即可：",
-            text_color="#94a3b8",
-            font=ctk.CTkFont(size=12),
-            anchor="w",
+        # 0. Three Honest Status Lamps Bar
+        lamps = ctk.CTkFrame(parent, corner_radius=8, fg_color="#0f172a", border_width=1, border_color="#1e293b")
+        lamps.grid(row=0, column=0, padx=6, pady=(6, 6), sticky="ew")
+        lamps.grid_columnconfigure((0, 1, 2), weight=1)
+
+        self.btn_lamp_mode = ctk.CTkButton(
+            lamps,
+            text="○ 委派模式：已关闭（点此开启）",
+            height=28,
+            fg_color="#1e293b",
+            hover_color="#15803d",
+            text_color="#fbbf24",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._toggle_delegate_mode,
         )
-        intro.grid(row=0, column=0, padx=8, pady=(6, 4), sticky="ew")
+        self.btn_lamp_mode.grid(row=0, column=0, padx=8, pady=7, sticky="ew")
+
+        self.lbl_lamp_browser = ctk.CTkLabel(
+            lamps,
+            text="○ Gemini 通道：检测中...",
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self.lbl_lamp_browser.grid(row=0, column=1, padx=8, pady=7)
+
+        self.lbl_lamp_hosts = ctk.CTkLabel(
+            lamps,
+            text="○ 本地工具：检测中...",
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self.lbl_lamp_hosts.grid(row=0, column=2, padx=8, pady=7)
 
         # 1. Step 1 Card: Prepare Gemini Accounts
         step1 = ctk.CTkFrame(parent, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
-        step1.grid(row=1, column=0, padx=6, pady=(2, 6), sticky="nsew")
+        step1.grid(row=1, column=0, padx=6, pady=(0, 6), sticky="nsew")
         step1.grid_columnconfigure(0, weight=1)
         step1.grid_rowconfigure(1, weight=1)
 
         s1_hdr = ctk.CTkFrame(step1, fg_color="transparent")
-        s1_hdr.grid(row=0, column=0, padx=10, pady=(8, 4), sticky="ew")
+        s1_hdr.grid(row=0, column=0, padx=10, pady=(6, 4), sticky="ew")
         ctk.CTkLabel(
             s1_hdr,
             text="① 准备用来干活的 Gemini 网页账号",
             font=ctk.CTkFont(size=13, weight="bold"),
         ).pack(side="left")
-        ctk.CTkButton(s1_hdr, text="刷新状态", width=76, height=26, fg_color="#334155", command=self._refresh_delegate_async).pack(side="right", padx=(4, 0))
-        ctk.CTkButton(s1_hdr, text="+ 添加账号", width=92, height=26, fg_color="#1d4ed8", hover_color="#1e40af", command=lambda: self._open_account_editor(None)).pack(side="right", padx=4)
+        ctk.CTkButton(s1_hdr, text="刷新状态", width=74, height=24, fg_color="#334155", command=self._refresh_delegate_async).pack(side="right", padx=(4, 0))
+        ctk.CTkButton(s1_hdr, text="+ 添加账号", width=88, height=24, fg_color="#1d4ed8", hover_color="#1e40af", command=lambda: self._open_account_editor(None)).pack(side="right", padx=4)
 
-        self.delegate_acc_frame = ctk.CTkScrollableFrame(step1, corner_radius=6, fg_color="transparent", height=118)
+        self.delegate_acc_frame = ctk.CTkScrollableFrame(step1, corner_radius=6, fg_color="transparent", height=96)
         self.delegate_acc_frame.grid(row=1, column=0, padx=6, pady=(0, 6), sticky="nsew")
         self.delegate_acc_frame.grid_columnconfigure(0, weight=1)
 
-        # 2. Step 2 Card: Connect Local AI Tools & Run Test
+        # 2. Step 2 Card: Connect Local AI Tools + Live Connected Hosts List
         step2 = ctk.CTkFrame(parent, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
         step2.grid(row=2, column=0, padx=6, pady=(0, 6), sticky="ew")
         step2.grid_columnconfigure(0, weight=1)
 
         s2_hdr = ctk.CTkFrame(step2, fg_color="transparent")
-        s2_hdr.grid(row=0, column=0, padx=10, pady=(8, 6), sticky="ew")
+        s2_hdr.grid(row=0, column=0, padx=10, pady=(6, 4), sticky="ew")
         ctk.CTkLabel(
             s2_hdr,
-            text="② 让你的本地 AI 工具学会自动派单",
+            text="② 接入本地 AI 工具（实时校验硬盘规则文件）",
             font=ctk.CTkFont(size=13, weight="bold"),
         ).pack(side="left")
-        ctk.CTkLabel(
-            s2_hdr,
-            text="（选好项目文件夹后，新开对话即可自动省额度）",
-            text_color="#94a3b8",
-            font=ctk.CTkFont(size=11),
-        ).pack(side="left", padx=6)
+        ctk.CTkButton(s2_hdr, text="▶ 发一条测试任务", width=132, height=26, fg_color="#15803d", hover_color="#166534", font=ctk.CTkFont(size=12, weight="bold"), command=self._run_smoke_delegate_task).pack(side="right")
 
         s2_btns = ctk.CTkFrame(step2, fg_color="transparent")
-        s2_btns.grid(row=1, column=0, padx=10, pady=(0, 8), sticky="ew")
-        ctk.CTkButton(s2_btns, text="一键接入 Antigravity", width=148, height=30, fg_color="#0f766e", hover_color="#115e59", command=lambda: self._install_host_rule_ui("antigravity")).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(s2_btns, text="一键接入 Codex", width=128, height=30, fg_color="#1e293b", hover_color="#334155", command=lambda: self._install_host_rule_ui("codex")).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(s2_btns, text="接入 Claude / Cursor", width=144, height=30, fg_color="#1e293b", hover_color="#334155", command=self._choose_other_agent_rule).pack(side="left", padx=(0, 8))
-        ctk.CTkButton(s2_btns, text="▶ 发一条测试任务", width=136, height=30, fg_color="#15803d", hover_color="#166534", font=ctk.CTkFont(size=12, weight="bold"), command=self._run_smoke_delegate_task).pack(side="right")
+        s2_btns.grid(row=1, column=0, padx=10, pady=(0, 4), sticky="ew")
+        ctk.CTkButton(s2_btns, text="+ 接入 Antigravity", width=136, height=26, fg_color="#0f766e", hover_color="#115e59", command=lambda: self._install_host_rule_ui("antigravity")).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(s2_btns, text="+ 接入 Codex", width=116, height=26, fg_color="#1e293b", hover_color="#334155", command=lambda: self._install_host_rule_ui("codex")).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(s2_btns, text="+ 接入 Claude / Cursor", width=148, height=26, fg_color="#1e293b", hover_color="#334155", command=self._choose_other_agent_rule).pack(side="left")
+
+        self.delegate_hosts_frame = ctk.CTkScrollableFrame(step2, corner_radius=6, fg_color="#0b1220", height=64)
+        self.delegate_hosts_frame.grid(row=2, column=0, padx=10, pady=(2, 6), sticky="ew")
+        self.delegate_hosts_frame.grid_columnconfigure(0, weight=1)
 
         # 3. Step 3 Card: Live Delegation History
         step3 = ctk.CTkFrame(parent, corner_radius=8, fg_color="#111827", border_width=1, border_color="#1f2937")
@@ -1615,7 +1701,7 @@ class WinControlDesktopApp:
         step3.grid_rowconfigure(1, weight=1)
 
         s3_hdr = ctk.CTkFrame(step3, fg_color="transparent")
-        s3_hdr.grid(row=0, column=0, padx=10, pady=(8, 4), sticky="ew")
+        s3_hdr.grid(row=0, column=0, padx=10, pady=(6, 4), sticky="ew")
         self.lbl_delegate_q_title = ctk.CTkLabel(
             s3_hdr,
             text="③ 委派任务记录（自动区分「完整模式」与「简化打包模式」）",
@@ -1835,17 +1921,34 @@ class WinControlDesktopApp:
             if rc == 0:
                 tip = (
                     f"已成功为 {agent} 写入派单规则到：\n{target}\n\n"
-                    f"下一步：在 {agent} 中【新开一个对话】，遇到重度代码审查、长文分析或大改任务时，它就会自动把活派给 Gemini 网页端帮你省额度！"
+                    f"下一步：确保顶部「省额委派」开关已开启，并在 {agent} 中【新开一个对话】即可自动省额度！"
                 )
-                self.root.after(0, lambda t=tip: messagebox.showinfo("接入成功", t, parent=self.root))
+                self._last_delegate_sig = ""
+                self.root.after(0, lambda t=tip: (messagebox.showinfo("接入成功", t, parent=self.root), self._refresh_delegate_async()))
             else:
                 self.root.after(0, lambda: messagebox.showerror("接入失败", f"写入 {agent} 规则失败，请检查目录写权限。", parent=self.root))
+
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _remove_host_rule_ui(self, agent: str, target_dir: str) -> None:
+        if not messagebox.askyesno("移除接入", f"确定移除 {agent} 在\n{target_dir}\n的派单规则吗？（不会删除你原有的其他说明内容）", parent=self.root):
+            return
+
+        def _do() -> None:
+            delegate_cli.remove_host_rule(agent, target_dir)
+            self._last_delegate_sig = ""
+            self.root.after(0, lambda: (self._set_subtitle_flash(f"已移除 {agent} 接入"), self._refresh_delegate_async()))
 
         threading.Thread(target=_do, daemon=True).start()
 
     def _run_smoke_delegate_task(self) -> None:
         """One-click test dispatch so the user can immediately verify the end-to-end pipeline."""
         cfg = _read_cfg()
+        if not bool((cfg.get("delegate") or {}).get("enabled", False)):
+            if messagebox.askyesno("省额委派模式未开启", "当前「省额委派模式」处于关闭状态，是否立即开启并发送测试任务？", parent=self.root):
+                self._apply_delegate_enabled(True)
+            else:
+                return
         probes = list(self._delegate_probe or [])
         any_cdp = any(p.get("cdp_reachable") for p in probes)
         if not any_cdp:
@@ -1885,7 +1988,17 @@ class WinControlDesktopApp:
         st: dict[str, Any],
         d_snap: dict[str, Any],
         probes: list[dict[str, Any]],
+        hosts: list[dict[str, Any]],
     ) -> None:
+        del_enabled = bool((cfg.get("delegate") or {}).get("enabled", False))
+        # Sync top bar pill & home tab switch
+        if del_enabled:
+            self._cfg_if_changed("btn_delegate_mode", self.btn_delegate_mode, text="委派: 开启", fg_color="#15803d", hover_color="#166534", text_color="#ffffff")
+        else:
+            self._cfg_if_changed("btn_delegate_mode", self.btn_delegate_mode, text="委派: 关闭", fg_color="#334155", hover_color="#15803d", text_color="#cbd5e1")
+        if bool(self.var_delegate_enabled.get()) != del_enabled:
+            self.var_delegate_enabled.set(del_enabled)
+
         human_events = list(d_snap.get("human_events") or [])
         if human_events:
             ev = human_events[0]
@@ -1906,13 +2019,41 @@ class WinControlDesktopApp:
         if self._current_tab != "省额委派":
             return
 
+        # Update 3 Honest Status Lamps
+        if del_enabled:
+            self._cfg_if_changed("btn_lamp_mode", self.btn_lamp_mode, text="● 委派模式：已开启（点此关闭）", fg_color="#14532d", text_color="#4ade80")
+        else:
+            self._cfg_if_changed("btn_lamp_mode", self.btn_lamp_mode, text="○ 委派模式：已关闭（点此开启）", fg_color="#1e293b", text_color="#fbbf24")
+
+        n_cdp = sum(1 for p in probes if p.get("cdp_reachable"))
+        n_mcp = sum(1 for p in probes if p.get("cdp_reachable") and p.get("mcp_ready"))
+        if n_mcp > 0:
+            self._cfg_if_changed("lbl_lamp_browser", self.lbl_lamp_browser, text=f"● Gemini 通道：已连上 ({n_mcp} 完整模式)", text_color="#4ade80")
+        elif n_cdp > 0:
+            self._cfg_if_changed("lbl_lamp_browser", self.lbl_lamp_browser, text=f"● Gemini 通道：已连上 ({n_cdp} 简化模式)", text_color="#fbbf24")
+        else:
+            self._cfg_if_changed("lbl_lamp_browser", self.lbl_lamp_browser, text="○ Gemini 通道：浏览器未启动", text_color="#f97316")
+
+        valid_hosts = [h for h in hosts if h.get("valid")]
+        last_ok = d_snap.get("last_verified")
+        ver_tag = ""
+        if isinstance(last_ok, dict) and last_ok.get("finished_at"):
+            hhmm = time.strftime("%H:%M", time.localtime(float(last_ok["finished_at"])))
+            ver_tag = f" · ✓ 已跑通 {hhmm}"
+        if valid_hosts:
+            self._cfg_if_changed("lbl_lamp_hosts", self.lbl_lamp_hosts, text=f"● 本地工具：已接入 {len(valid_hosts)} 项{ver_tag}", text_color="#4ade80")
+        else:
+            self._cfg_if_changed("lbl_lamp_hosts", self.lbl_lamp_hosts, text=f"○ 本地工具：尚未接入{ver_tag}", text_color="#94a3b8")
+
         tasks = list(d_snap.get("tasks") or [])
         cooldowns = dict(d_snap.get("cooldowns") or {})
         accounts = delegate_cli.get_accounts(cfg)
         probe_map = {str(p.get("account_id")): p for p in probes}
         sig = json.dumps(
             {
+                "en": del_enabled,
                 "probes": [(p.get("account_id"), p.get("cdp_reachable"), p.get("mcp_ready"), p.get("downgrade_reason"), p.get("label")) for p in probes],
+                "hosts": [(h.get("agent"), h.get("target_dir"), h.get("valid")) for h in hosts],
                 "cd": {k: int(v.get("remaining_sec", 0)) // 10 for k, v in cooldowns.items()},
                 "tasks": [(t.get("task_id"), t.get("status"), t.get("execution_mode"), t.get("downgrade_reason")) for t in tasks[:15]],
             },
@@ -1921,6 +2062,63 @@ class WinControlDesktopApp:
         if sig == self._last_delegate_sig:
             return
         self._last_delegate_sig = sig
+
+        # Render live connected host-agent rules list
+        for w in self.delegate_hosts_frame.winfo_children():
+            w.destroy()
+        if not hosts:
+            ctk.CTkLabel(
+                self.delegate_hosts_frame,
+                text="尚未接入任何项目。点击上方「+ 接入 Antigravity / Codex」选择你的项目文件夹，接入后会实时显示在这里。",
+                text_color="#94a3b8",
+                font=ctk.CTkFont(size=11),
+            ).pack(padx=10, pady=12)
+        else:
+            for h in hosts:
+                h_row = ctk.CTkFrame(self.delegate_hosts_frame, corner_radius=5, fg_color="#172033")
+                h_row.pack(fill="x", padx=2, pady=2)
+                is_v = bool(h.get("valid"))
+                dot = "●" if is_v else "○"
+                col = "#4ade80" if is_v else "#f97316"
+                ag = str(h.get("agent", "")).capitalize()
+                tdir = str(h.get("target_dir", ""))
+                rpath = str(h.get("rule_path", ""))
+                ctk.CTkLabel(
+                    h_row,
+                    text=f"{dot} {ag} · {tdir}  [{h.get('status_text', '')}]",
+                    text_color=col,
+                    font=ctk.CTkFont(size=11),
+                ).pack(side="left", padx=8, pady=4)
+                ctk.CTkButton(
+                    h_row,
+                    text="移除",
+                    width=46,
+                    height=20,
+                    fg_color="#7f1d1d",
+                    hover_color="#991b1b",
+                    command=lambda a=h["agent"], td=tdir: self._remove_host_rule_ui(a, td),
+                ).pack(side="right", padx=(4, 6), pady=3)
+                if is_v and Path(rpath).is_file():
+                    ctk.CTkButton(
+                        h_row,
+                        text="打开规则",
+                        width=66,
+                        height=20,
+                        fg_color="#334155",
+                        command=lambda p=rpath: os.startfile(p),
+                    ).pack(side="right", padx=3, pady=3)
+                else:
+                    ctk.CTkButton(
+                        h_row,
+                        text="修复重装",
+                        width=66,
+                        height=20,
+                        fg_color="#b45309",
+                        command=lambda a=h["agent"], td=tdir: threading.Thread(
+                            target=lambda: (delegate_cli.main(["install-rule", "--agent", a, "--target", td, "--format", "json"]), self._refresh_delegate_async()),
+                            daemon=True,
+                        ).start(),
+                    ).pack(side="right", padx=3, pady=3)
 
         reason_short = {
             "tunnel_offline": "隧道未连通",
@@ -2794,16 +2992,28 @@ class WinControlDesktopApp:
                     self._delegate_snap = d_res
             except Exception:
                 pass
-        # Probe account CDP reachability on background thread (never block Tk main loop)
-        tunnel_ok = bool(st.get("cf_ok")) and bool(str(cfg.get("public_url", "")).strip())
-        pub_url = str(cfg.get("public_url", "") or "")
-        probes_now = [
-            cdp_driver.probe_account_readiness(a, tunnel_online=tunnel_ok, public_url=pub_url)
-            for a in delegate_cli.get_accounts(cfg)
-        ]
-        self._delegate_probe = probes_now
+        # Probe account CDP reachability on background thread (throttled when tab is hidden)
+        now_m = time.monotonic()
+        need_probe = (self._current_tab == "省额委派") or (not self._delegate_probe) or ((now_m - self._last_cdp_probe_mono) >= 10.0)
+        if need_probe:
+            self._last_cdp_probe_mono = now_m
+            tunnel_ok = bool(st.get("cf_ok")) and bool(str(cfg.get("public_url", "")).strip())
+            pub_url = str(cfg.get("public_url", "") or "")
+            self._delegate_probe = [
+                cdp_driver.probe_account_readiness(a, tunnel_online=tunnel_ok, public_url=pub_url)
+                for a in delegate_cli.get_accounts(cfg)
+            ]
+            self._delegate_hosts = delegate_cli.scan_connected_hosts(cfg)
+        probes_now = list(self._delegate_probe)
+        hosts_now = list(self._delegate_hosts)
         d_snap_copy = dict(self._delegate_snap)
-        self.root.after(0, lambda s=st, c=cfg, ds=d_snap_copy, pr=probes_now: (self._apply_status_to_ui(s), self._render_delegate_panel(c, s, ds, pr)))
+        self.root.after(
+            0,
+            lambda s=st, c=cfg, ds=d_snap_copy, pr=probes_now, hs=hosts_now: (
+                self._apply_status_to_ui(s),
+                self._render_delegate_panel(c, s, ds, pr, hs),
+            ),
+        )
 
         # Rate-limited self-heal: if MCP is running and tunnel dropped unexpectedly, relaunch via start-all.ps1
         cf_token = str(cfg.get("cloudflare_tunnel_token", "")).strip()

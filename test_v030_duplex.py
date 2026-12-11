@@ -358,6 +358,49 @@ def test_mock_cdp_websocket() -> None:
     )
 
 
+def test_audit_hardening() -> None:
+    # 1. Fast CDP unreachable check (< 0.8s on unopened port)
+    t0 = time.monotonic()
+    ok_cdp, _ = cdp_driver.is_cdp_reachable(59991, timeout=0.6)
+    dt = time.monotonic() - t0
+    check("audit_fast_cdp_unreachable", (not ok_cdp) and dt < 0.8, f"dt={dt:.3f}s")
+
+    # 2. TaskBus fast worktree paths + last_verified_success
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        bus = task_bus.TaskBus(tmp / ".runtime")
+        t = bus.create_task(prompt="demo", cwd=str(tmp), host_agent="antigravity")
+        bus.update_task(t["task_id"], worktree_path=str(tmp / "wt1"), status="running")
+        check("audit_fast_worktree_paths", bus.get_active_worktree_paths() == [str(tmp / "wt1")])
+        bus.report_task_done(t["task_id"], status="completed", summary="ok")
+        lv = bus.get_last_verified_success()
+        check("audit_last_verified_success", lv is not None and lv["task_id"] == t["task_id"])
+
+    # 3. Connected hosts scan + safe uninstall preserving unrelated AGENTS.md text
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        agents_md = tmp / "AGENTS.md"
+        agents_md.write_text("# My Custom Project Rules\nKeep this line.\n", encoding="utf-8")
+        delegate_cli.main(["install-rule", "--agent", "codex", "--target", str(tmp), "--format", "json"])
+        found = delegate_cli.scan_connected_hosts({"allowed_roots": [str(tmp)], "delegate": {}})
+        check("audit_connected_hosts_autodiscover", any(h["agent"] == "codex" and h["valid"] for h in found))
+        delegate_cli.remove_host_rule("codex", tmp)
+        remain = agents_md.read_text(encoding="utf-8")
+        check(
+            "audit_uninstall_preserves_user_agents_md",
+            "Keep this line." in remain and "WINCONTROL-DELEGATE:START" not in remain,
+        )
+
+    # 4. local_mcp_bridge loads cleanly with 3 lightweight tools
+    import local_mcp_bridge
+    tool_names = {t.name for t in local_mcp_bridge.mcp._tool_manager.list_tools()}
+    check(
+        "audit_local_mcp_bridge_tools",
+        tool_names == {"wincontrol_delegate_start", "wincontrol_delegate_wait", "wincontrol_delegate_status"},
+        f"tools={sorted(tool_names)}",
+    )
+
+
 def main() -> int:
     test_redaction()
     test_task_bus_and_write_fence()
@@ -365,6 +408,7 @@ def main() -> int:
     test_bundle_fallback()
     test_routing_and_install_rule()
     test_mock_cdp_websocket()
+    test_audit_hardening()
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     total = len(RESULTS)

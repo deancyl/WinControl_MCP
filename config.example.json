@@ -36,6 +36,7 @@
   "max_sync_timeout_sec": 45,
   "max_output_chars": 8000,
   "delegate": {
+    "enabled": false,
     "redaction_enabled": true,
     "redaction_allow_paths": [],
     "human_grace_sec": 120,

@@ -58,8 +58,11 @@ def get_accounts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     }]
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 class GatewayClient:
-    """Loopback HTTP client talking to WinControl server.py `/_internal/delegate/*`."""
+    """Loopback HTTP client talking to WinControl server.py `/_internal/delegate/*` (bypasses system proxy)."""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         host = str(cfg.get("bind_host", "127.0.0.1") or "127.0.0.1")
@@ -77,7 +80,7 @@ class GatewayClient:
             headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 return True, json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as he:
@@ -492,8 +495,10 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         "worker_pid": os.getpid(),
     })
     if not ok_c or not isinstance(c_res, dict) or not c_res.get("task"):
-        _print_result({"ok": False, "status": "failed", "exit_code": 1, "error": str(c_res)}, args.format)
-        return 1
+        err_msg = (c_res.get("message") or c_res.get("error") or str(c_res)) if isinstance(c_res, dict) else str(c_res)
+        exit_c = 2 if (isinstance(c_res, dict) and c_res.get("error") == "delegate_disabled") else 1
+        _print_result({"ok": False, "status": "failed", "exit_code": exit_c, "error": err_msg}, args.format)
+        return exit_c
 
     task_id = c_res["task"]["task_id"]
 
@@ -684,23 +689,161 @@ Offload heavy code review, document/image analysis (`--attach`), or isolated edi
 """
 
 
+def _rule_file_for_agent(agent: str, target_dir: Path) -> Path:
+    if agent == "antigravity":
+        return target_dir / ".agent" / "rules" / "wincontrol-delegate.md"
+    if agent == "cursor":
+        return target_dir / ".cursor" / "rules" / "wincontrol-delegate.mdc"
+    if agent == "codex":
+        return target_dir / "AGENTS.md"
+    if agent == "claude":
+        return target_dir / "CLAUDE.md"
+    return target_dir / "WINCONTROL_DELEGATE.md"
+
+
+def _is_rule_file_valid(agent: str, path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        txt = path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+    if agent in ("codex", "claude", "generic"):
+        return "<!-- WINCONTROL-DELEGATE:START -->" in txt and "wincontrol" in txt.lower()
+    return "wincontrol" in txt.lower() and "delegate" in txt.lower()
+
+
+def _save_config_atomic(cfg: dict[str, Any]) -> None:
+    if not CONFIG_PATH.parent.exists():
+        return
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)
+
+
+def _record_connected_host(agent: str, target_dir: Path, rule_path: Path) -> None:
+    if not CONFIG_PATH.is_file():
+        return
+    try:
+        cfg = load_config()
+        dcfg = cfg.setdefault("delegate", {})
+        hosts = dcfg.setdefault("connected_hosts", [])
+        norm_target = str(target_dir.resolve())
+        norm_rule = str(rule_path.resolve())
+        hosts = [
+            h for h in hosts
+            if not (isinstance(h, dict) and str(h.get("agent", "")).lower() == agent and str(h.get("target_dir", "")).lower() == norm_target.lower())
+        ]
+        hosts.append({
+            "agent": agent,
+            "target_dir": norm_target,
+            "rule_path": norm_rule,
+            "installed_at": time.time(),
+        })
+        dcfg["connected_hosts"] = hosts
+        _save_config_atomic(cfg)
+    except Exception:
+        pass
+
+
+def scan_connected_hosts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return real-time disk-verified list of connected host-agent rule integrations."""
+    dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+    registered = dcfg.get("connected_hosts") if isinstance(dcfg.get("connected_hosts"), list) else []
+
+    seen: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in registered:
+        if not isinstance(item, dict):
+            continue
+        ag = str(item.get("agent", "")).strip().lower()
+        tdir = str(item.get("target_dir", "")).strip()
+        rpath = str(item.get("rule_path", "")).strip()
+        if not ag or not tdir:
+            continue
+        rp = Path(rpath) if rpath else _rule_file_for_agent(ag, Path(tdir))
+        valid = _is_rule_file_valid(ag, rp)
+        seen[(ag, tdir.lower())] = {
+            "agent": ag,
+            "target_dir": tdir,
+            "rule_path": str(rp),
+            "valid": valid,
+            "status_text": "规则有效" if valid else "规则文件丢失或已失效",
+            "installed_at": float(item.get("installed_at", 0) or 0),
+        }
+
+    for root_str in (cfg.get("allowed_roots") or []):
+        root_p = Path(str(root_str))
+        if not root_p.is_dir():
+            continue
+        for ag in ("antigravity", "codex", "claude", "cursor"):
+            rp = _rule_file_for_agent(ag, root_p)
+            key = (ag, str(root_p.resolve()).lower())
+            if key not in seen and _is_rule_file_valid(ag, rp):
+                seen[key] = {
+                    "agent": ag,
+                    "target_dir": str(root_p.resolve()),
+                    "rule_path": str(rp),
+                    "valid": True,
+                    "status_text": "规则有效 (自动发现)",
+                    "installed_at": rp.stat().st_mtime,
+                }
+
+    return sorted(seen.values(), key=lambda x: (not x["valid"], x["agent"], x["target_dir"]))
+
+
+def remove_host_rule(agent: str, target_dir: str | Path) -> dict[str, Any]:
+    """Safely uninstall a host-agent rule without clobbering unrelated AGENTS.md/CLAUDE.md text."""
+    ag = (agent or "").strip().lower()
+    tdir = Path(target_dir).resolve()
+    rp = _rule_file_for_agent(ag, tdir)
+    removed_file = False
+
+    if rp.is_file():
+        if ag in ("antigravity", "cursor"):
+            rp.unlink(missing_ok=True)
+            removed_file = True
+        else:
+            old = rp.read_text(encoding="utf-8", errors="replace")
+            start_m, end_m = "<!-- WINCONTROL-DELEGATE:START -->", "<!-- WINCONTROL-DELEGATE:END -->"
+            if start_m in old and end_m in old:
+                s = old.index(start_m)
+                e = old.index(end_m) + len(end_m)
+                cleaned = (old[:s].rstrip() + "\n\n" + old[e:].lstrip()).strip()
+                if cleaned:
+                    rp.write_text(cleaned + "\n", encoding="utf-8")
+                else:
+                    rp.unlink(missing_ok=True)
+                removed_file = True
+
+    if CONFIG_PATH.is_file():
+        try:
+            cfg = load_config()
+            dcfg = cfg.setdefault("delegate", {})
+            hosts = dcfg.get("connected_hosts")
+            if isinstance(hosts, list):
+                dcfg["connected_hosts"] = [
+                    h for h in hosts
+                    if not (isinstance(h, dict) and str(h.get("agent", "")).lower() == ag and str(h.get("target_dir", "")).lower() == str(tdir).lower())
+                ]
+                _save_config_atomic(cfg)
+        except Exception:
+            pass
+
+    return {"ok": True, "agent": ag, "target_dir": str(tdir), "rule_path": str(rp), "removed": removed_file}
+
+
 def cmd_install_rule(args: argparse.Namespace) -> int:
     agent = (args.agent or "antigravity").strip().lower()
     target_dir = Path(args.target or os.getcwd()).resolve()
     cli_bat = (BASE_DIR / "wincontrol.bat").resolve()
     content = _render_rule(agent, cli_bat)
 
-    if agent == "antigravity":
-        out_path = target_dir / ".agent" / "rules" / "wincontrol-delegate.md"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(content, encoding="utf-8")
-    elif agent == "cursor":
-        out_path = target_dir / ".cursor" / "rules" / "wincontrol-delegate.mdc"
+    if agent in ("antigravity", "cursor"):
+        out_path = _rule_file_for_agent(agent, target_dir)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(content, encoding="utf-8")
     elif agent in ("codex", "claude", "generic"):
-        fname = "AGENTS.md" if agent == "codex" else ("CLAUDE.md" if agent == "claude" else "WINCONTROL_DELEGATE.md")
-        out_path = target_dir / fname
+        out_path = _rule_file_for_agent(agent, target_dir)
         if out_path.is_file():
             old = out_path.read_text(encoding="utf-8")
             start_m, end_m = "<!-- WINCONTROL-DELEGATE:START -->", "<!-- WINCONTROL-DELEGATE:END -->"
@@ -717,6 +860,8 @@ def cmd_install_rule(args: argparse.Namespace) -> int:
         print(f"Unsupported agent: {agent}", file=sys.stderr)
         return 2
 
+    _record_connected_host(agent, target_dir, out_path)
+
     res = {
         "ok": True,
         "agent": agent,
@@ -724,6 +869,12 @@ def cmd_install_rule(args: argparse.Namespace) -> int:
         "cli_path": str(cli_bat),
         "note": "请在新对话中重新加载宿主 Agent 以使规则生效。",
     }
+    _print_result(res, args.format)
+    return 0
+
+
+def cmd_uninstall_rule(args: argparse.Namespace) -> int:
+    res = remove_host_rule(args.agent, args.target or os.getcwd())
     _print_result(res, args.format)
     return 0
 
@@ -787,6 +938,13 @@ def build_parser() -> argparse.ArgumentParser:
     pir.add_argument("--target", default="", help="Target project/workspace directory (defaults to CWD)")
     pir.add_argument("--format", choices=["json", "text"], default="json")
     pir.set_defaults(func=cmd_install_rule)
+
+    # uninstall-rule
+    pur = sub.add_parser("uninstall-rule", help="Safely remove installed delegation rule")
+    pur.add_argument("--agent", choices=["antigravity", "codex", "claude", "cursor", "generic"], required=True)
+    pur.add_argument("--target", default="", help="Target project/workspace directory (defaults to CWD)")
+    pur.add_argument("--format", choices=["json", "text"], default="json")
+    pur.set_defaults(func=cmd_uninstall_rule)
 
     return p
 

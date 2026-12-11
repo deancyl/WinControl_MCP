@@ -159,6 +159,7 @@ class TaskBus:
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self._tasks: dict[str, dict[str, Any]] = {}
         self._cooldowns: dict[str, dict[str, Any]] = {}
+        self._last_reap_ts: float = 0.0
         self._load()
 
     def _load(self) -> None:
@@ -470,6 +471,34 @@ class TaskBus:
                     events.append(ev)
             return events
 
+    def get_active_worktree_paths(self) -> list[str]:
+        """Pure in-memory fast path for `_safe_path` (no disk I/O, no psutil calls)."""
+        with self._lock:
+            out: list[str] = []
+            for t in self._tasks.values():
+                if t.get("status") in ACTIVE_STATES and t.get("worktree_path"):
+                    wp = str(t["worktree_path"])
+                    if wp not in out:
+                        out.append(wp)
+            return out
+
+    def get_last_verified_success(self) -> dict[str, Any] | None:
+        """Return metadata of the most recent completed delegated task, if any."""
+        with self._lock:
+            completed = [
+                t for t in self._tasks.values()
+                if t.get("status") == "completed" and float(t.get("finished_at", 0) or 0) > 0
+            ]
+            if not completed:
+                return None
+            latest = max(completed, key=lambda x: float(x.get("finished_at", 0) or 0))
+            return {
+                "task_id": latest.get("task_id", ""),
+                "host_agent": latest.get("host_agent", "cli"),
+                "execution_mode": latest.get("execution_mode", ""),
+                "finished_at": float(latest.get("finished_at", 0) or 0),
+            }
+
     def get_active_write_fences(self) -> list[dict[str, Any]]:
         """Return active tasks that carry write fences so server.py can enforce them."""
         with self._lock:
@@ -507,11 +536,14 @@ class TaskBus:
                     return dict(t)
                 self._cond.wait(timeout=min(remaining, 1.0))
 
-    def reap_orphaned_tasks(self, stale_heartbeat_sec: float = 180.0) -> list[str]:
-        """Recover tasks whose detached worker died without closing its lease."""
+    def reap_orphaned_tasks(self, stale_heartbeat_sec: float = 180.0, *, force: bool = False) -> list[str]:
+        """Recover tasks whose detached worker died without closing its lease (throttled to 15s)."""
         reaped: list[str] = []
         now = time.time()
         with self._lock:
+            if not force and (now - self._last_reap_ts) < 15.0:
+                return reaped
+            self._last_reap_ts = now
             changed = False
             for tid, t in self._tasks.items():
                 if t.get("status") not in ACTIVE_STATES:
