@@ -4,18 +4,14 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
-## [v0.3.1] - 2026-12-11
-
-### 「省额委派」控制台 3 步向导式体验重构
-- **大白话三步向导布局 (`tray_app.py`)**：将原「委派与账号池」重构为 **「省额委派」**，清晰分为 **① 准备 Gemini 网页账号** → **② 一键接入 Antigravity / Codex / Claude / Cursor 并试跑测试** → **③ 委派任务记录**，彻底消除术语堆砌与操作困惑。
-- **消灭假绿灯（真实双灯状态 + 后台探测）**：将账号 CDP 端口连通性探测移至后台线程，明确拆分为「浏览器连接灯（已连上 / 未启动）」与「工作模式灯（⚡ 完整模式 / 📦 简化模式及原因）」，并提供 **「启动并登录」** 一键拉起按钮。
-- **完整账号管理与闭环验证**：新增账号 **「添加 / 编辑 / 删除」** 弹窗（支持自由切换「独立专用浏览器（推荐）」与「主浏览器 `/u/N` 槽位」、修改 `@应用名` 与端口）、中文 4 步 **「绑定 MCP」** 引导弹窗、以及 **「▶ 发一条测试任务」** 一键自测按钮。
-
----
-
 ## [v0.3.0] - 2026-12-11
 
-### 统一双工引擎：Gemini 控本机 + 本地 Agent 省额委派 (工具总数 22 → 24)
+### 「省额委派」模式开关、3 步向导式体验与全链路审计加固
+- **运行模式总开关与服务端硬门禁 (`server.py`, `tray_app.py`)**：顶部状态栏 + 控制台首页一键热切换 `delegate.enabled`（默认关闭）；关闭时 `/_internal/delegate/create` 与 `win_get_pending_task` 服务端直接返回 `403` 拦截。
+- **3 盏真实状态灯 + 已接入实时清单 (`tray_app.py`, `delegate_cli.py`)**：顶部实时展示「委派模式灯」「Gemini 浏览器通道灯」「本地工具接入灯 + `✓ 已跑通 HH:MM`」，并实时校验硬盘规则文件有效性，支持一键接入/打开/移除 Antigravity、Codex、Claude、Cursor，以及「▶ 发一条测试任务」一键自测。
+- **6 项深度审计加固**：本机回环全量免系统代理（免疫 Clash）；CDP 端口 `0.2s` 快速预检 + 10s 轮询节流；任务级写围栏作用域严格隔离不误杀手动会话；`_effective_allowed_roots` 纯内存快速路径消除热路径 `psutil` 扫描；`uninstall-rule` 精准移除标记区块保留原有 `AGENTS.md`。
+
+### 统一双工引擎核心底座 (工具总数 22 → 24)
 - **双工任务总线与安全底座 (`redaction.py`, `task_bus.py`, `worktree_iso.py`, `server.py`)**：
   - **协议安全出网/落盘脱敏 (`redaction.py`)**：默认拦截 `.env*`/`id_rsa*`/`*.pem`/`*.key` 等敏感文件，在文本切片与 JSON 序列化前擦除 API Key、Bearer Token 与网关配置密钥并保持行号准确；`win_edit`/`win_write` 与打包回写强制阻断 `[REDACTED` 占位符写回（`REDACTED_PLACEHOLDER_WRITEBACK`）。
   - **CAS 乐观并发控制与任务级写围栏**：`win_read` 输出头新增 `sha256:<16hex>`，`win_edit`/`win_write` 支持 `expected_sha256` 并发防覆盖校验，并叠加当前活跃委派任务的 `--allow-write` / `--forbid-write` 写围栏。
