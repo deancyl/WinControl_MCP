@@ -4,6 +4,23 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.3.8] - 2026-12-13
+
+### 根治滚动拖影、跨页穿透、日志显示异常、活动流筛选失效并升级「系统设置」板块 (`tray_app.py`)
+- **彻底移除与 Tk 8.6 冲突的 `WS_EX_COMPOSITED` 并重构 `SmoothTabContainer`**：
+  - 查明在 Windows Tk/Tcl 8.6 中，`WS_EX_COMPOSITED` 与 GDI `ScrollWindowEx` / `tk.Text` 绘制严重冲突，叠加 `place(x=-10000)` 导致滚动拖影以及切到「实时日志」时 `CTkTextbox` 不重绘、被「账号与接入」旧像素穿透盖住；
+  - 彻底停用 `WS_EX_COMPOSITED`，改为「顶层 `GA_ROOT` `WM_SETREDRAW(0/1)` + 真正 `grid_remove()`/`grid()` 隐藏非激活页 HWND + 冻结内同步 `update_idletasks()` + 单帧 `RedrawWindow`」，物理杜绝任何跨页残影与穿透。
+- **「实时活动流」升级为单控件高性能彩色只读流 + 显式筛选按钮组**：
+  - 以单个彩色 `CTkTextbox`（`activity_box`）替代 150+ 个嵌套 `CTkFrame`/`CTkLabel` Canvas，滚轮 60fps 零拖影且支持自由选中复制；
+  - 「全部 / 正向控本机 / 反向委派」筛选栏改为 3 个显式状态按钮，点击即刻切换高亮并强制重绘，解决筛选器切换失效问题，并在筛选为空时给出清晰引导文案。
+- **「实时日志」显示彻底修复**：
+  - 切换进入「实时日志」页时强制清除缓存签名重绘并刷新 `update_idletasks()`；采用只读态写入（防误编辑、可复制）、`wrap="char"` 与 500 字符单行防卡顿截断。
+- **「系统设置」板块追平 v0.3.x 全功能进度**：
+  - 新增 **「省额委派治理 (热生效)」**：支持界面直接配置出网密钥自动脱敏（`delegate.redaction_enabled`）、人工宽限秒数（`delegate.human_grace_sec`）、工具输出字符上限（`max_output_chars`）、模型回退顺序（`delegate.default_model_candidates`）与专用浏览器路径（`delegate.chrome_path` 含文件浏览）；
+  - 新增 **「数据与维护快捷入口」**：一键直达自定义 Skill 预设目录、工作区外置笔记目录与专用浏览器配置目录。
+
+---
+
 ## [v0.3.7] - 2026-12-13
 
 ### 国产 TRAE CN / 国际版 TRAE 官方原生合规 Skill 接入 (`delegate_cli.py`, `ui_state.py`, `tray_app.py`, `docs/`)

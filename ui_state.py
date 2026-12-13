@@ -1,4 +1,4 @@
-"""Pure-Python UI state aggregation for WinControl_MCP v0.3.7.
+"""Pure-Python UI state aggregation for WinControl_MCP v0.3.8.
 
 Single Source of Truth connecting:
 - Configured Gemini accounts (`delegate.accounts`)

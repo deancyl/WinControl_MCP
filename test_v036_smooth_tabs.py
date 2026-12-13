@@ -61,17 +61,17 @@ def main() -> None:
         frames = {n: tabs.add(n) for n in names}
         root.update_idletasks()
 
-        def _onscreen_tabs() -> list[str]:
-            return [n for n in names if str(frames[n].place_info().get("x", "")) == "0"]
+        def _mapped_tabs() -> list[str]:
+            return [n for n in names if bool(frames[n].grid_info())]
 
         check("initial_tab_is_first", tabs.get() == "总览与控制")
-        check("only_first_tab_onscreen_initially", _onscreen_tabs() == ["总览与控制"])
+        check("only_first_tab_mapped_initially", _mapped_tabs() == ["总览与控制"])
 
-        # Switch across all 4 tabs and verify strict single-tab onscreen (0ms overlap, no unmap)
+        # Switch across all 4 tabs and verify strict single-tab mapped (zero bleed-through)
         for target in ("账号与接入", "实时日志", "系统设置", "总览与控制"):
             tabs.set(target)
-            on = _onscreen_tabs()
-            check(f"single_onscreen_on_{target}", on == [target], f"onscreen={on}")
+            on = _mapped_tabs()
+            check(f"single_mapped_on_{target}", on == [target], f"mapped={on}")
 
         # Idempotent re-select does not schedule redundant callback
         root.update()

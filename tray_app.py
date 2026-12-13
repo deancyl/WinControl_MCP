@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.7 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.3.8 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -170,36 +170,15 @@ def _get_top_win32_hwnd(widget: Any) -> int:
 
 
 def _enable_win32_composited(win: Any) -> None:
-    """Enable Win32 WS_EX_COMPOSITED double-buffered child-HWND compositing on the main window."""
-    if os.name != "nt":
-        return
-    try:
-        win.update_idletasks()
-        hwnd = _get_top_win32_hwnd(win)
-        if not hwnd:
-            return
-        user32 = ctypes.windll.user32
-        GWL_EXSTYLE = -20
-        WS_EX_COMPOSITED = 0x02000000
-        if ctypes.sizeof(ctypes.c_void_p) == 8:
-            get_wl = user32.GetWindowLongPtrW
-            set_wl = user32.SetWindowLongPtrW
-            get_wl.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            get_wl.restype = ctypes.c_ssize_t
-            set_wl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
-            set_wl.restype = ctypes.c_ssize_t
-        else:
-            get_wl = user32.GetWindowLongW
-            set_wl = user32.SetWindowLongW
-            get_wl.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            get_wl.restype = ctypes.c_long
-            set_wl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
-            set_wl.restype = ctypes.c_long
-        cur_style = int(get_wl(hwnd, GWL_EXSTYLE))
-        if not (cur_style & WS_EX_COMPOSITED):
-            set_wl(hwnd, GWL_EXSTYLE, cur_style | WS_EX_COMPOSITED)
-    except Exception:
-        pass
+    """No-op kept for backward compatibility.
+
+    NOTE (v0.3.8): Enabling Win32 WS_EX_COMPOSITED on Tk 8.6 top-level windows
+    conflicts with GDI ScrollWindowEx / tk.Text painting, causing severe scroll
+    ghosting in CTkScrollableFrame and unpainted bleed-through on CTkTextbox.
+    Tear-free tab switching is handled cleanly via top-level WM_SETREDRAW +
+    grid_remove/grid + update_idletasks + single-frame RedrawWindow.
+    """
+    return None
 
 
 @contextlib.contextmanager
@@ -249,15 +228,13 @@ def _win32_freeze_redraw(widget: Any):
 
 
 class SmoothTabContainer(ctk.CTkFrame):
-    """Tear-free replacement for `CTkTabview` on Windows.
+    """Tear-free, zero-bleed replacement for `CTkTabview` on Windows (v0.3.8).
 
-    Uses offscreen `place(x=-10000)` parking instead of `grid_forget`/`grid_remove` so
-    Win32 child HWNDs (`CTkScrollableFrame` / `Canvas`) are NEVER unmapped/remapped or
-    forced to re-run `<Configure>` rounded-corner redraws during tab switches, combined
-    with top-level `WM_SETREDRAW` atomic flushing + `WS_EX_COMPOSITED` double buffering.
+    Uses true `grid_remove()` / `grid()` hiding (so inactive Win32 HWNDs are
+    genuinely unmapped with SW_HIDE and can NEVER bleed through onto `CTkTextbox`
+    or other tabs) wrapped inside top-level `WM_SETREDRAW(0/1)` + synchronous
+    `update_idletasks()` + single-frame `RedrawWindow(RDW_ALLCHILDREN | RDW_UPDATENOW)`.
     """
-
-    OFFSCREEN_XY = -10000
 
     def __init__(
         self,
@@ -290,6 +267,8 @@ class SmoothTabContainer(ctk.CTkFrame):
 
         self._content_host = ctk.CTkFrame(self, corner_radius=8, fg_color="#1f232b")
         self._content_host.grid(row=1, column=0, padx=6, pady=(2, 6), sticky="nsew")
+        self._content_host.grid_columnconfigure(0, weight=1)
+        self._content_host.grid_rowconfigure(0, weight=1)
 
     def add(self, name: str) -> ctk.CTkFrame:
         if name in self._tab_dict:
@@ -301,11 +280,12 @@ class SmoothTabContainer(ctk.CTkFrame):
         if len(self._name_list) == 1:
             self._current_name = name
             self._segmented_button.set(name)
-            frame.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+            frame.grid(row=0, column=0, sticky="nsew")
             frame.tkraise()
         else:
-            # Keep mapped at full size offscreen: zero Unmap/Map flash & zero wheel bleed-through
-            frame.place(x=self.OFFSCREEN_XY, y=self.OFFSCREEN_XY, relwidth=1.0, relheight=1.0)
+            # Truly unmapped via grid_remove so inactive child HWNDs cannot ghost or bleed through
+            frame.grid(row=0, column=0, sticky="nsew")
+            frame.grid_remove()
         return frame
 
     def tab(self, name: str) -> ctk.CTkFrame:
@@ -328,15 +308,18 @@ class SmoothTabContainer(ctk.CTkFrame):
     def _switch_to(self, name: str, *, fire_command: bool) -> None:
         if name not in self._tab_dict or name == self._current_name:
             return
-        old_name = self._current_name
         self._current_name = name
 
         with _win32_freeze_redraw(self.winfo_toplevel()):
-            if old_name and old_name in self._tab_dict:
-                self._tab_dict[old_name].place(x=self.OFFSCREEN_XY, y=self.OFFSCREEN_XY, relwidth=1.0, relheight=1.0)
+            for tname, tframe in self._tab_dict.items():
+                if tname != name:
+                    tframe.grid_remove()
             target = self._tab_dict[name]
-            target.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+            target.grid(row=0, column=0, sticky="nsew")
             target.tkraise()
+            # Flush geometry changes synchronously while WM_SETREDRAW is frozen
+            # so RedrawWindow paints the final layout in a single crisp frame.
+            self.update_idletasks()
 
         if fire_command and self._command:
             if self._pending_cb_id is not None:
@@ -604,7 +587,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.3.7")
+        self.root.title("WinControl MCP 控制台 v0.3.8")
         self.root.geometry("980x730")
         self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
@@ -616,9 +599,8 @@ class WinControlDesktopApp:
             except Exception:
                 pass
         _apply_win32_window_icon(self.root)
-        _enable_win32_composited(self.root)
         # Re-apply after 260ms to override CustomTkinter's internal 200ms default icon reset
-        self.root.after(260, lambda: (_apply_win32_window_icon(self.root), _enable_win32_composited(self.root)))
+        self.root.after(260, lambda: _apply_win32_window_icon(self.root))
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
         self.root.report_callback_exception = self._report_tk_exception
 
@@ -721,7 +703,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.3.7 · Gemini 控本机 + 省额委派 + Skills 管理",
+            text="统一双工桌面引擎 v0.3.8 · Gemini 控本机 + 省额委派 + Skills 管理",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
             anchor="w",
@@ -918,23 +900,46 @@ class WinControlDesktopApp:
         f_hdr = ctk.CTkFrame(feed_card, fg_color="transparent")
         f_hdr.grid(row=0, column=0, padx=12, pady=(8, 4), sticky="ew")
         ctk.CTkLabel(f_hdr, text="实时活动流", font=ctk.CTkFont(size=13, weight="bold")).pack(side="left", padx=(0, 10))
-        self.var_activity_filter = ctk.StringVar(value="全部")
-        self.seg_activity_filter = ctk.CTkSegmentedButton(
-            f_hdr,
-            values=["全部", "正向控本机", "反向委派"],
-            variable=self.var_activity_filter,
-            command=self._on_activity_filter_changed,
-            height=24,
-            font=ctk.CTkFont(size=11),
-        )
-        self.seg_activity_filter.pack(side="left")
+        self._activity_filter_btns: dict[str, ctk.CTkButton] = {}
+        for f_code, f_lbl in [("all", "全部"), ("forward", "正向控本机"), ("delegate", "反向委派")]:
+            btn_f = ctk.CTkButton(
+                f_hdr,
+                text=f_lbl,
+                width=74 if f_code != "all" else 52,
+                height=24,
+                fg_color="#0284c7" if f_code == "all" else "#334155",
+                hover_color="#0369a1" if f_code == "all" else "#475569",
+                font=ctk.CTkFont(size=11, weight="bold" if f_code == "all" else "normal"),
+                command=lambda c=f_code: self._switch_activity_filter(c),
+            )
+            btn_f.pack(side="left", padx=2)
+            self._activity_filter_btns[f_code] = btn_f
 
         ctk.CTkButton(f_hdr, text="清理离线", width=68, height=24, fg_color="#334155", font=ctk.CTkFont(size=11), command=self._clear_offline_clients).pack(side="right", padx=(4, 0))
         ctk.CTkButton(f_hdr, text="刷新", width=56, height=24, fg_color="#334155", font=ctk.CTkFont(size=11), command=self._refresh_delegate_async).pack(side="right", padx=4)
 
-        self.activity_scroll = ctk.CTkScrollableFrame(feed_card, corner_radius=8, fg_color="#1a1d24")
-        self.activity_scroll.grid(row=1, column=0, padx=10, pady=(0, 8), sticky="nsew")
-        self.activity_scroll.grid_columnconfigure(0, weight=1)
+        # Single-HWND colored read-only text stream (zero child-Canvas scroll ghosting, 60fps smooth)
+        self.activity_box = ctk.CTkTextbox(
+            feed_card,
+            corner_radius=8,
+            fg_color="#0f172a",
+            text_color="#cbd5e1",
+            font=ctk.CTkFont(family="Microsoft YaHei UI", size=11),
+            wrap="word",
+            activate_scrollbars=True,
+        )
+        self.activity_box.grid(row=1, column=0, padx=10, pady=(0, 8), sticky="nsew")
+        tb_inner = self.activity_box._textbox
+        tb_inner.tag_configure("badge_fwd", foreground="#38bdf8")
+        tb_inner.tag_configure("badge_del", foreground="#4ade80")
+        tb_inner.tag_configure("badge_warn", foreground="#fbbf24")
+        tb_inner.tag_configure("badge_err", foreground="#f87171")
+        tb_inner.tag_configure("meta", foreground="#e2e8f0")
+        tb_inner.tag_configure("ts", foreground="#64748b")
+        tb_inner.tag_configure("body", foreground="#cbd5e1")
+        tb_inner.tag_configure("sep", foreground="#1e293b")
+        tb_inner.tag_configure("empty", foreground="#94a3b8")
+        self.activity_box.configure(state="disabled")
 
     def _build_settings_tab(self, parent: ctk.CTkFrame) -> None:
         parent.grid_columnconfigure(0, weight=1)
@@ -1056,6 +1061,49 @@ class WinControlDesktopApp:
         self.ent_vis_key.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
         ctk.CTkButton(vis_box, text="显隐", width=64, fg_color="#334155", command=self._toggle_vis_key).grid(row=3, column=2, padx=(6, 0), pady=3)
 
+        # v0.3.8 Delegate & Governance Settings (hot-applied)
+        ctk.CTkLabel(scroll, text="省额委派治理 (热生效)").grid(row=8, column=0, padx=10, pady=8, sticky="nw")
+        del_box = ctk.CTkFrame(scroll, corner_radius=6, fg_color="#111827", border_width=1, border_color="#1e293b")
+        del_box.grid(row=8, column=1, columnspan=2, padx=6, pady=6, sticky="ew")
+        del_box.grid_columnconfigure(1, weight=1)
+
+        del_r0 = ctk.CTkFrame(del_box, fg_color="transparent")
+        del_r0.grid(row=0, column=0, columnspan=3, padx=8, pady=(8, 4), sticky="ew")
+        self.var_redaction = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            del_r0,
+            text="出网密钥自动脱敏（防 Token/私钥外泄）",
+            variable=self.var_redaction,
+            command=lambda: self._mark_dirty(restart=False),
+        ).pack(side="left", padx=(0, 14))
+        ctk.CTkLabel(del_r0, text="人工宽限(s):", font=ctk.CTkFont(size=11)).pack(side="left", padx=(4, 4))
+        self.ent_human_grace = ctk.CTkEntry(del_r0, width=58)
+        self.ent_human_grace.pack(side="left", padx=(0, 12))
+        self.ent_human_grace.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+        ctk.CTkLabel(del_r0, text="输出上限(字):", font=ctk.CTkFont(size=11)).pack(side="left", padx=(4, 4))
+        self.ent_max_out = ctk.CTkEntry(del_r0, width=68)
+        self.ent_max_out.pack(side="left")
+        self.ent_max_out.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+
+        ctk.CTkLabel(del_box, text="模型回退顺序", font=ctk.CTkFont(size=11)).grid(row=1, column=0, padx=(10, 6), pady=4, sticky="w")
+        self.ent_model_cands = ctk.CTkEntry(del_box, placeholder_text="逗号分隔，默认: Neon, Hydrogen, Auto")
+        self.ent_model_cands.grid(row=1, column=1, columnspan=2, padx=(0, 10), pady=4, sticky="ew")
+        self.ent_model_cands.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+
+        ctk.CTkLabel(del_box, text="浏览器路径", font=ctk.CTkFont(size=11)).grid(row=2, column=0, padx=(10, 6), pady=(4, 8), sticky="w")
+        self.ent_chrome_path = ctk.CTkEntry(del_box, placeholder_text="留空自动探测 Chrome / Edge 可执行文件")
+        self.ent_chrome_path.grid(row=2, column=1, padx=(0, 6), pady=(4, 8), sticky="ew")
+        self.ent_chrome_path.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+        ctk.CTkButton(del_box, text="浏览...", width=72, fg_color="#334155", command=self._browse_chrome_path).grid(row=2, column=2, padx=(0, 10), pady=(4, 8))
+
+        # Quick Data & Maintenance Shortcuts (v0.3.5 ~ v0.3.8)
+        ctk.CTkLabel(scroll, text="数据与维护快捷入口").grid(row=9, column=0, padx=10, pady=6, sticky="w")
+        maint_bar = ctk.CTkFrame(scroll, fg_color="transparent")
+        maint_bar.grid(row=9, column=1, columnspan=2, padx=6, pady=6, sticky="ew")
+        ctk.CTkButton(maint_bar, text="自定义 Skill 预设目录", width=148, height=26, fg_color="#1e293b", hover_color="#334155", font=ctk.CTkFont(size=11), command=lambda: self._open_local_appdata_dir("user_skill_presets")).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(maint_bar, text="工作区外置笔记目录", width=136, height=26, fg_color="#1e293b", hover_color="#334155", font=ctk.CTkFont(size=11), command=lambda: self._open_local_appdata_dir("workspaces")).pack(side="left", padx=6)
+        ctk.CTkButton(maint_bar, text="专用浏览器配置目录", width=136, height=26, fg_color="#1e293b", hover_color="#334155", font=ctk.CTkFont(size=11), command=lambda: self._open_local_appdata_dir("profiles")).pack(side="left", padx=6)
+
         # Bottom Save Footer with Dirty Status
         footer = ctk.CTkFrame(parent, corner_radius=8)
         footer.grid(row=1, column=0, padx=6, pady=(4, 6), sticky="ew")
@@ -1086,8 +1134,16 @@ class WinControlDesktopApp:
         self.var_autoscroll = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(log_hdr, text="自动滚屏", variable=self.var_autoscroll, width=90).pack(side="right", padx=8)
 
-        self.txt_logs = ctk.CTkTextbox(parent, font=ctk.CTkFont(family="Consolas", size=12))
+        self.txt_logs = ctk.CTkTextbox(
+            parent,
+            font=ctk.CTkFont(family="Consolas", size=12),
+            fg_color="#0f172a",
+            text_color="#e2e8f0",
+            wrap="char",
+            activate_scrollbars=True,
+        )
         self.txt_logs.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="nsew")
+        self.txt_logs.configure(state="disabled")
 
     # ------------------------------------------------------------------
     # Data & Config Actions
@@ -1125,6 +1181,25 @@ class WinControlDesktopApp:
         self.ent_adb.delete(0, "end")
         self.ent_adb.insert(0, str(Path(chosen).resolve()))
         self._mark_dirty(restart=False)
+
+    def _browse_chrome_path(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="选择 Chrome / Edge 浏览器可执行文件",
+            filetypes=[("Browser Executable", "*.exe"), ("All Files", "*.*")],
+        )
+        if not chosen:
+            return
+        self.ent_chrome_path.delete(0, "end")
+        self.ent_chrome_path.insert(0, str(Path(chosen).resolve()))
+        self._mark_dirty(restart=False)
+
+    def _open_local_appdata_dir(self, sub: str) -> None:
+        base = Path(os.environ.get("LOCALAPPDATA", "") or (Path.home() / "AppData" / "Local")) / "WinControl_MCP" / sub
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(base))
+        except Exception as exc:
+            messagebox.showerror("打开失败", f"无法打开目录 {base}：{exc}", parent=self.root)
 
     def _browse_add_root(self) -> None:
         chosen = filedialog.askdirectory(title="选择允许 Gemini 访问的工作区目录")
@@ -1197,6 +1272,16 @@ class WinControlDesktopApp:
         _set_entry_preserve_placeholder(self.ent_vis_model, str(cfg.get("vision_model", "") or "").strip())
         _set_entry_preserve_placeholder(self.ent_vis_key, str(cfg.get("vision_api_key", "") or "").strip())
 
+        dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+        self.var_redaction.set(bool(dcfg.get("redaction_enabled", True)))
+        self.ent_human_grace.delete(0, "end")
+        self.ent_human_grace.insert(0, str(int(dcfg.get("human_grace_sec", 120) or 120)))
+        self.ent_max_out.delete(0, "end")
+        self.ent_max_out.insert(0, str(int(cfg.get("max_output_chars", 8000) or 8000)))
+        cands = dcfg.get("default_model_candidates") or ["Neon", "Hydrogen", "Auto"]
+        _set_entry_preserve_placeholder(self.ent_model_cands, ", ".join(str(x) for x in cands if str(x).strip()))
+        _set_entry_preserve_placeholder(self.ent_chrome_path, str(dcfg.get("chrome_path", "") or "").strip())
+
         self.var_approval.set(bool(cfg.get("interactive_approval", True)))
         prof = _get_profile(cfg)
         self.seg_prof.set(PROFILES[prof])
@@ -1232,6 +1317,25 @@ class WinControlDesktopApp:
         cfg["vision_base_url"] = self.ent_vis_url.get().strip().rstrip("/")
         cfg["vision_model"] = self.ent_vis_model.get().strip()
         cfg["vision_api_key"] = self.ent_vis_key.get().strip()
+
+        try:
+            cfg["max_output_chars"] = max(2000, min(int(self.ent_max_out.get().strip()), 32000))
+        except ValueError:
+            pass
+        dcfg = cfg.setdefault("delegate", {})
+        dcfg["redaction_enabled"] = bool(self.var_redaction.get())
+        try:
+            dcfg["human_grace_sec"] = max(30, min(int(self.ent_human_grace.get().strip()), 600))
+        except ValueError:
+            pass
+        cands_raw = [x.strip() for x in self.ent_model_cands.get().split(",") if x.strip()]
+        if cands_raw:
+            dcfg["default_model_candidates"] = cands_raw
+        chrome_p = self.ent_chrome_path.get().strip()
+        if chrome_p:
+            dcfg["chrome_path"] = chrome_p
+        else:
+            dcfg.pop("chrome_path", None)
 
         _write_cfg(cfg)
         self._load_cfg_to_ui()
@@ -1733,6 +1837,8 @@ class WinControlDesktopApp:
         tab = self.tabs.get()
         self._current_tab = tab
         if tab == "实时日志":
+            # Always force a fresh paint when entering the logs tab
+            self._log_sig = None
             self._refresh_logs()
         elif tab in ("总览与控制", "账号与接入"):
             if self._last_state:
@@ -1755,18 +1861,30 @@ class WinControlDesktopApp:
         except Exception:
             pass
 
+    def _switch_activity_filter(self, code: str) -> None:
+        norm = code if code in ("all", "forward", "delegate") else "all"
+        self._activity_filter = norm
+        for k, btn in self._activity_filter_btns.items():
+            active = k == norm
+            btn.configure(
+                fg_color="#0284c7" if active else "#334155",
+                hover_color="#0369a1" if active else "#475569",
+                font=ctk.CTkFont(size=11, weight="bold" if active else "normal"),
+            )
+        self._last_activity_sig = ""
+        cfg = (self._last_state or {}).get("cfg") or _read_cfg()
+        st = self._last_state or {"clients_snap": self._cached_clients_snap, "mcp_ok": True}
+        self._render_unified_views(
+            cfg,
+            st,
+            dict(self._delegate_snap),
+            list(self._delegate_probe),
+            list(self._delegate_hosts),
+        )
+
     def _on_activity_filter_changed(self, value: str) -> None:
         fmap = {"全部": "all", "正向控本机": "forward", "反向委派": "delegate"}
-        self._activity_filter = fmap.get(value, "all")
-        self._last_activity_sig = ""
-        if self._last_state:
-            self._render_unified_views(
-                self._last_state.get("cfg") or _read_cfg(),
-                self._last_state,
-                dict(self._delegate_snap),
-                list(self._delegate_probe),
-                list(self._delegate_hosts),
-            )
+        self._switch_activity_filter(fmap.get(value, "all"))
 
     def _toggle_delegate_mode(self) -> None:
         cfg = _read_cfg()
@@ -2506,7 +2624,7 @@ class WinControlDesktopApp:
             hint_col = "#94a3b8"
         self._cfg_if_changed("lbl_delegate_home_hint", self.lbl_delegate_home_hint, text=hint_txt, text_color=hint_col)
 
-        # Render Tab 1 Activity Stream (ONLY when Tab 1 is visible and feed changed)
+        # Render Tab 1 Activity Stream (single-HWND colored read-only textbox, zero scroll ghosting)
         if self._current_tab == "总览与控制":
             feed = ui_state.build_unified_activity_feed(cfg, clients_snap, d_snap, filter_kind=self._activity_filter, limit=30)
             act_sig = json.dumps(
@@ -2515,36 +2633,49 @@ class WinControlDesktopApp:
             )
             if act_sig != self._last_activity_sig:
                 self._last_activity_sig = act_sig
-                for w in self.activity_scroll.winfo_children():
-                    w.destroy()
+                tb = self.activity_box._textbox
+                y_pos = tb.yview()
+                self.activity_box.configure(state="normal")
+                tb.delete("1.0", "end")
                 if not feed:
-                    ctk.CTkLabel(
-                        self.activity_scroll,
-                        text="暂无实时活动记录。在 Gemini 网页端调用 WinControl 工具，或点上方「▶ 发测试任务」即可实时查看。",
-                        text_color="#94a3b8",
-                        font=ctk.CTkFont(size=12),
-                    ).pack(padx=12, pady=24)
+                    empty_map = {
+                        "all": "暂无实时活动记录。在 Gemini 网页端调用 WinControl 工具，或点上方「▶ 发测试任务」即可实时查看。",
+                        "forward": "当前「正向控本机」筛选下暂无记录。在 Gemini 网页端调用 @WinControl 工具后将实时显示在这里。",
+                        "delegate": "当前「反向委派」筛选下暂无记录。在本地 AI 触发省额委派或点「▶ 发测试任务」后将实时显示在这里。",
+                    }
+                    tb.insert("end", "\n  " + empty_map.get(self._activity_filter, empty_map["all"]) + "\n", ("empty",))
                 else:
-                    for it in feed:
-                        is_run = it.get("status") in ("running", "queued", "dispatched", "awaiting_human")
-                        border_c = "#38bdf8" if is_run else ("#f97316" if it.get("downgraded") else "#1e293b")
-                        row = ctk.CTkFrame(self.activity_scroll, corner_radius=6, fg_color="#111827", border_width=1, border_color=border_c)
-                        row.pack(fill="x", padx=2, pady=3)
-                        top_r = ctk.CTkFrame(row, fg_color="transparent")
-                        top_r.pack(fill="x", padx=10, pady=(5, 2))
-                        badge_col = "#38bdf8" if it.get("kind") == "forward" else ("#fbbf24" if it.get("downgraded") else "#4ade80")
-                        ctk.CTkLabel(top_r, text=f"[{it['badge']}]", text_color=badge_col, font=ctk.CTkFont(size=11, weight="bold")).pack(side="left", padx=(0, 6))
-                        ctk.CTkLabel(top_r, text=f"{it['source']} · {it['status_cn']}", font=ctk.CTkFont(size=11, weight="bold")).pack(side="left")
+                    for idx_it, it in enumerate(feed):
+                        if idx_it > 0:
+                            tb.insert("end", "─" * 96 + "\n", ("sep",))
+                        kind = str(it.get("kind", ""))
+                        is_err = not bool(it.get("ok", True))
+                        if is_err:
+                            b_tag = "badge_err"
+                        elif kind == "forward":
+                            b_tag = "badge_fwd"
+                        elif it.get("downgraded"):
+                            b_tag = "badge_warn"
+                        else:
+                            b_tag = "badge_del"
                         ts_val = float(it.get("ts", 0.0) or 0.0)
-                        if ts_val > 0:
-                            ctk.CTkLabel(top_r, text=time.strftime("%H:%M:%S", time.localtime(ts_val)), text_color="#64748b", font=ctk.CTkFont(size=10)).pack(side="right")
-                        if it.get("status") == "awaiting_human":
-                            ctk.CTkButton(top_r, text="置顶浏览器", width=78, height=20, fg_color="#ea580c", font=ctk.CTkFont(size=10), command=self._focus_gemini_browser).pack(side="right", padx=6)
-                        body_txt = it.get("title", "")
-                        if it.get("detail"):
-                            body_txt = f"{body_txt}\n{it['detail']}" if body_txt else it["detail"]
-                        if body_txt:
-                            ctk.CTkLabel(row, text=body_txt, text_color="#cbd5e1", font=ctk.CTkFont(size=11), anchor="w", justify="left", wraplength=820).pack(fill="x", padx=10, pady=(0, 6))
+                        ts_str = time.strftime("%H:%M:%S", time.localtime(ts_val)) if ts_val > 0 else "--:--:--"
+                        tb.insert("end", f"[{ts_str}] ", ("ts",))
+                        tb.insert("end", f"[{it['badge']}] ", (b_tag,))
+                        tb.insert("end", f"{it['source']} · {it['status_cn']}\n", ("meta",))
+                        title_txt = str(it.get("title", "") or "").strip()
+                        detail_txt = str(it.get("detail", "") or "").strip()
+                        if title_txt:
+                            tb.insert("end", f"  {title_txt}\n", ("body",))
+                        if detail_txt:
+                            tb.insert("end", f"  {detail_txt}\n", ("ts",))
+                self.activity_box.configure(state="disabled")
+                if y_pos and y_pos[0] > 0:
+                    try:
+                        tb.yview_moveto(y_pos[0])
+                    except Exception:
+                        pass
+                self.activity_box.update_idletasks()
             return
 
         if self._current_tab != "账号与接入":
@@ -3118,14 +3249,19 @@ class WinControlDesktopApp:
                     lines = self._read_log_tail(target)
                     if self._log_src == "cloudflared":
                         lines = [self._format_cf_line(ln) for ln in lines]
+                    # Cap extreme single-line lengths so Tk text layout stays crisp and responsive
+                    lines = [(ln[:500] + " ...[truncated]") if len(ln) > 500 else ln for ln in lines]
                     content = "\n".join(lines) or "(暂无日志)"
         except OSError:
             return
 
+        self.txt_logs.configure(state="normal")
         self.txt_logs.delete("1.0", "end")
         self.txt_logs.insert("1.0", content)
         if self.var_autoscroll.get():
             self.txt_logs.see("end")
+        self.txt_logs.configure(state="disabled")
+        self.txt_logs.update_idletasks()
 
     # ------------------------------------------------------------------
     # Polling & Tray Icon Management (Cached & Adaptive)
