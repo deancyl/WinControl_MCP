@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.6 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.3.7 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -604,7 +604,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.3.6")
+        self.root.title("WinControl MCP 控制台 v0.3.7")
         self.root.geometry("980x730")
         self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
@@ -721,7 +721,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.3.6 · Gemini 控本机 + 省额委派 + Skills 管理",
+            text="统一双工桌面引擎 v0.3.7 · Gemini 控本机 + 省额委派 + Skills 管理",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
             anchor="w",
@@ -1876,7 +1876,7 @@ class WinControlDesktopApp:
 
         ctk.CTkLabel(
             host_card,
-            text="💡 全局开关：三端均写入官方原生按需 Skill（零常驻污染，绝不碰全局 GEMINI.md / config.toml）；开启后点「验证」复制自检口令即可实机验通，关掉开关即无痕回滚。",
+            text="💡 全局开关：四端均写入官方原生按需 Skill（零常驻污染，绝不碰全局 GEMINI.md / config.toml / TRAE 内部状态）；开启后点「验证」复制自检口令即可实机验通，关掉开关即无痕回滚。",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=11),
             anchor="w",
@@ -1884,13 +1884,16 @@ class WinControlDesktopApp:
             wraplength=820,
         ).pack(fill="x", padx=12, pady=(0, 6))
 
-        # 3 Fixed Switch Rows: Antigravity, Codex, Claude
+        # 4 Fixed Switch Rows: Antigravity, Codex, Claude, TRAE
         fixed_box = ctk.CTkFrame(host_card, fg_color="transparent")
         fixed_box.pack(fill="x", padx=10, pady=(0, 6))
+        trae_dir_lbl = delegate_cli.trae_data_folder_name()
+        trae_title = "TRAE CN" if trae_dir_lbl == ".trae-cn" else "TRAE"
         for ag_key, ag_title, ag_desc in [
             ("antigravity", "Antigravity", "原生 Skill (~/.gemini/config/skills/wincontrol/ · /wincontrol)"),
             ("codex", "Codex CLI", "原生 Skill ($CODEX_HOME/skills/wincontrol/ · $wincontrol)"),
             ("claude", "Claude Code", "原生 Skill (~/.claude/skills/wincontrol/ · /wincontrol)"),
+            ("trae", trae_title, f"原生 Skill (~/{trae_dir_lbl}/skills/wincontrol/ · /wincontrol)"),
         ]:
             row = ctk.CTkFrame(fixed_box, corner_radius=6, fg_color="#172033")
             row.pack(fill="x", pady=3)
@@ -2012,12 +2015,21 @@ class WinControlDesktopApp:
         except Exception:
             pass
 
-        title_map = {"antigravity": "Antigravity", "codex": "Codex CLI / Desktop", "claude": "Claude Code"}
+        title_map = {
+            "antigravity": "Antigravity",
+            "codex": "Codex CLI / Desktop",
+            "claude": "Claude Code",
+            "trae": "TRAE CN / 国际版",
+        }
         cname = title_map.get(agent, agent)
         sandbox_tip = (
             "\n\n• Codex Windows 提示：若开启了 unelevated 沙箱，首次调用工作区外 wincontrol.bat 时宿主可能会弹确认框，允许一次即可。"
             if agent == "codex"
-            else ""
+            else (
+                "\n\n• TRAE 合规提示：可在 TRAE Agent 窗口或 IDE 窗口新开对话粘贴发送（也可说「用 wincontrol 技能自检」）；若处于手动审批模式，首次执行 wincontrol.bat 时按 TRAE 弹窗放行即可。"
+                if agent == "trae"
+                else ""
+            )
         )
         msg = (
             f"已自动复制 {cname} 验证口令到剪贴板：\n\n"

@@ -1,10 +1,10 @@
 # WinControl_MCP
 
-[![Version](https://img.shields.io/badge/version-v0.3.0-0284c7.svg)](docs/README.md)
+[![Version](https://img.shields.io/badge/version-v0.3.7-0284c7.svg)](docs/README.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0f172a.svg)](docs/setup-and-gemini.md)
 [![Protocol](https://img.shields.io/badge/MCP-Streamable%20HTTP-22c55e.svg)](docs/architecture.md)
 
-面向 **Gemini Web Task** 与本地 Coding Agent（**Antigravity / Codex / Claude Code / Cursor**）的**统一双工 Windows 原生 MCP 引擎**：正向通过 `cloudflared` 加密隧道让 Gemini Web 直接操控本机开发与桌面运维（24 个工具）；反向通过 `wincontrol delegate`（纯 Python CDP 多账号池 + 显式降级打包模式）让本地 Agent 0-Token 等待把重活外包给 Gemini Web。
+面向 **Gemini Web Task** 与本地 Coding Agent（**Antigravity / Codex / Claude Code / TRAE / Cursor**）的**统一双工 Windows 原生 MCP 引擎**：正向通过 `cloudflared` 加密隧道让 Gemini Web 直接操控本机开发与桌面运维（27 个工具）；反向通过 `wincontrol delegate`（纯 Python CDP 多账号池 + 显式降级打包模式）让本地 Agent 0-Token 等待把重活外包给 Gemini Web。
 
 > **本地离线阅读**：在 WinControl 原生控制台右上角或系统托盘右键菜单点击 **「操作手册」**，即可离线打开面向新手的保姆级中文交互手册 [`docs/manual.html`](docs/manual.html)（含 Cloudflare Tunnel / Tailscale Funnel 注册与接入全流程）；开发者技术文档见 [`docs/README.md`](docs/README.md)。
 

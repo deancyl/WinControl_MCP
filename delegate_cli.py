@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.6 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
+"""WinControl_MCP v0.3.7 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
 
 Gives Antigravity, Codex, Claude Code, Cursor, and any terminal/scripted agent a
 0-token-wait delegation workflow powered by Gemini Web (Mode 2A: Live MCP Duplex,
@@ -22,9 +22,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.3.6"
+APP_VERSION = "0.3.7"
 SKILL_NAME = "wincontrol"
-SKILL_VERSION = "0.3.6"
+SKILL_VERSION = "0.3.7"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 
 SESSION_PRESETS: dict[str, dict[str, Any]] = {
@@ -1196,6 +1196,27 @@ def _codex_home() -> Path:
     return Path.home() / ".codex"
 
 
+def _trae_home() -> Path:
+    """Resolve TRAE user data directory (prefers TRAE_HOME, then domestic ~/.trae-cn, then ~/.trae)."""
+    env_home = os.environ.get("TRAE_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    home = Path.home()
+    cn_dir = home / ".trae-cn"
+    intl_dir = home / ".trae"
+    if cn_dir.is_dir():
+        return cn_dir
+    if intl_dir.is_dir():
+        return intl_dir
+    return cn_dir
+
+
+def trae_data_folder_name() -> str:
+    """Return display folder name for resolved TRAE home (e.g. '.trae-cn' or '.trae')."""
+    name = _trae_home().name
+    return name if name else ".trae-cn"
+
+
 def _write_text_atomic_lf(path: Path, content: str) -> None:
     """Atomically write UTF-8 text with LF newlines (required for cross-client SKILL.md compliance)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1231,6 +1252,17 @@ def detect_host_installed(agent: str) -> bool:
         return (home / ".claude").is_dir() or shutil.which("claude") is not None
     if ag == "cursor":
         return (home / ".cursor").is_dir() or shutil.which("cursor") is not None
+    if ag == "trae":
+        local_app = Path(os.environ.get("LOCALAPPDATA", "") or (home / "AppData" / "Local"))
+        return (
+            _trae_home().is_dir()
+            or (home / ".trae-cn").is_dir()
+            or (home / ".trae").is_dir()
+            or (local_app / "Programs" / "Trae CN").is_dir()
+            or (local_app / "Programs" / "Trae").is_dir()
+            or shutil.which("trae-cn") is not None
+            or shutil.which("trae") is not None
+        )
     return False
 
 
@@ -1348,7 +1380,11 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
     codex_sandbox_note = (
         "\n- **Codex Windows 沙箱提示**：若本机开启了 `unelevated` 沙箱，首次调用工作区外的 `wincontrol.bat` 访问本机 `127.0.0.1` 网关可能需要确认放行；请按宿主正常审批流程申请，切勿尝试绕过沙箱。\n"
         if ag == "codex"
-        else ""
+        else (
+            "\n- **TRAE 合规与审批提示**：本技能同时适用于 TRAE Agent 窗口与 IDE 窗口（可在对话中直接输入 `/wincontrol` 或口头说明“用 wincontrol 技能”触发）。若 TRAE 当前处于「手动审批」权限模式，首次运行 `wincontrol.bat` 访问本机 `127.0.0.1` 网关时请按 TRAE 正常弹窗批准执行，切勿尝试绕过权限审批或直接访问 TRAE/WinControl 内部文件。\n"
+            if ag == "trae"
+            else ""
+        )
     )
     return (
         "---\n"
@@ -1391,7 +1427,7 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
 def _render_rule(agent: str, cli_bat: Path, scope: str = "project") -> str:
     ag = (agent or "antigravity").strip().lower()
     cli_str = str(cli_bat)
-    if scope == "global" and ag in ("antigravity", "codex", "claude"):
+    if (scope == "global" and ag in ("antigravity", "codex", "claude", "trae")) or ag == "trae":
         return _render_unified_skill(ag, cli_bat)
 
     if ag == "antigravity":
@@ -1495,6 +1531,9 @@ def global_rule_target(agent: str) -> tuple[Path, Path] | None:
     if ag == "claude":
         tdir = home / ".claude" / "skills" / SKILL_NAME
         return tdir, tdir / "SKILL.md"
+    if ag == "trae":
+        tdir = _trae_home() / "skills" / SKILL_NAME
+        return tdir, tdir / "SKILL.md"
     return None
 
 
@@ -1503,7 +1542,9 @@ def _rule_kind(agent: str, scope: str = "project", path: Path | None = None) -> 
     sc = (scope or "project").strip().lower()
     if path is not None and path.name == "SKILL.md":
         return "skill_dir"
-    if sc == "global" and ag in ("antigravity", "codex", "claude"):
+    if ag == "trae":
+        return "skill_dir"
+    if sc == "global" and ag in ("antigravity", "codex", "claude", "trae"):
         return "skill_dir"
     if ag in ("antigravity", "cursor"):
         return "standalone_file"
@@ -1544,6 +1585,8 @@ def _rule_file_for_agent(agent: str, target_dir: Path, scope: str = "project") -
         return target_dir / "AGENTS.md"
     if ag == "claude":
         return target_dir / "CLAUDE.md"
+    if ag == "trae":
+        return target_dir / ".trae" / "skills" / SKILL_NAME / "SKILL.md"
     return target_dir / "WINCONTROL_DELEGATE.md"
 
 
@@ -1831,7 +1874,7 @@ def scan_connected_hosts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         )
 
     # Auto-discover live global native Skills (or legacy global rules) on disk
-    for ag in ("antigravity", "codex", "claude"):
+    for ag in ("antigravity", "codex", "claude", "trae"):
         gt = global_rule_target(ag)
         if gt is None:
             continue
@@ -1853,7 +1896,7 @@ def scan_connected_hosts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         root_p = Path(str(root_str))
         if not root_p.is_dir():
             continue
-        for ag in ("antigravity", "codex", "claude", "cursor"):
+        for ag in ("antigravity", "codex", "claude", "trae", "cursor"):
             rp = _rule_file_for_agent(ag, root_p, scope="project")
             key = (ag, str(root_p.resolve()).lower())
             if key not in seen and _is_rule_file_valid(ag, rp, scope="project"):
@@ -2141,7 +2184,7 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--task", default="", help="Inline task prompt")
     pd.add_argument("--task-file", default="", help="Read task prompt from UTF-8 file")
     pd.add_argument("--cwd", default="", help="Target workspace directory")
-    pd.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/cursor/cli)")
+    pd.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/cursor/cli)")
     pd.add_argument("--mode", choices=["auto", "mcp", "bundle"], default="auto", help="Execution mode")
     pd.add_argument("--account", default="auto", help="Account ID/label or 'auto'")
     pd.add_argument("--model", default="", help="Comma-separated model candidates (e.g. Neon,Hydrogen,Auto)")
@@ -2195,7 +2238,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ping
     pp = sub.add_parser("ping", help="Verify gateway reachability and mark host-agent as verified")
-    pp.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/cursor/cli)")
+    pp.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/cursor/cli)")
     pp.add_argument("--format", choices=["json", "text"], default="json")
     pp.set_defaults(func=cmd_ping)
 
@@ -2205,8 +2248,8 @@ def build_parser() -> argparse.ArgumentParser:
     pdoc.set_defaults(func=cmd_doctor)
 
     # install-rule
-    pir = sub.add_parser("install-rule", help="Install unified Skill or project rule for Antigravity, Codex, Claude, Cursor, or generic")
-    pir.add_argument("--agent", choices=["antigravity", "codex", "claude", "cursor", "generic"], required=True)
+    pir = sub.add_parser("install-rule", help="Install unified Skill or project rule for Antigravity, Codex, Claude, TRAE, Cursor, or generic")
+    pir.add_argument("--agent", choices=["antigravity", "codex", "claude", "trae", "cursor", "generic"], required=True)
     pir.add_argument("--scope", choices=["global", "project"], default="project", help="global (native Skill for all projects) or project (single folder)")
     pir.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")
     pir.add_argument("--format", choices=["json", "text"], default="json")
@@ -2214,7 +2257,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # uninstall-rule
     pur = sub.add_parser("uninstall-rule", help="Safely remove installed Skill or delegation rule")
-    pur.add_argument("--agent", choices=["antigravity", "codex", "claude", "cursor", "generic"], required=True)
+    pur.add_argument("--agent", choices=["antigravity", "codex", "claude", "trae", "cursor", "generic"], required=True)
     pur.add_argument("--scope", choices=["global", "project"], default="project", help="global or project")
     pur.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")
     pur.add_argument("--format", choices=["json", "text"], default="json")

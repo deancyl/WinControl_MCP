@@ -1,4 +1,4 @@
-"""Pure-Python UI state aggregation for WinControl_MCP v0.3.6.
+"""Pure-Python UI state aggregation for WinControl_MCP v0.3.7.
 
 Single Source of Truth connecting:
 - Configured Gemini accounts (`delegate.accounts`)
@@ -417,10 +417,10 @@ def _format_relative_age(ts: float, now: float | None = None) -> str:
 
 
 def summarize_local_agents(hosts: list[dict[str, Any]] | None, *, now: float | None = None) -> dict[str, Any]:
-    """Group disk-verified host rules into fixed global rows (Antigravity/Codex/Claude) + project items."""
+    """Group disk-verified host rules into fixed global rows (Antigravity/Codex/Claude/TRAE) + project items."""
     verifications = delegate_cli.load_host_verifications()
     global_rows: dict[str, dict[str, Any]] = {}
-    for ag in ("antigravity", "codex", "claude"):
+    for ag in ("antigravity", "codex", "claude", "trae"):
         gt = delegate_cli.global_rule_target(ag)
         vrec = verifications.get(ag) or {}
         last_ver = float(vrec.get("last_verified_at", 0.0) or 0.0)

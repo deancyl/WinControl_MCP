@@ -3,7 +3,7 @@
 欢迎使用 **WinControl MCP (v0.3.1)**！它是一套**双向桌面引擎**，把你的 Windows 电脑安全地连到云端 Gemini Web：
 
 - **正向控本机**：你自己在 Gemini 网页端对话，让 Gemini 像坐在电脑前一样帮你整理文件、写代码、跑脚本、查 Git、调试手机，甚至按授权操作桌面软件。
-- **反向省额委派**：让你本机的 **Antigravity / Codex / Claude Code / Cursor** 把耗 Token 的重活（跨多文件深度审查、架构分析、长文档/截图分析、隔离改造）派给你的 Gemini 网页端去干，等待期间本地消耗 **0 Token**。
+- **反向省额委派**：让你本机的 **Antigravity / Codex / Claude Code / TRAE / Cursor** 把耗 Token 的重活（跨多文件深度审查、架构分析、长文档/截图分析、隔离改造）派给你的 Gemini 网页端去干，等待期间本地消耗 **0 Token**。
 - **全程本机把关**：所有文件范围、命令权限、紧急熔断与撤回快照全部由你本机控制。
 
 ---

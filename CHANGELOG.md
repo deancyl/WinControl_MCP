@@ -4,6 +4,20 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.3.7] - 2026-12-13
+
+### 国产 TRAE CN / 国际版 TRAE 官方原生合规 Skill 接入 (`delegate_cli.py`, `ui_state.py`, `tray_app.py`, `docs/`)
+- **实机双形态自动探测与零侵入合规设计**：
+  - 自动识别本机国产 **TRAE CN**（`~/.trae-cn`）与国际版 **TRAE**（`~/.trae`），支持 `TRAE_HOME` 环境变量覆写；
+  - 仅由 WinControl 程序通过标准文件系统原子写入官方原生按需 `SKILL.md`（全局 `~/.trae-cn/skills/wincontrol/SKILL.md`、单项目 `<项目>/.trae/skills/wincontrol/SKILL.md`），**绝不修改** TRAE 二进制、扩展、`state.vscdb`、`skill-config.json`、`trae-jwt-token` 或用户私有的 `user_profile.md` / `user_rules.md`。
+- **与 Antigravity / Codex / Claude Code 统一的一键接入与回滚体验**：
+  - 控制台 **「账号与接入 → ② 本地 AI 工具接入」** 新增 **TRAE CN / TRAE** 独立行，提供一键「全局」开关、「验证」（复制 `/wincontrol 自检` 并含 TRAE 手动审批模式引导）、「看 Skill」与「+ 单项目」隔离；
+  - 支持免重启秒停（关掉「省额委派模式」总开关即返回 `403`）、版本升级检测与无痕卸载回滚；
+  - CLI `wincontrol install-rule` / `uninstall-rule` / `ping` / `delegate` 全面支持 `--agent trae` / `--host-agent trae`。
+- **测试与手册同步**：新增 24 项 TRAE 专项自动化测试（`test_trae_integration.py`），并同步更新操作手册（`docs/manual.html` / `docs/wiki.html`）。
+
+---
+
 ## [v0.3.6] - 2026-12-12
 
 ### 根治四页面切换画面撕裂与残影 (`tray_app.py`)

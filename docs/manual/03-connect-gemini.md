@@ -49,7 +49,7 @@
 
 ---
 
-## 3. 一键接入本地 AI 工具（Antigravity / Codex / Claude / Cursor）
+## 3. 一键接入本地 AI 工具（Antigravity / Codex / Claude / TRAE / Cursor）
 
 在 **「账号与接入」→「② 本地 AI 工具接入」** 中，你可以直接决定让哪些本地 AI 拥有把重活派给 Gemini 的能力。
 
@@ -57,13 +57,13 @@
 
 | 模式 | 怎么操作 | 优点 | 注意事项 |
 | :--- | :--- | :--- | :--- |
-| **全局开关（推荐）** | 直接拨开 `Antigravity` / `Codex CLI` / `Claude Code` 右侧的 **「全局」开关** | **点一次全电脑所有项目通用**，不用选文件夹；三端均写入官方原生按需 `SKILL.md`（Antigravity `~/.gemini/config/skills/wincontrol/`、Codex `$CODEX_HOME/skills/wincontrol/` 附 `agents/openai.yaml`、Claude `~/.claude/skills/wincontrol/`），几乎 0 常驻 Token，**绝不碰全局 `GEMINI.md` 或 `config.toml`** | 开启后点击右侧 **「验证」** 复制自检口令（`/wincontrol 自检` 或 `$wincontrol 自检`）即可在客户端实机点亮「● 已验证」绿灯；随时可关总开关秒停，或关「全局」开关无痕清理 |
-| **单项目隔离** | 点击某一行右侧的 **`+ 单项目`**（或右上角 **`+ Cursor / 其他（单项目）`**）并选择指定代码仓库目录 | **只在你选中的那一个项目生效**，不影响其他项目，适合先在单个仓库试点或提交给团队共享 | 换新项目需重新接入一次；Cursor 仅支持单项目模式 |
+| **全局开关（推荐）** | 直接拨开 `Antigravity` / `Codex CLI` / `Claude Code` / `TRAE CN` 右侧的 **「全局」开关** | **点一次全电脑所有项目通用**，不用选文件夹；四端均写入官方原生按需 `SKILL.md`（Antigravity `~/.gemini/config/skills/wincontrol/`、Codex `$CODEX_HOME/skills/wincontrol/` 附 `agents/openai.yaml`、Claude `~/.claude/skills/wincontrol/`、TRAE `~/.trae-cn/skills/wincontrol/` 或国际版 `~/.trae/skills/wincontrol/`），几乎 0 常驻 Token，**绝不碰全局 `GEMINI.md`、`config.toml` 或 TRAE 内部状态** | 开启后点击右侧 **「验证」** 复制自检口令（`/wincontrol 自检` 或 `$wincontrol 自检`）即可在客户端实机点亮「● 已验证」绿灯；随时可关总开关秒停，或关「全局」开关无痕清理 |
+| **单项目隔离** | 点击某一行右侧的 **`+ 单项目`**（或右上角 **`+ Cursor / 其他（单项目）`**）并选择指定代码仓库目录 | **只在你选中的那一个项目生效**，不影响其他项目，适合先在单个仓库试点或提交给团队共享（TRAE 单项目写入 `<项目>/.trae/skills/wincontrol/SKILL.md`） | 换新项目需重新接入一次；Cursor 仅支持单项目模式 |
 
-### 如何在 Antigravity / Codex / Claude 中调用与验证？
+### 如何在 Antigravity / Codex / Claude / TRAE 中调用与验证？
 **显式斜杠/口语必触发 + 重度任务按需加载：**
 - **一步实机自检（推荐首次安装后执行）**：在控制台点击对应行右侧 **「验证」** 自动复制自检口令，到客户端新开对话粘贴发送：
-  - Antigravity / Claude Code：`/wincontrol 自检`
+  - Antigravity / Claude Code / TRAE：`/wincontrol 自检`（TRAE Agent 窗口或 IDE 窗口均可，也可口头说“用 wincontrol 技能自检”；若 TRAE 处于手动审批权限模式，首次执行 `wincontrol.bat` 按弹窗放行即可）
   - Codex CLI / Desktop：`$wincontrol 自检`（若本机开启了 Windows `unelevated` 沙箱，首次调用工作区外 `wincontrol.bat` 弹窗点一次允许即可）
   - 跑通后会执行只读命令 `wincontrol ping`，控制台对应行自动翻绿显示 **「● 已验证 · 刚刚」**。
 - **明确指令调用（100% 必触发）**：新开对话直接输入：
