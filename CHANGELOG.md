@@ -4,6 +4,18 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.3.10] - 2026-12-14
+
+### 根治 TRAE / IDE 沙箱终端拉不起托管 Chrome 导致 CDP 超时 (`server.py`, `delegate_cli.py`, `cdp_driver.py`, `tray_app.py`)
+- **新增网关桌面上下文代启托管 Chrome (`POST /_internal/delegate/ensure_chrome`)**：
+  - 在运行于正常 Windows 桌面上下文的 `server.py` 新增严格本机环回 + Bearer Token 鉴权的 `/_internal/delegate/ensure_chrome` 端点；仅依据本地 `config.json` 解析目标账号与浏览器路径（严禁信任请求体中的外部路径/参数），并通过 `asyncio.to_thread()` 非阻塞调用 `launch_account_chrome()`；
+  - `delegate_cli.py`（`_execute_worker_task` 与 `cmd_harvest`）统一改走 `_ensure_account_chrome()`：当目标 CDP 端口未监听时，优先请本机网关代为拉起托管 Chrome，彻底解决 TRAE CN / WorkBuddy 等受限沙箱终端直接 `Popen(chrome.exe)` 被拦截导致 `CDP:9223 超时` 的问题；网关离线时自动优雅回退本地直启。
+- **`launch_account_chrome()` 进程脱钩与早退精准诊断 (`cdp_driver.py`)**：
+  - Windows 下默认携带 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`（受限 Job 拒绝时自动无感降级重试）；
+  - 轮询期间实时监测 `proc.poll()`：若 Chrome 启动即退出（非 0 或无 CDP 监听的 exit=0），在短宽限窗后快速失败并明确区分「IDE/沙箱拦截 / Profile 不可写」与「端口超时」，不再误报“端口被占用”。
+
+---
+
 ## [v0.3.9] - 2026-12-14
 
 ### CDP 提交可靠性加固、原会话续聊 (`/wincontrol-resume`)、只读脱敏配置查询 (`config list/get`) 与 WorkBuddy 原生接入 (`cdp_driver.py`, `worktree_iso.py`, `delegate_cli.py`, `ui_state.py`, `tray_app.py`)

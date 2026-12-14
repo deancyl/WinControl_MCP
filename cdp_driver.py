@@ -210,15 +210,56 @@ def launch_account_chrome(
     ]
     if not visible:
         cmd.insert(-1, "--start-minimized")
-    subprocess.Popen(cmd, close_fds=True)
+    popen_kwargs: dict[str, Any] = {"close_fds": True}
+    if os.name == "nt":
+        _det = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        _grp = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        _brk = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        popen_kwargs["creationflags"] = _det | _grp | _brk
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except OSError:
+        if os.name == "nt" and "creationflags" in popen_kwargs:
+            # Restricted Job objects may deny CREATE_BREAKAWAY_FROM_JOB; retry without it
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        else:
+            raise
 
     deadline = time.time() + 12.0
+    exited_at: float | None = None
+    exit_rc: int | None = None
     while time.time() < deadline:
         ok, _ = is_cdp_reachable(port, timeout=1.0)
         if ok:
             return True, f"托管 Chrome (CDP:{port}) 启动就绪"
+        rc = proc.poll()
+        if rc is not None:
+            exit_rc = rc
+            if exited_at is None:
+                exited_at = time.time()
+            # Chrome may hand off to an existing process and exit 0, or crash immediately in a sandbox.
+            # Give a short grace window (1.8s) for handoff before failing fast with an accurate cause.
+            if (rc != 0 and (time.time() - exited_at) >= 0.6) or (time.time() - exited_at) >= 1.8:
+                if rc != 0:
+                    return (
+                        False,
+                        f"托管 Chrome 启动后立即退出 (exit={rc})，可能被当前 IDE/沙箱拦截或 Profile 目录不可写（CDP:{port} 未就绪）。",
+                    )
+                return (
+                    False,
+                    f"托管 Chrome 进程已退出 (exit=0) 但 CDP:{port} 未监听（可能已有未开启调试端口的同 Profile 实例，或被当前沙箱拦截）。",
+                )
         time.sleep(0.3)
-    return False, f"Chrome 已拉起但等待 CDP:{port} 超时（请确认端口未被占用）。"
+    if exit_rc is not None:
+        return (
+            False,
+            f"托管 Chrome 进程已退出 (exit={exit_rc}) 且 CDP:{port} 未就绪（可能被沙箱拦截或存在冲突实例）。",
+        )
+    return False, f"Chrome 已拉起但等待 CDP:{port} 超时（请确认端口未被占用或浏览器启动过慢）。"
 
 
 def bring_chrome_window_to_front(title_hint: str = "Gemini") -> bool:

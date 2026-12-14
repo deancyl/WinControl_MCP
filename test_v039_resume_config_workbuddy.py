@@ -428,7 +428,7 @@ class TestV039Phase3WorkBuddyAndTraeDualSkills(unittest.TestCase):
     def test_tray_app_static_workbuddy_and_ui_invariants(self) -> None:
         src = (BASE_DIR / "tray_app.py").read_text(encoding="utf-8")
         self.assertIn('("workbuddy", "WorkBuddy"', src)
-        self.assertIn("WinControl MCP 控制台 v0.3.9", src)
+        self.assertIn(f"WinControl MCP 控制台 v{delegate_cli.APP_VERSION}", src)
         self.assertNotIn("SetWindowLongW(hwnd, GWL_EXSTYLE", src)
 
 

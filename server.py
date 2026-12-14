@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.9: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
+"""WinControl_MCP v0.3.10: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
 
 from __future__ import annotations
 
@@ -5219,6 +5219,7 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             "/_internal/delegate/cooldown",
             "/_internal/delegate/cancel",
             "/_internal/delegate/toggle",
+            "/_internal/delegate/ensure_chrome",
         ):
             headers = dict(scope.get("headers", []))
             if not _is_strict_local_request(scope, headers):
@@ -5464,6 +5465,56 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                 tid = str(body.get("task_id", "") or "").strip()
                 t = TASK_BUS.report_task_done(tid, status="cancelled", error="任务已被用户取消", exit_code=1)
                 resp = JSONResponse({"ok": bool(t), "task": t}, status_code=200 if t else 404)
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/delegate/ensure_chrome" and scope.get("method", "GET") == "POST":
+                body = await _read_json_body()
+                req_acc = str(body.get("account_id", "") or "").strip()
+                visible = bool(body.get("visible", False))
+                open_url = str(body.get("open_url", "") or "").strip()
+                # Security boundary: only resolve account & chrome_path from local config.json, never from request body.
+                cfg_now = _load_config()
+                dcfg = cfg_now.get("delegate") if isinstance(cfg_now.get("delegate"), dict) else {}
+                raw_accs = dcfg.get("accounts") if isinstance(dcfg.get("accounts"), list) else []
+                acc_obj: dict[str, Any] | None = None
+                if req_acc:
+                    for a in raw_accs:
+                        if isinstance(a, dict) and (str(a.get("id", "")) == req_acc or str(a.get("label", "")) == req_acc):
+                            acc_obj = a
+                            break
+                elif raw_accs and isinstance(raw_accs[0], dict):
+                    acc_obj = raw_accs[0]
+                if not acc_obj:
+                    resp = JSONResponse(
+                        {"ok": False, "error": "account_not_found", "message": f"未在本地配置中找到账号: {req_acc or '(default)'}"},
+                        status_code=404,
+                    )
+                    await resp(scope, receive, send)
+                    return
+                chrome_path = str(dcfg.get("chrome_path", "") or "")
+                try:
+                    import asyncio as _asyncio
+                    import cdp_driver as _cdp_drv
+                    ok_ch, ch_msg = await _asyncio.to_thread(
+                        _cdp_drv.launch_account_chrome,
+                        acc_obj,
+                        chrome_path=chrome_path,
+                        open_url=open_url,
+                        visible=visible,
+                    )
+                except Exception as exc:
+                    ok_ch, ch_msg = False, f"网关拉起托管 Chrome 异常: {exc}"
+                _audit("delegate_ensure_chrome", f"account={acc_obj.get('id', '')} ok={ok_ch} msg={ch_msg[:120]}")
+                resp = JSONResponse(
+                    {
+                        "ok": bool(ok_ch),
+                        "message": ch_msg,
+                        "account_id": str(acc_obj.get("id", "")),
+                        "cdp_port": int(acc_obj.get("cdp_port", 9222) or 9222),
+                        "via": "gateway",
+                    },
+                    status_code=200,
+                )
                 await resp(scope, receive, send)
                 return
             snap = _build_clients_snapshot()

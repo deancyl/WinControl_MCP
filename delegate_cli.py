@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.9 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
+"""WinControl_MCP v0.3.10 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
 
 Gives Antigravity, Codex, Claude Code, TRAE, WorkBuddy, Cursor, and any terminal/scripted agent a
 0-token-wait delegation workflow powered by Gemini Web (Mode 2A: Live MCP Duplex,
@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.3.9"
+APP_VERSION = "0.3.10"
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
 SKILL_VERSION = "0.3.9"
@@ -434,6 +434,47 @@ class GatewayClient:
         ok, res = self._req("POST", "/_internal/delegate/cooldown", {}, timeout=5.0)
         return res.get("cooldowns", {}) if ok and isinstance(res, dict) else {}
 
+    def ensure_chrome(self, account_id: str, *, visible: bool = False, open_url: str = "") -> tuple[bool, Any]:
+        return self._req(
+            "POST",
+            "/_internal/delegate/ensure_chrome",
+            {"account_id": account_id, "visible": bool(visible), "open_url": str(open_url or "")},
+            timeout=20.0,
+        )
+
+
+def _ensure_account_chrome(
+    gw: GatewayClient | None,
+    acc: dict[str, Any],
+    *,
+    chrome_path: str = "",
+    visible: bool = False,
+) -> tuple[bool, str]:
+    """Ensure account Chrome CDP is reachable.
+
+    Prefers delegating the launch to the desktop-context WinControl gateway (`server.py`) so that
+    sandboxed host IDEs (e.g. TRAE CN / WorkBuddy) do not fail when spawning Chrome directly.
+    Falls back to local `cdp_driver.launch_account_chrome` if the gateway is offline or predates v0.3.10.
+    """
+    port = int(acc.get("cdp_port", 9222) or 9222)
+    ok_now, _ = cdp_driver.is_cdp_reachable(port, timeout=1.0)
+    if ok_now:
+        return True, f"托管 Chrome (CDP:{port}) 已运行"
+
+    if gw is not None and hasattr(gw, "ensure_chrome"):
+        acc_id = str(acc.get("id", "") or acc.get("label", "") or "")
+        ok_req, res = gw.ensure_chrome(acc_id, visible=visible)
+        if ok_req and isinstance(res, dict):
+            if res.get("ok"):
+                return True, f"[via gateway] {res.get('message') or f'托管 Chrome (CDP:{port}) 启动就绪'}"
+            # Gateway responded authoritatively with a launch failure; report directly if it's a real launch error.
+            msg = str(res.get("message") or res.get("error") or "").strip()
+            if msg and res.get("via") == "gateway":
+                return False, f"[via gateway] {msg}"
+        # If HTTP 404 (older server) or connection error, fall through to direct local launch.
+
+    return cdp_driver.launch_account_chrome(acc, chrome_path=chrome_path, visible=visible)
+
 
 def check_tunnel_online(cfg: dict[str, Any]) -> tuple[bool, str]:
     pub = str(cfg.get("public_url", "") or "").strip().rstrip("/")
@@ -598,8 +639,8 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             return 1
 
     try:
-        # Ensure Chrome CDP is running for this account
-        ok_ch, ch_msg = cdp_driver.launch_account_chrome(acc, chrome_path=chrome_path, visible=False)
+        # Ensure Chrome CDP is running for this account (prefer desktop gateway to avoid IDE sandbox blocks)
+        ok_ch, ch_msg = _ensure_account_chrome(gw, acc, chrome_path=chrome_path, visible=False)
         if not ok_ch:
             raise RuntimeError(ch_msg)
 
@@ -1302,7 +1343,7 @@ def cmd_harvest(args: argparse.Namespace) -> int:
         return 1
 
     dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
-    ok_ch, ch_msg = cdp_driver.launch_account_chrome(acc, chrome_path=str(dcfg.get("chrome_path", "") or ""), visible=False)
+    ok_ch, ch_msg = _ensure_account_chrome(gw, acc, chrome_path=str(dcfg.get("chrome_path", "") or ""), visible=False)
     if not ok_ch:
         _print_result({"ok": False, "task_id": req_tid, "error": ch_msg}, args.format)
         return 1

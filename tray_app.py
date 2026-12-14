@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.9 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.3.10 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -587,7 +587,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.3.9")
+        self.root.title("WinControl MCP 控制台 v0.3.10")
         self.root.geometry("980x730")
         self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
@@ -703,7 +703,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.3.9 · Gemini 控本机 + 省额委派 + Skills 管理",
+            text="统一双工桌面引擎 v0.3.10 · Gemini 控本机 + 省额委派 + Skills 管理",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
             anchor="w",
