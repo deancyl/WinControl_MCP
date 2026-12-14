@@ -2538,11 +2538,11 @@ class WinControlDesktopApp:
             else:
                 return
         probes = list(self._delegate_probe or [])
-        any_cdp = any(p.get("cdp_reachable") for p in probes)
-        if not any_cdp:
+        any_usable = any(p.get("cdp_reachable") or p.get("profile_initialized") for p in probes)
+        if not any_usable:
             messagebox.showwarning(
-                "请先启动浏览器",
-                "目前还没有任何账号的浏览器处于「已连上」状态。\n\n请先在第 ① 步点击账号右侧的「启动并登录」（若用主浏览器请先改用「独立专用浏览器」更省心），登录 Gemini 后再点测试！",
+                "请先完成首次登录",
+                "目前还没有任何已完成登录的账号。\n\n请先在「账号与接入」点击账号右侧的「启动并登录」完成一次 Gemini 登录，之后即可按需自动拉起并直接测试！",
                 parent=self.root,
             )
             return
@@ -2610,11 +2610,14 @@ class WinControlDesktopApp:
         local_sum = ui_state.summarize_local_agents(hosts)
 
         ready_cnt = int(unified["ready_count"])
+        standby_cnt = int(unified.get("standby_count", 0) or 0)
         exec_cnt = int(unified["executing_count"])
         if not st.get("mcp_ok"):
             self._cfg_if_changed("btn_clients_pill", self.btn_clients_pill, text="账号: 网关离线", fg_color="#1e293b", text_color="#64748b")
         elif exec_cnt > 0:
             self._cfg_if_changed("btn_clients_pill", self.btn_clients_pill, text=f"账号: {ready_cnt} 就绪 · {exec_cnt} 执行中", fg_color="#0c4a6e", text_color="#38bdf8")
+        elif ready_cnt > 0 and standby_cnt >= ready_cnt:
+            self._cfg_if_changed("btn_clients_pill", self.btn_clients_pill, text=f"账号: {ready_cnt} 就绪 (待机)", fg_color="#134e4a", text_color="#5eead4")
         elif ready_cnt > 0:
             self._cfg_if_changed("btn_clients_pill", self.btn_clients_pill, text=f"账号: {ready_cnt} 就绪 · 0 执行中", fg_color="#14532d", text_color="#4ade80")
         else:
@@ -2707,6 +2710,7 @@ class WinControlDesktopApp:
             [
                 (
                     a["id"], a["label"], a["browser_mode"], a["cdp_port"], a["cdp_reachable"],
+                    a.get("standby_ready", False),
                     a["mcp_ready"], a["downgrade_reason"], a["cooldown_sec"] // 10,
                     a["cooldown_task_sec"] // 10, a["cooldown_chat_sec"] // 10,
                     a["session_preset"], a["mcp_status"], a["mcp_tool_calls"], a["is_executing"],
@@ -2731,6 +2735,8 @@ class WinControlDesktopApp:
                 acc_cfg = a["raw_account_cfg"]
                 acc_id = a["id"]
                 cdp_ok = bool(a["cdp_reachable"])
+                standby_ok = bool(a.get("standby_ready", False))
+                needs_first_login = (not cdp_ok) and (not standby_ok)
                 card = ctk.CTkFrame(self.delegate_acc_frame, corner_radius=6, fg_color="#1e293b")
                 card.pack(fill="x", padx=2, pady=3)
 
@@ -2749,11 +2755,11 @@ class WinControlDesktopApp:
                 ctk.CTkButton(r1, text="绑定 MCP", width=74, height=24, fg_color="#0284c7", hover_color="#0369a1", command=lambda ac=acc_cfg: self._open_account_devmode_guide(ac)).pack(side="right", padx=3)
                 ctk.CTkButton(
                     r1,
-                    text="打开网页" if cdp_ok else "启动并登录",
+                    text="启动并登录" if needs_first_login else "打开网页",
                     width=84,
                     height=24,
-                    fg_color="#15803d" if not cdp_ok else "#334155",
-                    hover_color="#166534" if not cdp_ok else "#475569",
+                    fg_color="#15803d" if needs_first_login else "#334155",
+                    hover_color="#166534" if needs_first_login else "#475569",
                     command=lambda ac=acc_cfg: self._launch_account_login(ac),
                 ).pack(side="right", padx=3)
 
@@ -2771,11 +2777,17 @@ class WinControlDesktopApp:
                 ctk.CTkLabel(r2, text=fwd_txt, text_color=fwd_col, font=ctk.CTkFont(size=11)).pack(side="left")
 
                 if cdp_ok and a["mcp_ready"]:
-                    rev_txt, rev_col = "   |   ● 反向委派：浏览器已连上 · ⚡ 完整模式", "#4ade80"
+                    rev_txt, rev_col = "   |   ● 反向委派：运行中 · ⚡ 完整模式", "#4ade80"
                 elif cdp_ok:
-                    rev_txt, rev_col = f"   |   ● 反向委派：浏览器已连上 · 📦 简化模式 ({a['downgrade_short']})", "#fbbf24"
+                    rev_txt, rev_col = f"   |   ● 反向委派：运行中 · 📦 简化模式 ({a['downgrade_short']})", "#fbbf24"
+                elif standby_ok and a["mcp_ready"]:
+                    rev_txt, rev_col = "   |   ● 反向委派：待机就绪（委派自动拉起 · ⚡ 完整模式）", "#38bdf8"
+                elif standby_ok:
+                    rev_txt, rev_col = f"   |   ● 反向委派：待机就绪（委派自动拉起 · 📦 简化模式）", "#38bdf8"
+                elif a["browser_mode"] == "attach_existing":
+                    rev_txt, rev_col = "   |   ○ 反向委派：主浏览器未连上 CDP", "#f97316"
                 else:
-                    rev_txt, rev_col = "   |   ○ 反向委派：浏览器未启动", "#f97316"
+                    rev_txt, rev_col = "   |   ○ 反向委派：待首次登录", "#f97316"
                 if a.get("session_preset_short"):
                     rev_txt += f" · 策略: {a['session_preset_short']}"
                 if a.get("cooldown_task_sec", 0) > 0 and a.get("cooldown_chat_sec", 0) == 0:

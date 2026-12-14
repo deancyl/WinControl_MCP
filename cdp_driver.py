@@ -133,6 +133,23 @@ def is_cdp_reachable(port: int, host: str = "127.0.0.1", timeout: float = 0.8) -
         return False, {}
 
 
+def is_account_profile_initialized(account: dict[str, Any]) -> bool:
+    """Return True if a managed_profile account already has an initialized Chrome profile on disk (standby-ready)."""
+    browser_mode = str(account.get("browser_mode", "managed_profile") or "managed_profile")
+    if browser_mode != "managed_profile":
+        return False
+    acc_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", str(account.get("id", "default") or "default"))
+    user_data_dir = Path(str(account.get("user_data_dir", "") or (default_profiles_dir() / acc_id)))
+    default_dir = user_data_dir / "Default"
+    if not default_dir.is_dir():
+        return False
+    return (
+        (default_dir / "Preferences").is_file()
+        or (default_dir / "Network" / "Cookies").is_file()
+        or (default_dir / "Cookies").is_file()
+    )
+
+
 def launch_account_chrome(
     account: dict[str, Any],
     *,
@@ -1453,6 +1470,7 @@ def probe_account_readiness(
         "browser_mode": str(account.get("browser_mode", "managed_profile")),
         "cdp_port": port,
         "cdp_reachable": cdp_ok,
+        "profile_initialized": is_account_profile_initialized(account),
         "authuser": authuser,
         "devmode_url": gemini_devmode_url(authuser),
         "app_url": gemini_app_url(authuser),

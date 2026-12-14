@@ -164,6 +164,7 @@ def build_unified_accounts(
 
     unified_list: list[dict[str, Any]] = []
     ready_count = 0
+    standby_count = 0
     executing_count = 0
 
     for acc in configured:
@@ -172,9 +173,11 @@ def build_unified_accounts(
         rd = probe_map.get(aid) or {}
 
         cdp_ok = bool(rd.get("cdp_reachable", False))
+        profile_initialized = bool(rd.get("profile_initialized", False))
         mcp_ready = bool(rd.get("mcp_ready", False))
         downgrade_reason = str(rd.get("downgrade_reason", "") or "")
         bmode = str(rd.get("browser_mode", acc.get("browser_mode", "managed_profile")) or "managed_profile")
+        standby_ready = (not cdp_ok) and bmode == "managed_profile" and profile_initialized
         authuser = int(rd.get("authuser", acc.get("authuser", 0)) or 0)
         cdp_port = int(rd.get("cdp_port", acc.get("cdp_port", 9222)) or 9222)
         g_cd, c_cd, t_cd = delegate_cli.get_account_mode_cooldowns(cooldowns, aid)
@@ -200,10 +203,12 @@ def build_unified_accounts(
 
         del_active = active_del_by_key.get(aid.lower(), []) or active_del_by_key.get(label.lower(), [])
         is_executing = (mcp_status == "executing") or (mcp_in_flight > 0) or bool(del_active)
-        is_ready = cdp_ok or (mcp_status in ("active", "executing")) or is_executing
+        is_ready = cdp_ok or standby_ready or (mcp_status in ("active", "executing")) or is_executing
 
         if is_ready:
             ready_count += 1
+        if standby_ready and not is_executing and mcp_status not in ("active", "executing"):
+            standby_count += 1
         if is_executing:
             executing_count += 1
 
@@ -224,6 +229,8 @@ def build_unified_accounts(
             "authuser": authuser,
             "cdp_port": cdp_port,
             "cdp_reachable": cdp_ok,
+            "profile_initialized": profile_initialized,
+            "standby_ready": standby_ready,
             "mcp_ready": mcp_ready,
             "downgrade_reason": downgrade_reason,
             "downgrade_short": REASON_SHORT_ZH.get(downgrade_reason, downgrade_reason),
@@ -261,6 +268,7 @@ def build_unified_accounts(
         "accounts": unified_list,
         "unclaimed_clients": unclaimed,
         "ready_count": ready_count,
+        "standby_count": standby_count,
         "executing_count": executing_count,
     }
 
