@@ -2667,7 +2667,13 @@ class WinControlDesktopApp:
                         else:
                             b_tag = "badge_del"
                         ts_val = float(it.get("ts", 0.0) or 0.0)
-                        ts_str = time.strftime("%H:%M:%S", time.localtime(ts_val)) if ts_val > 0 else "--:--:--"
+                        if ts_val > 0:
+                            lt = time.localtime(ts_val)
+                            cur_yr = time.localtime().tm_year
+                            ts_fmt = "%m-%d %H:%M:%S" if lt.tm_year == cur_yr else "%Y-%m-%d %H:%M:%S"
+                            ts_str = time.strftime(ts_fmt, lt)
+                        else:
+                            ts_str = "--/-- --:--:--"
                         tb.insert("end", f"[{ts_str}] ", ("ts",))
                         tb.insert("end", f"[{it['badge']}] ", (b_tag,))
                         tb.insert("end", f"{it['source']} · {it['status_cn']}\n", ("meta",))
