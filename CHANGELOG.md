@@ -4,6 +4,25 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.3.9] - 2026-12-14
+
+### CDP 提交可靠性加固、原会话续聊 (`/wincontrol-resume`)、只读脱敏配置查询 (`config list/get`) 与 WorkBuddy 原生接入 (`cdp_driver.py`, `worktree_iso.py`, `delegate_cli.py`, `ui_state.py`, `tray_app.py`)
+- **4 项底层稳定性与自愈加固**：
+  - **CDP 提示词提交与现场诊断加固**（`cdp_driver.py`）：`press_key("Enter")` 补齐 `text="\r"` / `unmodifiedText="\r"`；发送按钮仍禁用时派发无内容 `new Event("input", {bubbles: true})` 唤醒前端状态；过滤 Stop 按钮并新增原子 DOM `click()` 最终兜底；`capture_dom_diagnostics` 精准记录 `send_button_info` / `stop_button_info` / `mention_overlay_open` / `editor_has_focus`，避免侧边栏按钮占满诊断列表；
+  - **`send_not_submitted` 零重复执行冷重试自愈**（`delegate_cli.py`）：在确认零网关调用、未外部结单且非续聊时，对偶发 `send_not_submitted` 触发最多 1 次冷开新页重试；
+  - **Worktree 隔离创建与失败清理加固**（`worktree_iso.py`、`delegate_cli.py`）：创建前自动 `git worktree prune` 并清理异常残留分支，失败时自动清除孤儿目录与分支并给出沙箱权限提示；`finalize_worktree` 提交追加 `-c commit.gpgsign=false --no-verify` 防挂死；`abort_and_preserve_patch` 补齐 `base_ref..HEAD` 已提交 diff 导出；`rate_limited` 清理干净 worktree、`needs_human`（exit 4）严禁删除 worktree；
+  - **Harvest 与白名单预检补强**：`cmd_harvest` 透传任务 `nonce` 精准解包并支持 `last`；非 `--isolate` 任务若 `--cwd` 不在 `allowed_roots` 内向 `stderr` 输出明确警告（绝不擅自改配置）。
+- **新增 `/wincontrol-resume` 配套技能与原会话续聊 (`wincontrol resume` / `delegate --resume`)**：
+  - 支持 `wincontrol resume <task_id|last> [--task-file <f>]` 与 `wincontrol delegate --resume <task_id|last>`：不带追问时自动降级为零额度 `harvest` 拾取；带追问时校验目标 `conversationId`（绝不静默新开会话）、锁定原账号与模式、跳过历史基线回复只等新回复；
+  - 全局 5 端与 TRAE 单项目同步受管安装、巡检、无痕卸载 `wincontrol` + `wincontrol-resume` 双技能。
+- **新增严格只读脱敏 `wincontrol config list/get`**：
+  - 支持点号路径、数组索引/账号 ID 与常用别名查询，不存在的键返回 `exit_code=2` 并给 `did_you_mean` 建议；强制屏蔽 `bearer_token`、`cloudflare_tunnel_token`、`vision_api_key`、`client_aliases` 等所有敏感字段为 `***REDACTED***`，不提供 `set` 或 `--reveal`。
+- **WorkBuddy 官方原生接入（第 5 行全局开关）与 TRAE 4 项强化**：
+  - 自动探测 `~/.workbuddy`（支持 `WORKBUDDY_HOME` 覆写），仅写入受管 `skills/wincontrol*/SKILL.md`（不生成 `workbuddy.json`，绝不触碰 `buddy-skill-store` / sqlite / `credentials` / 迁移标记），控制台 Tab 2 新增第 5 行「WorkBuddy」全局开关；
+  - TRAE 版 `SKILL.md` 补强沙箱 worktree 协作指引、cmd/bash 终端写法、禁止只读审查加 `--isolate` 与双技能管理。
+
+---
+
 ## [v0.3.8] - 2026-12-13
 
 ### 根治滚动拖影、跨页穿透、日志显示异常、活动流筛选失效并升级「系统设置」板块 (`tray_app.py`)

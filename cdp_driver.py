@@ -426,12 +426,16 @@ class CdpClient:
         )
 
     def press_key(self, key: str, code: str = "", windows_vk: int = 0) -> None:
-        base = {"key": key}
+        base: dict[str, Any] = {"key": key}
         if code:
             base["code"] = code
         if windows_vk:
             base["windowsVirtualKeyCode"] = windows_vk
-        self.send("Input.dispatchKeyEvent", {"type": "keyDown", **base}, timeout=5.0)
+        down_params = {"type": "keyDown", **base}
+        if key == "Enter":
+            down_params["text"] = "\r"
+            down_params["unmodifiedText"] = "\r"
+        self.send("Input.dispatchKeyEvent", down_params, timeout=5.0)
         self.send("Input.dispatchKeyEvent", {"type": "keyUp", **base}, timeout=5.0)
 
     def insert_text(self, text: str) -> None:
@@ -851,6 +855,27 @@ def capture_dom_diagnostics(
     diag_js = r"""
 (() => {
   const editor = document.querySelector("div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true'], div[role='textbox'][contenteditable='true']");
+  const sendSels = ["button[aria-label='Send message']", "button[aria-label*='Send' i]", "button[aria-label*='发送']", "button.send-button"];
+  const stopSels = ["button[aria-label*='Stop response' i]", "button[aria-label*='Stop generating' i]", "button[aria-label*='Stop' i]", "button[aria-label*='停止']", "button.stop-button", ".stop-icon"];
+  const inspectBtn = (sels) => {
+    for (const q of sels) {
+      for (const b of Array.from(document.querySelectorAll(q))) {
+        const r = b.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const cs = getComputedStyle(b);
+        if (cs.display === "none" || cs.visibility === "hidden") continue;
+        return {
+          selector: q,
+          aria: (b.getAttribute("aria-label") || "").trim().slice(0, 60),
+          cls: (b.className || "").toString().slice(0, 80),
+          disabled: Boolean(b.disabled || b.getAttribute("aria-disabled") === "true"),
+          rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+        };
+      }
+    }
+    return null;
+  };
+  const mentionOverlay = Boolean(document.querySelector(".cdk-overlay-pane [role='option'], .cdk-overlay-pane mat-option, [role='listbox'] [role='option']"));
   const btns = Array.from(document.querySelectorAll("button"))
     .filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
     .map(b => ({
@@ -869,6 +894,10 @@ def capture_dom_diagnostics(
     readyState: document.readyState,
     editor_preview: editor ? (editor.innerText || "").trim().slice(0, 240) : "NO_EDITOR",
     editor_len: editor ? (editor.innerText || "").trim().length : -1,
+    editor_has_focus: Boolean(editor && document.activeElement && (editor === document.activeElement || editor.contains(document.activeElement))),
+    send_button_info: inspectBtn(sendSels),
+    stop_button_info: inspectBtn(stopSels),
+    mention_overlay_open: mentionOverlay,
     visible_buttons: btns,
     dialogs_or_cards: cards
   };
@@ -1352,8 +1381,14 @@ def open_or_reuse_gemini_tab(
     return created
 
 
-def open_or_attach_conversation_tab(port: int, conversation_url: str) -> dict[str, Any]:
-    """Attach to an existing Gemini conversation tab matching conversation_url, or open it for zero-quota harvest."""
+def open_or_attach_conversation_tab(
+    port: int,
+    conversation_url: str,
+    *,
+    wait_ready_sec: float = 4.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Attach to an existing Gemini conversation tab matching conversation_url, or open it and wait briefly for target navigation."""
     target_id = extract_conversation_id(conversation_url)
     targets = _http_get_json(f"http://127.0.0.1:{int(port)}/json/list", timeout=4.0)
     if isinstance(targets, list) and target_id:
@@ -1365,6 +1400,25 @@ def open_or_attach_conversation_tab(port: int, conversation_url: str) -> dict[st
     created = _http_put_json(f"http://127.0.0.1:{int(port)}/json/new?{enc}", timeout=5.0)
     if not isinstance(created, dict) or not created.get("webSocketDebuggerUrl"):
         raise RuntimeError(f"无法在 CDP:{port} 打开会话页进行拾取: {conversation_url}")
+    if target_id and wait_ready_sec > 0:
+        deadline = time.time() + float(wait_ready_sec)
+        tab_id = str(created.get("id", "") or "")
+        while time.time() < deadline:
+            cur_u = str(created.get("url", "") or "")
+            if target_id in cur_u:
+                break
+            sleep_fn(0.35)
+            try:
+                cur_targets = _http_get_json(f"http://127.0.0.1:{int(port)}/json/list", timeout=3.0)
+                if isinstance(cur_targets, list):
+                    for t in cur_targets:
+                        if tab_id and str(t.get("id", "")) == tab_id:
+                            created = t
+                            break
+                        if t.get("type") == "page" and target_id in str(t.get("url", "")) and t.get("webSocketDebuggerUrl"):
+                            return t
+            except Exception:
+                break
     return created
 
 
@@ -1560,6 +1614,9 @@ def _find_send_button_point(cdp: Any, selectors: dict[str, list[str]]) -> dict[s
       if (r.width <= 0 || r.height <= 0) continue;
       const cs = getComputedStyle(b);
       if (cs.display === "none" || cs.visibility === "hidden") continue;
+      const aria = (b.getAttribute("aria-label") || "").toLowerCase();
+      const cls = (b.className || "").toString().toLowerCase();
+      if (aria.includes("stop") || aria.includes("停止") || cls.includes("stop")) continue;
       const disabled = Boolean(b.disabled || b.getAttribute("aria-disabled") === "true");
       return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, disabled }};
     }}
@@ -1639,6 +1696,18 @@ def _insert_mention_and_prompt(
     if body:
         cdp.insert_text(body)
     sleep_fn(0.35)
+    # If send button stayed disabled after CDP insertText, dispatch a data-less input event (never touch innerHTML)
+    try:
+        pt_chk = _find_send_button_point(cdp, selectors)
+        if pt_chk and pt_chk.get("disabled"):
+            cdp.eval_js(
+                "(() => { const el = document.querySelector(\"div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true'], div[role='textbox'][contenteditable='true']\"); if (el && (el.innerText || '').trim().length > 0) { el.dispatchEvent(new Event('input', { bubbles: true })); } })()",
+                await_promise=False,
+                timeout=3.0,
+            )
+            sleep_fn(0.2)
+    except Exception:
+        pass
     return True, chip_confirmed, ""
 
 
@@ -1686,13 +1755,63 @@ def _submit_with_verification(
             if ok_sub:
                 return True, last_st
 
-        # Fallback: focus editor and press Enter
-        cdp.eval_js(
-            "(() => { const el = document.querySelector(\"div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true']\"); if (el) el.focus(); })()",
-            await_promise=False,
-            timeout=3.0,
+        # Fallback: focus editor and press Enter (only if no @Mention overlay is open)
+        overlay_open = bool(
+            cdp.eval_js(
+                "(() => Boolean(document.querySelector(\".cdk-overlay-pane [role='option'], .cdk-overlay-pane mat-option, [role='listbox'] [role='option']\")))()",
+                await_promise=False,
+                timeout=3.0,
+            )
         )
-        cdp.press_key("Enter", "Enter", 13)
+        if not overlay_open:
+            cdp.eval_js(
+                "(() => { const el = document.querySelector(\"div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true']\"); if (el) el.focus(); })()",
+                await_promise=False,
+                timeout=3.0,
+            )
+            cdp.press_key("Enter", "Enter", 13)
+            sleep_fn(0.95)
+            ok_sub, last_st = _is_submitted()
+            if ok_sub:
+                return True, last_st
+
+    # Last-chance atomic DOM click fallback: only if stop_button is hidden, send_button enabled, and editor non-empty
+    send_sels_json = json.dumps(selectors["send_button"], ensure_ascii=False)
+    stop_sels_json = json.dumps(selectors["stop_button"], ensure_ascii=False)
+    clicked = bool(
+        cdp.eval_js(
+            f"""(() => {{
+  const stopSels = {stop_sels_json};
+  for (const sq of stopSels) {{
+    for (const sb of Array.from(document.querySelectorAll(sq))) {{
+      const sr = sb.getBoundingClientRect();
+      const scs = getComputedStyle(sb);
+      if (sr.width > 0 && sr.height > 0 && scs.display !== 'none' && scs.visibility !== 'hidden') return false;
+    }}
+  }}
+  const ed = document.querySelector("div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true'], div[role='textbox'][contenteditable='true']");
+  if (!ed || (ed.innerText || '').trim().length === 0) return false;
+  const sendSels = {send_sels_json};
+  for (const q of sendSels) {{
+    for (const b of Array.from(document.querySelectorAll(q))) {{
+      const r = b.getBoundingClientRect();
+      const cs = getComputedStyle(b);
+      if (r.width <= 0 || r.height <= 0 || cs.display === 'none' || cs.visibility === 'hidden') continue;
+      const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+      const cls = (b.className || '').toString().toLowerCase();
+      if (aria.includes('stop') || aria.includes('停止') || cls.includes('stop')) continue;
+      if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+      b.click();
+      return true;
+    }}
+  }}
+  return false;
+}})()""",
+            await_promise=False,
+            timeout=4.0,
+        )
+    )
+    if clicked:
         sleep_fn(0.95)
         ok_sub, last_st = _is_submitted()
         if ok_sub:
@@ -1725,6 +1844,8 @@ def run_gemini_web_turn(
     on_heartbeat: Callable[[], None] | None = None,
     diag_dir: Path | None = None,
     task_id: str = "",
+    resume_existing: bool = False,
+    expected_conversation_id: str = "",
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -1778,62 +1899,115 @@ def run_gemini_web_turn(
                 "diag_path": diag_p,
             }
 
+        # 1b. Resume guards: verify target conversation ID and ensure page is not currently busy generating
+        if resume_existing:
+            exp_cid = (expected_conversation_id or "").strip()
+            if exp_cid:
+                cur_cid = str(probe.get("conversationId") or extract_conversation_id(str(probe.get("url", ""))) or "")
+                if cur_cid != exp_cid:
+                    # Wait briefly for SPA route to finish updating before failing
+                    route_deadline = time.time() + 10.0
+                    while time.time() < route_deadline and cur_cid != exp_cid:
+                        sleep_fn(0.4)
+                        probe = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or probe
+                        cur_cid = str(probe.get("conversationId") or extract_conversation_id(str(probe.get("url", ""))) or "")
+                if cur_cid != exp_cid:
+                    diag_p = capture_dom_diagnostics(
+                        cdp,
+                        task_id=task_id,
+                        stage="resume_conversation_mismatch",
+                        diag_dir=diag_dir,
+                        extra={"expected_conversation_id": exp_cid, "actual_conversation_id": cur_cid},
+                    )
+                    return {
+                        "status": "failed",
+                        "exit_code": 1,
+                        "error_code": "resume_conversation_mismatch",
+                        "error": f"续聊目标会话校验失败：期望 {exp_cid}，当前页为 {cur_cid or '新会话/未知页'}（已中止，绝不静默新开对话）。",
+                        "reply": "",
+                        "resolved_model": "",
+                        "diag_path": diag_p,
+                    }
+
+            if probe.get("isGenerating"):
+                busy_deadline = time.time() + 15.0
+                while time.time() < busy_deadline and probe.get("isGenerating"):
+                    sleep_fn(0.5)
+                    probe = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or probe
+                if probe.get("isGenerating"):
+                    diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage="resume_conversation_busy", diag_dir=diag_dir)
+                    return {
+                        "status": "failed",
+                        "exit_code": 1,
+                        "error_code": "conversation_busy",
+                        "error": "原会话当前仍在生成中（Stop 按钮活跃），请稍后再执行续聊或先用 harvest 拾取结果。",
+                        "reply": "",
+                        "resolved_model": "",
+                        "diag_path": diag_p,
+                    }
+
         # 2. Strict sequence: (a) wait hydration if needed -> (b) Chat/Task toggle -> (c) Model -> (d) Thinking level (Chat only)
         requested_ui_mode = (ui_mode or "chat").strip().lower()
         if requested_ui_mode not in ("chat", "task"):
             requested_ui_mode = "chat"
         requested_thinking = (thinking_level or "").strip().lower()
-        resolved_ui_mode = "chat"
+        resolved_ui_mode = requested_ui_mode if resume_existing else "chat"
         ui_mode_fallback_reason = ""
         resolved_model = ""
         resolved_thinking_level = ""
 
-        need_picker = bool(model_candidates or requested_thinking in _THINKING_LEVEL_PATTERNS)
-        need_toggle = bool(requested_ui_mode == "task")
-        need_mode_controls = need_picker or need_toggle
-        if need_mode_controls and (
-            (need_picker and not probe.get("hasModePicker"))
-            or (need_toggle and not probe.get("hasUiModeToggle"))
-        ):
-            hydrated = _wait_for_mode_controls(
-                cdp,
-                probe_js,
-                need_picker=need_picker,
-                need_toggle=need_toggle,
-                sleep_fn=sleep_fn,
-                timeout_sec=8.0,
-            )
-            if isinstance(hydrated, dict) and hydrated:
-                probe = hydrated
-
-        if requested_ui_mode == "task" or (need_mode_controls and probe.get("hasUiModeToggle")):
-            resolved_ui_mode, ui_mode_fallback_reason = _select_ui_mode_on_page(
-                cdp, selectors, requested_ui_mode, sleep_fn=sleep_fn
-            )
+        if resume_existing:
+            if resolved_ui_mode == "task":
+                resolved_thinking_level = "task_native"
+            elif requested_thinking:
+                resolved_thinking_level = requested_thinking
         else:
-            resolved_ui_mode = "chat"
+            need_picker = bool(model_candidates or requested_thinking in _THINKING_LEVEL_PATTERNS)
+            need_toggle = bool(requested_ui_mode == "task")
+            need_mode_controls = need_picker or need_toggle
+            if need_mode_controls and (
+                (need_picker and not probe.get("hasModePicker"))
+                or (need_toggle and not probe.get("hasUiModeToggle"))
+            ):
+                hydrated = _wait_for_mode_controls(
+                    cdp,
+                    probe_js,
+                    need_picker=need_picker,
+                    need_toggle=need_toggle,
+                    sleep_fn=sleep_fn,
+                    timeout_sec=8.0,
+                )
+                if isinstance(hydrated, dict) and hydrated:
+                    probe = hydrated
 
-        want_thinking = resolved_ui_mode == "chat" and requested_thinking in _THINKING_LEVEL_PATTERNS
-        menu_open_for_thinking = False
-        if model_candidates:
-            resolved_model, menu_open_for_thinking = _select_model_on_page(
-                cdp,
-                selectors,
-                model_candidates,
-                sleep_fn=sleep_fn,
-                keep_menu_open=want_thinking,
-            )
+            if requested_ui_mode == "task" or (need_mode_controls and probe.get("hasUiModeToggle")):
+                resolved_ui_mode, ui_mode_fallback_reason = _select_ui_mode_on_page(
+                    cdp, selectors, requested_ui_mode, sleep_fn=sleep_fn
+                )
+            else:
+                resolved_ui_mode = "chat"
 
-        if want_thinking:
-            resolved_thinking_level = _select_thinking_level_on_page(
-                cdp,
-                selectors,
-                requested_thinking,
-                menu_already_open=menu_open_for_thinking,
-                sleep_fn=sleep_fn,
-            )
-        elif resolved_ui_mode == "task":
-            resolved_thinking_level = "task_native"
+            want_thinking = resolved_ui_mode == "chat" and requested_thinking in _THINKING_LEVEL_PATTERNS
+            menu_open_for_thinking = False
+            if model_candidates:
+                resolved_model, menu_open_for_thinking = _select_model_on_page(
+                    cdp,
+                    selectors,
+                    model_candidates,
+                    sleep_fn=sleep_fn,
+                    keep_menu_open=want_thinking,
+                )
+
+            if want_thinking:
+                resolved_thinking_level = _select_thinking_level_on_page(
+                    cdp,
+                    selectors,
+                    requested_thinking,
+                    menu_already_open=menu_open_for_thinking,
+                    sleep_fn=sleep_fn,
+                )
+            elif resolved_ui_mode == "task":
+                resolved_thinking_level = "task_native"
 
         if on_mode_resolved:
             try:
@@ -1898,6 +2072,7 @@ def run_gemini_web_turn(
         # 4. Two-stage @Mention chip insertion + 4-way verified submission with 3 retries
         baseline_count = int(probe.get("responseCount", 0) or 0)
         baseline_users = int(probe.get("userCount", 0) or 0)
+        baseline_reply = sanitize_gemini_dom_text(str(probe.get("lastReply", "") or "")) if resume_existing else ""
         had_conv_id = bool(probe.get("conversationId") or extract_conversation_id(str(probe.get("url", ""))))
 
         ok_ins, chip_confirmed, ins_err = _insert_mention_and_prompt(
@@ -2194,14 +2369,17 @@ def run_gemini_web_turn(
                         sleep_fn(1.0)
                         continue
 
-            has_new_reply = resp_cnt > baseline_count or (cur_reply and cur_reply != last_reply)
+            is_stale_baseline = bool(resume_existing and baseline_reply and cur_reply == baseline_reply and resp_cnt <= baseline_count)
+            has_new_reply = (not is_stale_baseline) and (
+                resp_cnt > baseline_count or (cur_reply and cur_reply != last_reply and (not resume_existing or cur_reply != baseline_reply))
+            )
             is_task_transitional = (
                 resolved_ui_mode == "task"
                 and _is_task_transitional_reply(raw_reply_str, has_copy_btn, task_steps)
             )
 
             # Check HTML-safe nonce sentinel
-            if cur_reply and not is_task_transitional:
+            if cur_reply and not is_task_transitional and not is_stale_baseline:
                 extracted = extract_nonce_result(cur_reply, nonce)
                 if extracted is not None and not is_gen:
                     return {
@@ -2216,7 +2394,7 @@ def run_gemini_web_turn(
                         "conversation_url": reported_conv_url,
                     }
 
-            if has_new_reply and not is_gen and cur_reply and not is_task_transitional:
+            if has_new_reply and not is_gen and cur_reply and not is_task_transitional and not is_stale_baseline:
                 if cur_reply == last_reply:
                     stable_ticks += 1
                     needed_ticks = 2 if (resolved_ui_mode == "task" and has_copy_btn) else (6 if resolved_ui_mode == "task" else 4)

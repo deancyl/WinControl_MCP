@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.8 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.3.9 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -587,7 +587,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.3.8")
+        self.root.title("WinControl MCP 控制台 v0.3.9")
         self.root.geometry("980x730")
         self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
@@ -703,7 +703,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.3.8 · Gemini 控本机 + 省额委派 + Skills 管理",
+            text="统一双工桌面引擎 v0.3.9 · Gemini 控本机 + 省额委派 + Skills 管理",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
             anchor="w",
@@ -1994,7 +1994,7 @@ class WinControlDesktopApp:
 
         ctk.CTkLabel(
             host_card,
-            text="💡 全局开关：四端均写入官方原生按需 Skill（零常驻污染，绝不碰全局 GEMINI.md / config.toml / TRAE 内部状态）；开启后点「验证」复制自检口令即可实机验通，关掉开关即无痕回滚。",
+            text="💡 全局开关：五端均写入官方原生按需 Skill（含 /wincontrol 与 /wincontrol-resume，零常驻污染，绝不碰全局 GEMINI.md / config.toml / TRAE / WorkBuddy 内部状态）；开启后点「验证」复制自检口令即可实机验通，关掉开关即无痕回滚。",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=11),
             anchor="w",
@@ -2002,7 +2002,7 @@ class WinControlDesktopApp:
             wraplength=820,
         ).pack(fill="x", padx=12, pady=(0, 6))
 
-        # 4 Fixed Switch Rows: Antigravity, Codex, Claude, TRAE
+        # 5 Fixed Switch Rows: Antigravity, Codex, Claude, TRAE, WorkBuddy
         fixed_box = ctk.CTkFrame(host_card, fg_color="transparent")
         fixed_box.pack(fill="x", padx=10, pady=(0, 6))
         trae_dir_lbl = delegate_cli.trae_data_folder_name()
@@ -2012,6 +2012,7 @@ class WinControlDesktopApp:
             ("codex", "Codex CLI", "原生 Skill ($CODEX_HOME/skills/wincontrol/ · $wincontrol)"),
             ("claude", "Claude Code", "原生 Skill (~/.claude/skills/wincontrol/ · /wincontrol)"),
             ("trae", trae_title, f"原生 Skill (~/{trae_dir_lbl}/skills/wincontrol/ · /wincontrol)"),
+            ("workbuddy", "WorkBuddy", "原生 Skill (~/.workbuddy/skills/wincontrol/ · /wincontrol)"),
         ]:
             row = ctk.CTkFrame(fixed_box, corner_radius=6, fg_color="#172033")
             row.pack(fill="x", pady=3)
@@ -2024,16 +2025,18 @@ class WinControlDesktopApp:
             lbl_st.pack(side="left", padx=(0, 8))
             ctk.CTkLabel(row, text=ag_desc, text_color="#64748b", font=ctk.CTkFont(size=10)).pack(side="left")
 
-            ctk.CTkButton(
+            btn_proj = ctk.CTkButton(
                 row,
-                text="+ 单项目",
+                text="仅全局" if ag_key == "workbuddy" else "+ 单项目",
                 width=64,
                 height=22,
-                fg_color="#334155",
-                hover_color="#475569",
+                fg_color="#1e293b" if ag_key == "workbuddy" else "#334155",
+                hover_color="#1e293b" if ag_key == "workbuddy" else "#475569",
                 font=ctk.CTkFont(size=11),
+                state="disabled" if ag_key == "workbuddy" else "normal",
                 command=lambda a=ag_key: self._install_host_rule_ui(a, force_scope="project"),
-            ).pack(side="right", padx=(3, 8), pady=5)
+            )
+            btn_proj.pack(side="right", padx=(3, 8), pady=5)
             btn_open = ctk.CTkButton(
                 row,
                 text="看 Skill",
@@ -2138,6 +2141,7 @@ class WinControlDesktopApp:
             "codex": "Codex CLI / Desktop",
             "claude": "Claude Code",
             "trae": "TRAE CN / 国际版",
+            "workbuddy": "WorkBuddy",
         }
         cname = title_map.get(agent, agent)
         sandbox_tip = (
@@ -2146,7 +2150,11 @@ class WinControlDesktopApp:
             else (
                 "\n\n• TRAE 合规提示：可在 TRAE Agent 窗口或 IDE 窗口新开对话粘贴发送（也可说「用 wincontrol 技能自检」）；若处于手动审批模式，首次执行 wincontrol.bat 时按 TRAE 弹窗放行即可。"
                 if agent == "trae"
-                else ""
+                else (
+                    "\n\n• WorkBuddy 合规提示：在新对话粘贴发送即可自检；派发代码任务时请说明实际工程目录（勿把 ~/WorkBuddy/<timestamp> 会话目录传给 --isolate）。"
+                    if agent == "workbuddy"
+                    else ""
+                )
             )
         )
         msg = (

@@ -66,22 +66,46 @@ def create_isolated_worktree(
         raise RuntimeError(f"目录不是有效的 Git 仓库，无法启用 --isolate: {repo_dir}")
 
     wt_root = (base_dir or default_worktree_base()).resolve()
-    wt_root.mkdir(parents=True, exist_ok=True)
+    try:
+        wt_root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(
+            f"无法创建隔离 worktree 根目录 {wt_root}（可能是宿主沙箱对 %LOCALAPPDATA% 只读；只读审查任务请勿加 --isolate）: {exc}"
+        ) from exc
     wt_path = wt_root / task_id
     branch_name = f"wincontrol/{task_id}"
 
+    # Prune stale worktree metadata and clean any orphan dir/branch from an aborted run with the same task_id
+    _run_git(["worktree", "prune"], git_root)
     if wt_path.exists():
         shutil.rmtree(wt_path, ignore_errors=True)
+    rc_ref, _, _ = _run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"], git_root)
+    branch_existed_before = rc_ref == 0
+    if branch_existed_before:
+        _run_git(["branch", "-D", branch_name], git_root)
 
-    rc, _, err = _run_git(["worktree", "add", "-b", branch_name, str(wt_path), base_ref], git_root)
+    rc_base, base_sha_out, _ = _run_git(["rev-parse", "--verify", f"{base_ref}^{{commit}}"], git_root)
+    resolved_base_ref = base_sha_out.strip() if rc_base == 0 and base_sha_out.strip() else base_ref
+
+    rc, _, err = _run_git(["worktree", "add", "-b", branch_name, str(wt_path), resolved_base_ref], git_root)
     if rc != 0:
-        raise RuntimeError(f"创建隔离 worktree 失败: {err.strip()}")
+        if wt_path.exists():
+            shutil.rmtree(wt_path, ignore_errors=True)
+        _run_git(["worktree", "prune"], git_root)
+        _run_git(["branch", "-D", branch_name], git_root)
+        err_s = err.strip()
+        low_err = err_s.lower()
+        if any(k in low_err for k in ("permission denied", "access is denied", "read-only", "cannot create")):
+            raise RuntimeError(
+                f"创建隔离 worktree 失败（疑似沙箱目录权限受限，只读任务请勿传 --isolate）: {err_s}"
+            )
+        raise RuntimeError(f"创建隔离 worktree 失败: {err_s}")
 
     return WorktreeInfo(
         repo_root=git_root,
         worktree_path=wt_path,
         branch_name=branch_name,
-        base_ref=base_ref,
+        base_ref=resolved_base_ref,
     )
 
 
@@ -155,7 +179,18 @@ def finalize_worktree(
         _run_git(["add", "-A"], info.worktree_path)
         msg = commit_message or f"wincontrol delegate {task_id}"
         rc_c, _, err_c = _run_git(
-            ["-c", "user.name=WinControl Delegate", "-c", "user.email=delegate@wincontrol.local", "commit", "-m", msg],
+            [
+                "-c",
+                "user.name=WinControl Delegate",
+                "-c",
+                "user.email=delegate@wincontrol.local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-m",
+                msg,
+            ],
             info.worktree_path,
         )
         if rc_c != 0:
@@ -182,12 +217,31 @@ def finalize_worktree(
     return result
 
 
+def is_worktree_clean(info: WorktreeInfo) -> bool:
+    """Return True if the isolated worktree has neither uncommitted changes nor commits ahead of base_ref."""
+    if not info.worktree_path.exists():
+        return True
+    rc_st, st_out, _ = _run_git(["status", "--porcelain"], info.worktree_path)
+    if rc_st == 0 and st_out.strip():
+        return False
+    rc_cnt, cnt_out, _ = _run_git(["rev-list", "--count", f"{info.base_ref}..HEAD"], info.worktree_path)
+    if rc_cnt == 0 and cnt_out.strip().isdigit() and int(cnt_out.strip()) > 0:
+        return False
+    return True
+
+
 def abort_and_preserve_patch(info: WorktreeInfo, task_id: str, reports_dir: Path) -> str:
-    """On failure, save any partial diff as a `.patch` file and cleanly delete worktree & branch."""
+    """On failure, save any partial diff (uncommitted or committed ahead of base_ref) as a `.patch` file and cleanly delete worktree & branch."""
     patch_file = reports_dir / f"{task_id}.patch"
     saved = ""
     if info.worktree_path.exists():
         if _export_diff_patch(info.worktree_path, patch_file):
             saved = str(patch_file)
+        else:
+            rc_d, d_out, _ = _run_git(["diff", f"{info.base_ref}..HEAD"], info.worktree_path)
+            if rc_d == 0 and d_out.strip():
+                patch_file.parent.mkdir(parents=True, exist_ok=True)
+                patch_file.write_text(d_out, encoding="utf-8")
+                saved = str(patch_file)
     _remove_worktree(info.repo_root, info.worktree_path, info.branch_name, delete_branch=True)
     return saved

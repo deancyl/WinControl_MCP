@@ -1,6 +1,6 @@
-"""WinControl_MCP v0.3.8 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
+"""WinControl_MCP v0.3.9 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
 
-Gives Antigravity, Codex, Claude Code, Cursor, and any terminal/scripted agent a
+Gives Antigravity, Codex, Claude Code, TRAE, WorkBuddy, Cursor, and any terminal/scripted agent a
 0-token-wait delegation workflow powered by Gemini Web (Mode 2A: Live MCP Duplex,
 Mode 2B: Explicit Bundle Fallback with mandatory downgrade disclosure).
 """
@@ -8,6 +8,7 @@ Mode 2B: Explicit Bundle Fallback with mandatory downgrade disclosure).
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
 import re
@@ -22,9 +23,10 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.3.8"
+APP_VERSION = "0.3.9"
 SKILL_NAME = "wincontrol"
-SKILL_VERSION = "0.3.8"
+RESUME_SKILL_NAME = "wincontrol-resume"
+SKILL_VERSION = "0.3.9"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 
 SESSION_PRESETS: dict[str, dict[str, Any]] = {
@@ -171,6 +173,8 @@ def _run_turn_with_self_heal(
     run_turn_fn: Callable[..., dict[str, Any]],
     set_cooldown_fn: Callable[[str, int, str], None],
     notice_fn: Callable[[str], None] | None = None,
+    is_resume: bool = False,
+    can_retry_send_not_submitted_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Execute one Gemini Web turn with bounded (max 1) Strategy-A self-healing escalation & per-mode cooldowns."""
     def _emit(msg: str) -> None:
@@ -206,6 +210,34 @@ def _run_turn_with_self_heal(
 
     actual_mode = str(turn.get("resolved_ui_mode") or ui_mode)
     escalated_reason = ""
+
+    # 0. send_not_submitted -> bounded (max 1) cold-new-tab retry when strictly confirmed not dispatched
+    if (
+        not is_resume
+        and turn.get("status") == "failed"
+        and turn.get("error_code") == "send_not_submitted"
+        and (can_retry_send_not_submitted_fn is None or bool(can_retry_send_not_submitted_fn()))
+    ):
+        escalated_reason = "send_not_submitted_cold_retry"
+        _emit("首轮提示词未成功提交（send_not_submitted，且已确认零网关调用），冷开新页单次自愈重试。")
+        cold_tab = open_tab_fn(True)
+        turn = run_turn_fn(
+            ws_url=str(cold_tab["webSocketDebuggerUrl"]),
+            ui_mode=ui_mode,
+            thinking_level=thinking_level,
+            model_candidates=list(model_cands),
+            timeout_sec=max_wait,
+            idle_timeout_sec=idle_sec,
+        )
+        page_fb2 = str(turn.get("ui_mode_fallback_reason", "") or "")
+        combined_fb = page_fb2 or combined_fb
+        if page_fb2 == "task_quota_disabled":
+            set_cooldown_fn(f"account:{acc_id}:task", 600, "task_quota_disabled")
+        actual_mode = str(turn.get("resolved_ui_mode") or ui_mode)
+        if turn.get("status") not in ("rate_limited",) and turn.get("error_code") != "chat_pending_stall":
+            turn["ui_mode_fallback_reason"] = combined_fb
+            turn["mode_escalated_reason"] = escalated_reason
+            return turn
 
     # 1. Rate-limit handling: per-(account, mode) cooldown + optional single fallback Task -> Chat
     if turn.get("status") == "rate_limited":
@@ -747,7 +779,13 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             live_prog["mcp_calls"] = total_calls
             return (round(last_act, 1), total_calls, started)
 
+        resume_conv_url = str(getattr(args, "resume_url", "") or "").strip()
+        resume_exp_cid = cdp_driver.extract_conversation_id(resume_conv_url) if resume_conv_url else ""
+        is_resume_turn = bool(resume_conv_url and resume_exp_cid)
+
         def _open_tab(force_new: bool) -> dict[str, Any]:
+            if is_resume_turn:
+                return cdp_driver.open_or_attach_conversation_tab(port, resume_conv_url)
             return cdp_driver.open_or_reuse_gemini_tab(
                 port,
                 authuser,
@@ -755,6 +793,20 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                 browser_mode=bmode,
                 force_new_tab=force_new,
             )
+
+        def _can_retry_send_not_submitted() -> bool:
+            if is_resume_turn:
+                return False
+            try:
+                if _poll_external_done() is not None:
+                    return False
+                if exec_mode == "mcp_duplex":
+                    _, t_calls, started_flag = _poll_gateway_progress()
+                    if started_flag or t_calls > 0:
+                        return False
+            except Exception:
+                return False
+            return True
 
         def _run_one_turn(
             *,
@@ -786,6 +838,8 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                 on_heartbeat=_on_heartbeat,
                 diag_dir=RUNTIME_DIR / "diag",
                 task_id=task_id,
+                resume_existing=is_resume_turn,
+                expected_conversation_id=resume_exp_cid,
             )
 
         def _emit_notice(msg: str) -> None:
@@ -800,6 +854,8 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             run_turn_fn=_run_one_turn,
             set_cooldown_fn=lambda k, sec, r: gw.set_cooldown(k, sec, r),
             notice_fn=_emit_notice,
+            is_resume=is_resume_turn,
+            can_retry_send_not_submitted_fn=_can_retry_send_not_submitted,
         )
 
         upd_meta: dict[str, Any] = {"task_id": task_id}
@@ -821,10 +877,24 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             gw.update_task(upd_meta)
 
         if turn.get("status") == "rate_limited":
+            if wt_info is not None:
+                try:
+                    if worktree_iso.is_worktree_clean(wt_info):
+                        worktree_iso._remove_worktree(
+                            wt_info.repo_root, wt_info.worktree_path, wt_info.branch_name, delete_branch=True
+                        )
+                    else:
+                        patch_rl = worktree_iso.abort_and_preserve_patch(wt_info, task_id, RUNTIME_DIR / "reports")
+                        if patch_rl:
+                            gw.update_task({"task_id": task_id, "patch_path": patch_rl})
+                    wt_info = None
+                except Exception:
+                    pass
             gw.report_done({"task_id": task_id, "status": "rate_limited", "error": turn.get("error", ""), "exit_code": 15})
             return 15
 
         if turn.get("status") == "needs_human":
+            # NEVER delete wt_info on needs_human (exit 4): keep worktree intact for human approval / harvest
             gw.report_done({"task_id": task_id, "status": "needs_human", "error": turn.get("error", ""), "exit_code": 4})
             return 4
 
@@ -892,12 +962,13 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                 except Exception:
                     pass
             if web_raw and len(web_raw) > cur_rep_len + 120:
+                existing_fc = list(ext_t.get("files_changed") or [])
                 gw.report_done({
                     "task_id": task_id,
                     "status": str(ext_t.get("status") or "completed"),
                     "summary": cur_sum or web_raw[:400],
                     "full_markdown": web_raw,
-                    "files_changed": list(ext_t.get("files_changed") or files_changed),
+                    "files_changed": existing_fc if existing_fc else files_changed,
                     "commands_run": list(ext_t.get("commands_run") or []),
                     "next_steps": str(ext_t.get("next_steps") or ""),
                     "exit_code": int(ext_t.get("exit_code", 0)),
@@ -919,6 +990,72 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             gw.update_task({"task_id": task_id, "patch_path": patch_saved})
         gw.report_done({"task_id": task_id, "status": "failed", "error": str(exc), "exit_code": 1})
         return 1
+
+
+def _is_path_within_roots(target: Path, roots: list[str]) -> bool:
+    """Return True if target path is inside (or equal to) any allowed_roots entry."""
+    try:
+        t_res = target.resolve()
+    except Exception:
+        t_res = target
+    for r in roots or []:
+        rs = str(r or "").strip()
+        if not rs:
+            continue
+        try:
+            rp = Path(rs).resolve()
+            if t_res == rp or rp in t_res.parents:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _resolve_resume_source(
+    gw: GatewayClient,
+    resume_ref: str,
+    cwd_path: Path | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Resolve a task_id or 'last' (scoped by cwd if provided) into a resumable source task dict."""
+    ref = (resume_ref or "").strip()
+    if not ref:
+        return None, "必须指定要续聊的 task_id 或 last。"
+    if ref.lower() != "last":
+        ok_t, t_res = gw.get_task(ref)
+        if not ok_t or not isinstance(t_res, dict) or not t_res.get("task"):
+            return None, f"未找到任务记录: {ref}"
+        task = t_res["task"]
+        conv_url = str(task.get("conversation_url", "") or "").strip()
+        if not conv_url or not cdp_driver.extract_conversation_id(conv_url):
+            return None, f"任务 {ref} 未记录有效的 conversation_url，无法续聊。"
+        return task, ""
+
+    ok_l, l_res = gw.list_tasks()
+    if not ok_l or not isinstance(l_res, dict):
+        return None, f"查询历史任务列表失败: {l_res}"
+    tasks = l_res.get("tasks") if isinstance(l_res.get("tasks"), list) else []
+    cwd_norm = str(cwd_path.resolve()).lower() if cwd_path is not None else ""
+
+    def _has_valid_conv(t: dict[str, Any]) -> bool:
+        cu = str(t.get("conversation_url", "") or "").strip()
+        return bool(cu and cdp_driver.extract_conversation_id(cu))
+
+    def _sort_key(t: dict[str, Any]) -> float:
+        return float(t.get("updated_at") or t.get("completed_at") or t.get("created_at") or 0.0)
+
+    candidates = [t for t in tasks if isinstance(t, dict) and _has_valid_conv(t)]
+    candidates.sort(key=_sort_key, reverse=True)
+    if cwd_norm:
+        scoped = [
+            t for t in candidates
+            if str(t.get("cwd", "") or "").strip().lower() == cwd_norm
+            or str(t.get("effective_cwd", "") or "").strip().lower() == cwd_norm
+        ]
+        if scoped:
+            return scoped[0], ""
+    if candidates:
+        return candidates[0], ""
+    return None, "未找到任何带有有效 conversation_url 的历史任务，无法执行 last 续聊。"
 
 
 def cmd_delegate(args: argparse.Namespace) -> int:
@@ -943,6 +1080,50 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         _print_result(res, args.format)
         return 2
 
+    target_cwd = Path(args.cwd or os.getcwd()).resolve()
+    resume_ref = str(getattr(args, "resume", "") or "").strip()
+    resume_url = str(getattr(args, "resume_url", "") or "").strip()
+    eff_account = args.account or "auto"
+    eff_ui_mode = getattr(args, "ui_mode", "inherit") or "inherit"
+    eff_thinking = getattr(args, "thinking_level", "inherit") or "inherit"
+    eff_preset = getattr(args, "preset", "inherit") or "inherit"
+
+    if resume_ref:
+        src_task, src_err = _resolve_resume_source(gw, resume_ref, target_cwd if args.cwd else None)
+        if src_task is None:
+            _print_result({"ok": False, "status": "failed", "exit_code": 2, "error": src_err}, args.format)
+            return 2
+        resume_url = str(src_task.get("conversation_url", "") or "").strip()
+        # Lock source account and UI mode unless user explicitly forced otherwise
+        src_acc = str(src_task.get("resolved_account") or src_task.get("account_id") or "").strip()
+        if src_acc and eff_account == "auto":
+            eff_account = src_acc
+        src_ui = str(src_task.get("resolved_ui_mode") or "").strip().lower()
+        if src_ui in ("chat", "task") and eff_ui_mode == "inherit":
+            eff_ui_mode = src_ui
+        src_th = str(src_task.get("resolved_thinking_level") or "").strip().lower()
+        if src_th in ("low", "medium", "high") and eff_thinking == "inherit":
+            eff_thinking = src_th
+        if not args.cwd and src_task.get("cwd"):
+            try:
+                target_cwd = Path(str(src_task["cwd"])).resolve()
+            except Exception:
+                pass
+        setattr(args, "resume_url", resume_url)
+
+    # Non-mutating allowed_roots precheck warning for non-isolated MCP duplex tasks
+    allowed_roots = [str(r) for r in (cfg.get("allowed_roots") or []) if str(r).strip()]
+    if (args.mode or "auto") in ("auto", "mcp") and not bool(args.isolate) and allowed_roots:
+        if not _is_path_within_roots(target_cwd, allowed_roots):
+            try:
+                sys.stderr.write(
+                    f"[wincontrol] WARNING: --cwd '{target_cwd}' 不在当前 allowed_roots 白名单内；"
+                    "Gemini MCP 文件读写可能受限于沙箱。可用 `wincontrol config get allowed_roots` 查看已放行目录，或在控制台系统设置中添加。\n"
+                )
+                sys.stderr.flush()
+            except Exception:
+                pass
+
     req_skills = [str(s).strip().lstrip("/") for s in (getattr(args, "skill", None) or []) if str(s).strip()]
     if req_skills:
         skill_prefix = " ".join(f"/{s}" for s in req_skills)
@@ -951,14 +1132,14 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     model_cands = [x.strip() for x in (args.model or "").split(",") if x.strip()]
     ok_c, c_res = gw.create_task({
         "prompt": prompt,
-        "cwd": str(Path(args.cwd or os.getcwd()).resolve()),
+        "cwd": str(target_cwd),
         "host_agent": args.host_agent or "cli",
         "requested_mode": args.mode or "auto",
-        "account_id": args.account or "auto",
+        "account_id": eff_account,
         "model_candidates": model_cands,
-        "session_preset": getattr(args, "preset", "inherit") or "inherit",
-        "ui_mode": getattr(args, "ui_mode", "inherit") or "inherit",
-        "thinking_level": getattr(args, "thinking_level", "inherit") or "inherit",
+        "session_preset": eff_preset,
+        "ui_mode": eff_ui_mode,
+        "thinking_level": eff_thinking,
         "allow_write": list(args.allow_write or []),
         "forbid_write": list(args.forbid_write or []),
         "isolate": bool(args.isolate),
@@ -1001,6 +1182,8 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             worker_cmd.extend(["--idle-timeout-sec", str(args.idle_timeout_sec)])
         if args.attach_any:
             worker_cmd.append("--attach-any")
+        if resume_url:
+            worker_cmd.extend(["--resume-url", resume_url])
         for cf in (args.context_file or []):
             worker_cmd.extend(["--context-file", cf])
         proc = subprocess.Popen(
@@ -1091,33 +1274,44 @@ def cmd_harvest(args: argparse.Namespace) -> int:
     """Zero-quota harvest: read latest reply from an already-created Gemini conversation without re-dispatching."""
     cfg = load_config()
     gw = GatewayClient(cfg)
-    ok_t, t_res = gw.get_task(args.task_id)
-    if not ok_t or not isinstance(t_res, dict) or not t_res.get("task"):
-        _print_result({"ok": False, "task_id": args.task_id, "error": "未找到该任务记录"}, args.format)
-        return 1
-    task = t_res["task"]
+    req_tid = str(args.task_id or "").strip()
+    if req_tid.lower() == "last":
+        cwd_hint = Path(args.cwd).resolve() if getattr(args, "cwd", "") else None
+        task, err_m = _resolve_resume_source(gw, "last", cwd_hint)
+        if task is None:
+            _print_result({"ok": False, "task_id": req_tid, "error": err_m}, args.format)
+            return 2
+        req_tid = str(task.get("task_id", "") or req_tid)
+    else:
+        ok_t, t_res = gw.get_task(req_tid)
+        if not ok_t or not isinstance(t_res, dict) or not t_res.get("task"):
+            _print_result({"ok": False, "task_id": req_tid, "error": "未找到该任务记录"}, args.format)
+            return 1
+        task = t_res["task"]
+
     conv_url = str(getattr(args, "url", "") or task.get("conversation_url", "") or "").strip()
     if not conv_url:
-        _print_result({"ok": False, "task_id": args.task_id, "error": "该任务未记录 conversation_url，无法执行零额度拾取"}, args.format)
+        _print_result({"ok": False, "task_id": req_tid, "error": "该任务未记录 conversation_url，无法执行零额度拾取"}, args.format)
         return 2
 
     acc_id = str(task.get("resolved_account") or task.get("account_id") or "")
     accounts = get_accounts(cfg)
     acc = next((a for a in accounts if str(a.get("id", "")) == acc_id or str(a.get("label", "")) == acc_id), accounts[0] if accounts else None)
     if not acc:
-        _print_result({"ok": False, "task_id": args.task_id, "error": "未找到可用账号配置"}, args.format)
+        _print_result({"ok": False, "task_id": req_tid, "error": "未找到可用账号配置"}, args.format)
         return 1
 
     dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
     ok_ch, ch_msg = cdp_driver.launch_account_chrome(acc, chrome_path=str(dcfg.get("chrome_path", "") or ""), visible=False)
     if not ok_ch:
-        _print_result({"ok": False, "task_id": args.task_id, "error": ch_msg}, args.format)
+        _print_result({"ok": False, "task_id": req_tid, "error": ch_msg}, args.format)
         return 1
 
     port = int(acc.get("cdp_port", 9222) or 9222)
     tab = cdp_driver.open_or_attach_conversation_tab(port, conv_url)
     hv = cdp_driver.harvest_gemini_conversation(
         ws_url=str(tab["webSocketDebuggerUrl"]),
+        nonce=str(task.get("nonce", "") or ""),
         wait_finish_sec=float(getattr(args, "wait_finish_sec", 60) or 60),
     )
     if not hv.get("ok"):
@@ -1127,7 +1321,7 @@ def cmd_harvest(args: argparse.Namespace) -> int:
     existing_summary = str(task.get("summary", "") or "").strip()
     full_md = str(hv.get("raw_reply") or hv.get("reply") or "")
     gw.report_done({
-        "task_id": args.task_id,
+        "task_id": req_tid,
         "status": "completed",
         "summary": existing_summary or str(hv.get("reply", "")),
         "full_markdown": full_md,
@@ -1136,10 +1330,212 @@ def cmd_harvest(args: argparse.Namespace) -> int:
         "next_steps": str(task.get("next_steps") or ""),
         "exit_code": 0,
     })
-    ok_f, f_res = gw.get_task(args.task_id)
+    ok_f, f_res = gw.get_task(req_tid)
     report = (f_res.get("report") if ok_f and isinstance(f_res, dict) else None) or hv
     _print_result(report, args.format)
     return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    """Resume an existing Gemini conversation (follow-up prompt) or zero-quota harvest when no prompt is provided."""
+    has_prompt = bool((getattr(args, "task", "") or "").strip() or (getattr(args, "task_file", "") or "").strip())
+    if not has_prompt:
+        hv_args = argparse.Namespace(
+            task_id=args.task_id,
+            cwd=getattr(args, "cwd", "") or "",
+            url=getattr(args, "url", "") or "",
+            wait_finish_sec=getattr(args, "wait_finish_sec", 60) or 60,
+            format=getattr(args, "format", "json") or "json",
+        )
+        return cmd_harvest(hv_args)
+
+    dl_args = argparse.Namespace(
+        task=getattr(args, "task", "") or "",
+        task_file=getattr(args, "task_file", "") or "",
+        cwd=getattr(args, "cwd", "") or "",
+        host_agent=getattr(args, "host_agent", "cli") or "cli",
+        mode=getattr(args, "mode", "auto") or "auto",
+        account=getattr(args, "account", "auto") or "auto",
+        model=getattr(args, "model", "") or "",
+        preset=getattr(args, "preset", "inherit") or "inherit",
+        ui_mode=getattr(args, "ui_mode", "inherit") or "inherit",
+        thinking_level=getattr(args, "thinking_level", "inherit") or "inherit",
+        skill=list(getattr(args, "skill", None) or []),
+        attach=list(getattr(args, "attach", None) or []),
+        attach_any=bool(getattr(args, "attach_any", False)),
+        context_file=list(getattr(args, "context_file", None) or []),
+        isolate=bool(getattr(args, "isolate", False)),
+        base_ref=getattr(args, "base_ref", "HEAD") or "HEAD",
+        export_patch_only=bool(getattr(args, "export_patch_only", False)),
+        allow_write=list(getattr(args, "allow_write", None) or []),
+        forbid_write=list(getattr(args, "forbid_write", None) or []),
+        verify=getattr(args, "verify", "") or "",
+        detach=bool(getattr(args, "detach", False)),
+        max_wait_sec=getattr(args, "max_wait_sec", None),
+        idle_timeout_sec=getattr(args, "idle_timeout_sec", None),
+        resume=args.task_id,
+        resume_url="",
+        format=getattr(args, "format", "json") or "json",
+    )
+    return cmd_delegate(dl_args)
+
+
+_CONFIG_SECRET_KEYS = frozenset({
+    "bearer_token",
+    "cloudflare_tunnel_token",
+    "vision_api_key",
+    "api_key",
+    "client_aliases",
+})
+_CONFIG_SECRET_PAT = re.compile(r"(token|secret|password|passwd|api_?key|private_?key|credential|cookie)", re.IGNORECASE)
+_CONFIG_ALIASES: dict[str, str] = {
+    "preset": "delegate.default_session_preset",
+    "default_preset": "delegate.default_session_preset",
+    "accounts": "delegate.accounts",
+    "roots": "allowed_roots",
+    "port": "mcp_port",
+    "profile": "security_profile",
+}
+
+
+def _sanitize_config_for_cli(obj: Any, *, key_name: str = "") -> Any:
+    """Recursively redact all secrets/tokens/credentials from config.json for strictly read-only CLI inspection."""
+    if key_name:
+        low_k = key_name.strip().lower()
+        if low_k in _CONFIG_SECRET_KEYS or _CONFIG_SECRET_PAT.search(low_k):
+            if isinstance(obj, dict):
+                return {k: "***REDACTED***" for k in obj.keys()}
+            return "***REDACTED***"
+    if isinstance(obj, dict):
+        return {k: _sanitize_config_for_cli(v, key_name=str(k)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_config_for_cli(v) for v in obj]
+    return obj
+
+
+def _flatten_config(obj: Any, prefix: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            p = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, (dict, list)) and v:
+                out.update(_flatten_config(v, p))
+            else:
+                out[p] = v
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            p = f"{prefix}.{i}" if prefix else str(i)
+            if isinstance(v, (dict, list)) and v:
+                out.update(_flatten_config(v, p))
+            else:
+                out[p] = v
+    else:
+        if prefix:
+            out[prefix] = obj
+    return out
+
+
+def _resolve_config_key(cfg: dict[str, Any], key_path: str) -> tuple[bool, Any, str]:
+    raw_k = (key_path or "").strip()
+    norm_k = _CONFIG_ALIASES.get(raw_k.lower(), raw_k)
+    if not norm_k:
+        return True, cfg, ""
+    parts = [p for p in norm_k.split(".") if p]
+    cur: Any = cfg
+    for part in parts:
+        if isinstance(cur, dict):
+            if part in cur:
+                cur = cur[part]
+                continue
+            return False, None, norm_k
+        if isinstance(cur, list):
+            if part.isdigit():
+                idx = int(part)
+                if 0 <= idx < len(cur):
+                    cur = cur[idx]
+                    continue
+            matched = next(
+                (
+                    item for item in cur
+                    if isinstance(item, dict)
+                    and (str(item.get("id", "")).lower() == part.lower() or str(item.get("label", "")).lower() == part.lower())
+                ),
+                None,
+            )
+            if matched is not None:
+                cur = matched
+                continue
+            return False, None, norm_k
+        return False, None, norm_k
+    return True, cur, norm_k
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    """Strictly read-only, secret-redacted configuration inspection (`config list` / `config get`)."""
+    sub_cmd = str(getattr(args, "config_cmd", "") or "").strip().lower()
+    fmt = getattr(args, "format", "json") or "json"
+    raw_cfg = load_config()
+    safe_cfg = _sanitize_config_for_cli(raw_cfg)
+
+    if getattr(args, "effective", False) and not getattr(args, "raw", False):
+        dcfg = safe_cfg.setdefault("delegate", {})
+        if isinstance(dcfg, dict):
+            dcfg.setdefault("enabled", True)
+            dcfg.setdefault("default_session_preset", "balanced")
+            dcfg.setdefault("redaction_enabled", True)
+            dcfg.setdefault("human_grace_sec", 120)
+            dcfg.setdefault("max_output_bytes", 131072)
+        safe_cfg.setdefault("security_profile", "L1")
+        safe_cfg.setdefault("mcp_port", 8767)
+        safe_cfg.setdefault("allowed_roots", [])
+
+    if sub_cmd == "list":
+        prefix = str(getattr(args, "prefix", "") or "").strip()
+        target_val: Any = safe_cfg
+        if prefix:
+            ok_p, target_val, resolved_p = _resolve_config_key(safe_cfg, prefix)
+            if not ok_p:
+                all_keys = sorted(set(list(_flatten_config(safe_cfg).keys()) + list(safe_cfg.keys())))
+                sugg = difflib.get_close_matches(prefix, all_keys, n=5, cutoff=0.35)
+                _print_result(
+                    {"ok": False, "error": f"未找到配置前缀: {prefix}", "did_you_mean": sugg, "exit_code": 2},
+                    fmt,
+                )
+                return 2
+            prefix = resolved_p
+        if getattr(args, "flat", False):
+            flat_map = _flatten_config(target_val, prefix) if isinstance(target_val, (dict, list)) else {prefix: target_val}
+            if fmt == "text":
+                for k in sorted(flat_map.keys()):
+                    print(f"{k} = {json.dumps(flat_map[k], ensure_ascii=False)}")
+                return 0
+            _print_result({"ok": True, "read_only": True, "redacted": True, "entries": flat_map}, fmt)
+            return 0
+        _print_result({"ok": True, "read_only": True, "redacted": True, "prefix": prefix, "config": target_val}, fmt)
+        return 0
+
+    if sub_cmd == "get":
+        key = str(getattr(args, "key", "") or "").strip()
+        ok_k, val, resolved_k = _resolve_config_key(safe_cfg, key)
+        if not ok_k:
+            all_keys = sorted(set(list(_flatten_config(safe_cfg).keys()) + list(safe_cfg.keys()) + list(_CONFIG_ALIASES.keys())))
+            sugg = difflib.get_close_matches(key, all_keys, n=5, cutoff=0.35)
+            _print_result(
+                {"ok": False, "key": key, "error": f"未找到配置项: {key}", "did_you_mean": sugg, "exit_code": 2},
+                fmt,
+            )
+            return 2
+        if fmt == "text":
+            if isinstance(val, (dict, list)):
+                print(json.dumps(val, ensure_ascii=False, indent=2))
+            else:
+                print(str(val))
+            return 0
+        _print_result({"ok": True, "read_only": True, "redacted": True, "key": resolved_k, "value": val}, fmt)
+        return 0
+
+    _print_result({"ok": False, "error": f"不支持的 config 子命令（仅支持只读 list / get）: {sub_cmd}", "exit_code": 2}, fmt)
+    return 2
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -1217,6 +1613,14 @@ def trae_data_folder_name() -> str:
     return name if name else ".trae-cn"
 
 
+def _workbuddy_home() -> Path:
+    """Resolve WorkBuddy user data directory (prefers WORKBUDDY_HOME, default ~/.workbuddy)."""
+    env_home = os.environ.get("WORKBUDDY_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    return Path.home() / ".workbuddy"
+
+
 def _write_text_atomic_lf(path: Path, content: str) -> None:
     """Atomically write UTF-8 text with LF newlines (required for cross-client SKILL.md compliance)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1241,6 +1645,13 @@ def trigger_syntax_for_agent(agent: str) -> str:
     return f"/{SKILL_NAME}"
 
 
+def resume_trigger_syntax_for_agent(agent: str) -> str:
+    ag = (agent or "").strip().lower()
+    if ag == "codex":
+        return f"${RESUME_SKILL_NAME}"
+    return f"/{RESUME_SKILL_NAME}"
+
+
 def detect_host_installed(agent: str) -> bool:
     ag = (agent or "").strip().lower()
     home = Path.home()
@@ -1262,6 +1673,15 @@ def detect_host_installed(agent: str) -> bool:
             or (local_app / "Programs" / "Trae").is_dir()
             or shutil.which("trae-cn") is not None
             or shutil.which("trae") is not None
+        )
+    if ag == "workbuddy":
+        local_app = Path(os.environ.get("LOCALAPPDATA", "") or (home / "AppData" / "Local"))
+        return (
+            _workbuddy_home().is_dir()
+            or (home / ".workbuddy").is_dir()
+            or (local_app / "WorkBuddy").is_dir()
+            or (local_app / "Programs" / "WorkBuddy").is_dir()
+            or shutil.which("workbuddy") is not None
         )
     return False
 
@@ -1373,25 +1793,55 @@ def _render_codex_openai_yaml() -> str:
     )
 
 
+def _render_codex_resume_openai_yaml() -> str:
+    return (
+        "interface:\n"
+        '  display_name: "WinControl 原会话续聊 / 拾取"\n'
+        '  short_description: "复用历史 Gemini Web 会话继续追问，或零额度拾取上次结果"\n'
+        f'  default_prompt: "使用 ${RESUME_SKILL_NAME} 零额度拾取最近一次 WinControl 委派结果。"\n'
+        "policy:\n"
+        "  allow_implicit_invocation: true\n"
+    )
+
+
 def _render_unified_skill(agent: str, cli_bat: Path) -> str:
     ag = (agent or "antigravity").strip().lower()
     cli_str = str(cli_bat)
     trig = trigger_syntax_for_agent(ag)
-    codex_sandbox_note = (
-        "\n- **Codex Windows 沙箱提示**：若本机开启了 `unelevated` 沙箱，首次调用工作区外的 `wincontrol.bat` 访问本机 `127.0.0.1` 网关可能需要确认放行；请按宿主正常审批流程申请，切勿尝试绕过沙箱。\n"
-        if ag == "codex"
-        else (
-            "\n- **TRAE 合规与审批提示**：本技能同时适用于 TRAE Agent 窗口与 IDE 窗口（可在对话中直接输入 `/wincontrol` 或口头说明“用 wincontrol 技能”触发）。若 TRAE 当前处于「手动审批」权限模式，首次运行 `wincontrol.bat` 访问本机 `127.0.0.1` 网关时请按 TRAE 正常弹窗批准执行，切勿尝试绕过权限审批或直接访问 TRAE/WinControl 内部文件。\n"
-            if ag == "trae"
-            else ""
-        )
+    rtrig = resume_trigger_syntax_for_agent(ag)
+    wb_frontmatter = (
+        'display_name: "WinControl 省额委派"\n'
+        'display_name_en: "WinControl Delegate"\n'
+        'description_zh: "通过本机 WinControl_MCP 网关将重度任务或本机操控委派给 Gemini Web 执行（等待期间 0 宿主 Token）。"\n'
+        'description_en: "Delegate heavy tasks to Gemini Web via local WinControl_MCP gateway with 0 host tokens spent waiting."\n'
+        if ag == "workbuddy"
+        else ""
     )
+    if ag == "codex":
+        host_note = (
+            "\n- **Codex Windows 沙箱提示**：若本机开启了 `unelevated` 沙箱，首次调用工作区外的 `wincontrol.bat` 访问本机 `127.0.0.1` 网关可能需要确认放行；请按宿主正常审批流程申请，切勿尝试绕过沙箱。\n"
+        )
+    elif ag == "trae":
+        host_note = (
+            "\n- **TRAE 合规与审批提示**：本技能同时适用于 TRAE Agent 窗口与 IDE 窗口（可在对话中直接输入 `/wincontrol` 或口头说明“用 wincontrol 技能”触发；续聊或零额度拾取请使用 `/wincontrol-resume`）。若 TRAE 处于「手动审批」模式，首次运行 `wincontrol.bat` 时按弹窗放行即可，严禁绕过审批或直接访问 TRAE/WinControl 内部文件。\n"
+            "- **TRAE 沙箱与隔离分支协作规范**：`--isolate` 创建的隔离工作树位于 `%LOCALAPPDATA%\\WinControl_MCP\\worktrees`（TRAE 默认沙箱对其只读）且完成后会自动清理目录仅保留分支；**切勿**尝试直接读写 `worktrees` 目录，请直接在原工程目录执行 `git cherry-pick <commit_sha>` 或 `git apply <patch_path>` 合并成果；若读取 `.runtime\\reports\\<task_id>.md` 被沙箱拦截，优先消费 stdout JSON 的 `summary` 或执行 `wincontrol.bat status --format json`。\n"
+            "- **TRAE 终端命令写法**：PowerShell 终端使用 `& \"<cli_path>\" ...`；若当前终端为 cmd 或 Git Bash，去掉前导 `& ` 直接执行 `\"<cli_path>\" ...`，且**不要**与 `;` / `&&` / 重定向链拼接，避免触发高危命令审批。\n"
+        )
+    elif ag == "workbuddy":
+        host_note = (
+            "\n- **WorkBuddy 工作区防呆铁律**：WorkBuddy 默认会话目录（`~/WorkBuddy/<timestamp>/`）**不是 Git 仓库**且通常不在 `allowed_roots` 白名单内。调用 `delegate` 时，`--cwd` **必须**传入用户实际提及的代码工程路径（可先执行 `wincontrol.bat config get allowed_roots --format json` 合规查询已放行目录），**切勿**把 `~/WorkBuddy/<timestamp>` 直接传给 `--isolate`。\n"
+            "- **WorkBuddy 合规边界**：仅通过本技能调用 `wincontrol.bat`，绝不触碰 `~/.workbuddy/` 下的 `buddy-skill-store`、sqlite、凭据或迁移标记文件。\n"
+        )
+    else:
+        host_note = ""
+
     return (
         "---\n"
         f"name: {SKILL_NAME}\n"
+        f"{wb_frontmatter}"
         "description: >-\n"
+        f"  {trig} / WinControl 省额委派：当用户提到 {trig}、WinControl、winmcp、winworkmcp、省额委派、委派给 Gemini、交给 Gemini 做时立即激活。\n"
         "  将重度任务或本机操控委派给本机 WinControl_MCP 网关驱动的 Gemini Web（支持完整操控电脑与省额委派，等待期间 0 宿主 Token）。\n"
-        f"  当用户提到 WinControl、winmcp、winworkmcp、省额委派、委派给 Gemini、交给 Gemini 做，或显式输入 {trig} 时激活。\n"
         "metadata:\n"
         f'  version: "{SKILL_VERSION}"\n'
         f'  managed-by: "{SKILL_MANAGED_BY}"\n'
@@ -1403,7 +1853,8 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
         "- **重度任务按需委派**：面对跨多文件代码审查、深度架构评估、长文档/PDF/截图分析、大规模重构（配合 `--isolate`）时可主动调用；日常 1~2 步简单本地修改保留在原生执行。\n"
         "- **免重启秒停纪律**：若执行命令返回 HTTP `403` 或 `delegate_disabled`（用户在控制台关闭了「省额委派模式」总开关），**立即停止委派并回归本地原生处理，严禁重试或要求重启客户端**。\n\n"
         "## 2. 反绕过红线（严禁违规直连）\n"
-        "- **绝对禁止**直接 `import server`、调用 `WinControl_MCP` 源码内部函数、读取 `config.json` 中的凭据，或自己写本地脚本冒充 WinControl 网关执行。\n"
+        "- **绝对禁止**直接 `import server`、调用 `WinControl_MCP` 源码内部函数、直接读取 `config.json` 中的凭据，或自己写本地脚本冒充 WinControl 网关执行。\n"
+        f"- 如需查看当前允许目录或策略配置，请使用只读脱敏命令：`& \"{cli_str}\" config list --format json` 或 `& \"{cli_str}\" config get allowed_roots --format json`。\n"
         f"- 所有委派与自检**必须且仅允许**通过下方官方 CLI 入口 `& \"{cli_str}\"` 完成。\n\n"
         "## 3. 自检连通性（用户要求自检 / ping / 测试连通时）\n"
         "执行以下只读命令，并原样向用户汇报 `gateway_online`、`delegate_enabled` 与 `ready_accounts`：\n"
@@ -1417,17 +1868,72 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
         f'& "{cli_str}" delegate --host-agent {ag} --cwd "<工作区路径>" --task-file "<task.md>" --mode auto --format json\n'
         "```\n"
         "3. **尊重控制台默认模式**：默认**不要**传 `--preset` / `--ui-mode` / `--thinking-level`，直接服从 WinControl 控制台当前配置的策略档位（默认智能平衡：常规走 `Chat · 4 Neon High`，附件/隔离改码走 `Task · 4 Neon`）；仅当用户口头点名“用 Task 模式”或“用 High/Medium/Low”时再按需追加对应覆写参数。\n"
-        "4. 代码改造型任务推荐加 `--isolate`（外部 `git worktree` 隔离）或 `--allow-write \"src/**\"`。\n"
-        "5. **强制透明汇报与省 Token 读报告**：每次委派完成后向用户汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level`、`downgraded`；若 `\"downgraded\": true` 或存在 `mode_escalated_reason` / `ui_mode_fallback_reason`，必须如实说明。查看报告时遵循 `report_read_hint`（`short_report_read_full` 一次读完，避免重复切片）。\n"
-        f"6. **退出码与零额度拾取**：`0`=成功（优先读 `summary` 或按需读 `report_path`）；`4`=`needs_human`（提示用户在 WinControl 控制台点击「一键置顶浏览器窗口」完成登录/授权）；`15`=`rate_limited`（尊重 `retry_after_sec`）。若遇超时且返回中含 `harvest_cmd` / `conversation_url`，优先运行 `& \"{cli_str}\" harvest <task_id> --format json` 零额度拾取结果，切勿盲目重跑。"
-        f"{codex_sandbox_note}"
+        "4. **隔离与只读审查分工**：代码改造型任务推荐加 `--isolate`（外部 `git worktree` 隔离）或 `--allow-write \"src/**\"`；**纯只读代码审查/未提交 diff 分析严禁加 `--isolate`**（因为 worktree 仅含 `HEAD` 提交且在受限沙箱下可能触发只读拦截），直接在原工程目录执行只读委派即可。\n"
+        f"5. **原会话续聊与零额度拾取**：若需针对刚完成的任务继续追问，请使用 `{rtrig}` 或 `& \"{cli_str}\" resume <task_id|last> --task-file \"<followup.md>\" --format json`；若仅需零额度拾取结果，直接运行 `& \"{cli_str}\" resume <task_id|last> --format json`（或 `& \"{cli_str}\" harvest <task_id> --format json`），切勿盲目重跑。\n"
+        "6. **强制透明汇报与省 Token 读报告**：每次委派完成后向用户汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level`、`downgraded`；若 `\"downgraded\": true` 或存在 `mode_escalated_reason` / `ui_mode_fallback_reason`，必须如实说明。查看报告时遵循 `report_read_hint`（`short_report_read_full` 一次读完，避免重复切片）。\n"
+        "7. **退出码规范**：`0`=成功（优先读 `summary` 或按需读 `report_path`）；`4`=`needs_human`（提示用户在 WinControl 控制台点击「一键置顶浏览器窗口」完成登录/授权）；`15`=`rate_limited`（尊重 `retry_after_sec`）。"
+        f"{host_note}"
+    )
+
+
+def _render_resume_skill(agent: str, cli_bat: Path) -> str:
+    ag = (agent or "antigravity").strip().lower()
+    cli_str = str(cli_bat)
+    rtrig = resume_trigger_syntax_for_agent(ag)
+    wb_frontmatter = (
+        'display_name: "WinControl 原会话续聊 / 拾取"\n'
+        'display_name_en: "WinControl Resume & Harvest"\n'
+        'description_zh: "复用历史 Gemini Web 会话继续追问，或不带追问时零额度拾取上次委派结果。"\n'
+        'description_en: "Continue an existing Gemini Web conversation with follow-up prompts, or zero-quota harvest the latest reply."\n'
+        if ag == "workbuddy"
+        else ""
+    )
+    trae_cmd_tip = (
+        "\n- **TRAE 终端提示**：cmd/bash 终端去掉前导 `& ` 直接执行 `\"<cli_path>\" ...`，不要拼接 `;` / `&&`。\n"
+        if ag == "trae"
+        else ""
+    )
+    return (
+        "---\n"
+        f"name: {RESUME_SKILL_NAME}\n"
+        f"{wb_frontmatter}"
+        "description: >-\n"
+        f"  {rtrig} / WinControl 续聊与拾取：当用户输入 {rtrig}、要求“继续刚才的 Gemini 会话 / 接着追问 / 拾取上次委派结果 / harvest / resume”时激活。\n"
+        "  在原 Gemini Web 会话中继续追问（锁定原账号与会话 ID，绝不静默新开对话），或不带追问内容时零额度拾取上次结果。\n"
+        "metadata:\n"
+        f'  version: "{SKILL_VERSION}"\n'
+        f'  managed-by: "{SKILL_MANAGED_BY}"\n'
+        f'  host-agent: "{ag}"\n'
+        "---\n"
+        f"# WinControl v{SKILL_VERSION} 原会话续聊与零额度拾取技能 ({ag})\n\n"
+        "## 1. 适用场景\n"
+        "- **原会话追问**：用户想在上一次（或指定 `task_id` 的）Gemini Web 会话基础上继续追问、补充要求或深入审查。\n"
+        "- **零额度拾取（Harvest）**：上次任务超时或被中断，但 Gemini 网页端已经回答完毕，希望零额度直接把结果读回本地。\n\n"
+        "## 2. 标准调用命令（严禁绕过网关）\n"
+        "1. 若不确定 `task_id`，先查队列状态（也可直接传 `last` 自动匹配当前工作区最近一次有效会话）：\n"
+        "```powershell\n"
+        f'& "{cli_str}" status --format json\n'
+        "```\n"
+        "2. **原会话继续追问**（先将追问内容写入 UTF-8 文件 `followup.md`）：\n"
+        "```powershell\n"
+        f'& "{cli_str}" resume last --host-agent {ag} --cwd "<工作区路径>" --task-file "<followup.md>" --format json\n'
+        "```\n"
+        "3. **零额度拾取上次结果**（不传 `--task` / `--task-file` 即自动零额度拾取）：\n"
+        "```powershell\n"
+        f'& "{cli_str}" resume last --cwd "<工作区路径>" --format json\n'
+        "```\n\n"
+        "## 3. 安全护栏\n"
+        "- **绝不静默新开对话**：若原会话 ID 校验不匹配或原会话仍在生成中，CLI 会明确报错中止，绝不消耗新会话额度静默重开。\n"
+        "- **严禁直读 `config.json`**：如需查看配置，请使用 `& \"{cli_str}\" config list --format json` 或 `config get <key>`。\n"
+        "- 完成后同样必须向用户透明汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level` 与 `downgraded`。"
+        f"{trae_cmd_tip}"
     )
 
 
 def _render_rule(agent: str, cli_bat: Path, scope: str = "project") -> str:
     ag = (agent or "antigravity").strip().lower()
     cli_str = str(cli_bat)
-    if (scope == "global" and ag in ("antigravity", "codex", "claude", "trae")) or ag == "trae":
+    if (scope == "global" and ag in ("antigravity", "codex", "claude", "trae", "workbuddy")) or ag == "trae":
         return _render_unified_skill(ag, cli_bat)
 
     if ag == "antigravity":
@@ -1534,7 +2040,19 @@ def global_rule_target(agent: str) -> tuple[Path, Path] | None:
     if ag == "trae":
         tdir = _trae_home() / "skills" / SKILL_NAME
         return tdir, tdir / "SKILL.md"
+    if ag == "workbuddy":
+        tdir = _workbuddy_home() / "skills" / SKILL_NAME
+        return tdir, tdir / "SKILL.md"
     return None
+
+
+def _companion_resume_skill_path(agent: str, main_rule_path: Path, scope: str = "project") -> Path | None:
+    """Return sibling wincontrol-resume/SKILL.md path for skill_dir hosts (global 5 hosts + TRAE project)."""
+    if _rule_kind(agent, scope=scope, path=main_rule_path) != "skill_dir":
+        return None
+    if main_rule_path.name != "SKILL.md" or main_rule_path.parent.name != SKILL_NAME:
+        return None
+    return main_rule_path.parent.parent / RESUME_SKILL_NAME / "SKILL.md"
 
 
 def _rule_kind(agent: str, scope: str = "project", path: Path | None = None) -> str:
@@ -1544,7 +2062,7 @@ def _rule_kind(agent: str, scope: str = "project", path: Path | None = None) -> 
         return "skill_dir"
     if ag == "trae":
         return "skill_dir"
-    if sc == "global" and ag in ("antigravity", "codex", "claude", "trae"):
+    if sc == "global" and ag in ("antigravity", "codex", "claude", "trae", "workbuddy"):
         return "skill_dir"
     if ag in ("antigravity", "cursor"):
         return "standalone_file"
@@ -1633,6 +2151,7 @@ def _inspect_rule_file(agent: str, path: Path, scope: str = "project") -> dict[s
         "needs_upgrade": False,
         "cli_path_valid": True,
         "codex_yaml_ok": True,
+        "resume_skill_ok": True,
     }
     if not path.is_file():
         return out
@@ -1656,6 +2175,22 @@ def _inspect_rule_file(agent: str, path: Path, scope: str = "project") -> dict[s
         if (agent or "").strip().lower() == "codex":
             yaml_path = path.parent / "agents" / "openai.yaml"
             out["codex_yaml_ok"] = yaml_path.is_file()
+        comp_path = _companion_resume_skill_path(agent, path, scope=scope)
+        if comp_path is not None:
+            if comp_path.is_file():
+                try:
+                    c_txt = comp_path.read_text(encoding="utf-8", errors="replace")
+                    c_ver, c_managed, c_cli_ok = _extract_rule_metadata(c_txt)
+                    c_codex_ok = True
+                    if (agent or "").strip().lower() == "codex":
+                        c_codex_ok = (comp_path.parent / "agents" / "openai.yaml").is_file()
+                    out["resume_skill_ok"] = bool(
+                        c_managed and c_cli_ok and c_ver == SKILL_VERSION and c_codex_ok and RESUME_SKILL_NAME in c_txt
+                    )
+                except Exception:
+                    out["resume_skill_ok"] = False
+            else:
+                out["resume_skill_ok"] = False
     else:
         valid = "wincontrol" in txt.lower() and "delegate" in txt.lower()
 
@@ -1666,6 +2201,7 @@ def _inspect_rule_file(agent: str, path: Path, scope: str = "project") -> dict[s
             ver != SKILL_VERSION
             or not cli_ok
             or (kind == "skill_dir" and (agent or "").strip().lower() == "codex" and not out["codex_yaml_ok"])
+            or (kind == "skill_dir" and not out["resume_skill_ok"])
         )
     )
     return out
@@ -1874,7 +2410,7 @@ def scan_connected_hosts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
         )
 
     # Auto-discover live global native Skills (or legacy global rules) on disk
-    for ag in ("antigravity", "codex", "claude", "trae"):
+    for ag in ("antigravity", "codex", "claude", "trae", "workbuddy"):
         gt = global_rule_target(ag)
         if gt is None:
             continue
@@ -1927,6 +2463,9 @@ def remove_host_rule(agent: str, target_dir: str | Path, scope: str = "project")
 
     if kind == "skill_dir":
         removed_file = _remove_managed_skill_dir(rp)
+        comp_rp = _companion_resume_skill_path(ag, rp, scope=sc)
+        if comp_rp is not None and _remove_managed_skill_dir(comp_rp):
+            removed_file = True
     elif kind == "standalone_file":
         if rp.is_file():
             rp.unlink(missing_ok=True)
@@ -1998,6 +2537,14 @@ def cmd_install_rule(args: argparse.Namespace) -> int:
             yaml_path = out_path.parent / "agents" / "openai.yaml"
             _write_text_atomic_lf(yaml_path, _render_codex_openai_yaml())
             extra_files.append(str(yaml_path))
+        comp_path = _companion_resume_skill_path(agent, out_path, scope=scope)
+        if comp_path is not None:
+            _write_text_atomic_lf(comp_path, _render_resume_skill(agent, cli_bat))
+            extra_files.append(str(comp_path))
+            if agent == "codex":
+                comp_yaml = comp_path.parent / "agents" / "openai.yaml"
+                _write_text_atomic_lf(comp_yaml, _render_codex_resume_openai_yaml())
+                extra_files.append(str(comp_yaml))
     elif kind == "standalone_file":
         _write_text_atomic_lf(out_path, content)
     elif kind == "marker_block":
@@ -2184,7 +2731,8 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--task", default="", help="Inline task prompt")
     pd.add_argument("--task-file", default="", help="Read task prompt from UTF-8 file")
     pd.add_argument("--cwd", default="", help="Target workspace directory")
-    pd.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/cursor/cli)")
+    pd.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/workbuddy/cursor/cli)")
+    pd.add_argument("--resume", default="", help="Resume an existing conversation by task_id or 'last'")
     pd.add_argument("--mode", choices=["auto", "mcp", "bundle"], default="auto", help="Execution mode")
     pd.add_argument("--account", default="auto", help="Account ID/label or 'auto'")
     pd.add_argument("--model", default="", help="Comma-separated model candidates (e.g. Neon,Hydrogen,Auto)")
@@ -2213,6 +2761,7 @@ def build_parser() -> argparse.ArgumentParser:
     pwk.add_argument("--max-wait-sec", type=int, default=None)
     pwk.add_argument("--idle-timeout-sec", type=int, default=None)
     pwk.add_argument("--attach-any", action="store_true")
+    pwk.add_argument("--resume-url", default="")
     pwk.add_argument("--context-file", action="append", default=[])
     pwk.set_defaults(func=cmd_worker)
 
@@ -2225,11 +2774,61 @@ def build_parser() -> argparse.ArgumentParser:
 
     # harvest (zero-quota recovery from recorded conversation_url)
     phv = sub.add_parser("harvest", help="Zero-quota harvest reply from an existing Gemini conversation URL")
-    phv.add_argument("task_id")
+    phv.add_argument("task_id", help="Task ID or 'last'")
+    phv.add_argument("--cwd", default="", help="Optional workspace hint when task_id is 'last'")
     phv.add_argument("--url", default="", help="Optional explicit conversation URL override")
     phv.add_argument("--wait-finish-sec", type=int, default=60, help="Max seconds to wait if Gemini is still finishing")
     phv.add_argument("--format", choices=["json", "text"], default="json")
     phv.set_defaults(func=cmd_harvest)
+
+    # resume (follow-up in existing Gemini conversation, or zero-quota harvest when no prompt given)
+    prs = sub.add_parser("resume", help="Continue an existing Gemini conversation or zero-quota harvest latest reply")
+    prs.add_argument("task_id", help="Source task_id or 'last'")
+    prs.add_argument("--task", default="", help="Optional follow-up inline prompt (omit to zero-quota harvest)")
+    prs.add_argument("--task-file", default="", help="Optional follow-up UTF-8 prompt file")
+    prs.add_argument("--cwd", default="", help="Target workspace directory")
+    prs.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/workbuddy/cursor/cli)")
+    prs.add_argument("--mode", choices=["auto", "mcp", "bundle"], default="auto", help="Execution mode")
+    prs.add_argument("--account", default="auto", help="Optional account override (default: inherit source task)")
+    prs.add_argument("--model", default="", help="Optional model override")
+    prs.add_argument("--preset", choices=["inherit", "balanced", "chat_high", "task_neon", "chat_fast"], default="inherit")
+    prs.add_argument("--ui-mode", choices=["inherit", "auto", "chat", "task"], default="inherit")
+    prs.add_argument("--thinking-level", choices=["inherit", "auto", "low", "medium", "high"], default="inherit")
+    prs.add_argument("--skill", action="append", default=[])
+    prs.add_argument("--attach", action="append", default=[])
+    prs.add_argument("--attach-any", action="store_true")
+    prs.add_argument("--context-file", action="append", default=[])
+    prs.add_argument("--isolate", action="store_true")
+    prs.add_argument("--base-ref", default="HEAD")
+    prs.add_argument("--export-patch-only", action="store_true")
+    prs.add_argument("--allow-write", action="append", default=[])
+    prs.add_argument("--forbid-write", action="append", default=[])
+    prs.add_argument("--verify", default="")
+    prs.add_argument("--detach", action="store_true")
+    prs.add_argument("--max-wait-sec", type=int, default=None)
+    prs.add_argument("--idle-timeout-sec", type=int, default=None)
+    prs.add_argument("--url", default="", help="Optional URL override when harvesting")
+    prs.add_argument("--wait-finish-sec", type=int, default=60)
+    prs.add_argument("--format", choices=["json", "text"], default="json")
+    prs.set_defaults(func=cmd_resume)
+
+    # config (strictly read-only, secret-redacted)
+    pcfg = sub.add_parser("config", help="Read-only, secret-redacted inspection of WinControl configuration")
+    cfg_sub = pcfg.add_subparsers(dest="config_cmd", required=True)
+    cfg_ls = cfg_sub.add_parser("list", help="List redacted configuration keys/values")
+    cfg_ls.add_argument("prefix", nargs="?", default="", help="Optional dot-path prefix (e.g. delegate)")
+    cfg_ls.add_argument("--flat", action="store_true", help="Flatten nested config into dot-path keys")
+    cfg_ls.add_argument("--effective", action="store_true", help="Include default effective values")
+    cfg_ls.add_argument("--raw", action="store_true", help="Inspect raw file values (still secret-redacted)")
+    cfg_ls.add_argument("--format", choices=["json", "text"], default="json")
+    cfg_ls.set_defaults(func=cmd_config)
+
+    cfg_get = cfg_sub.add_parser("get", help="Get a single redacted configuration value by dot-path or alias")
+    cfg_get.add_argument("key", help="Dot-path key (e.g. allowed_roots, delegate.default_session_preset)")
+    cfg_get.add_argument("--effective", action="store_true", help="Include default effective values")
+    cfg_get.add_argument("--raw", action="store_true", help="Inspect raw file values (still secret-redacted)")
+    cfg_get.add_argument("--format", choices=["json", "text"], default="json")
+    cfg_get.set_defaults(func=cmd_config)
 
     # status
     ps = sub.add_parser("status", help="Show delegate task queue, human events, and cooldowns")
@@ -2238,7 +2837,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # ping
     pp = sub.add_parser("ping", help="Verify gateway reachability and mark host-agent as verified")
-    pp.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/cursor/cli)")
+    pp.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/workbuddy/cursor/cli)")
     pp.add_argument("--format", choices=["json", "text"], default="json")
     pp.set_defaults(func=cmd_ping)
 
@@ -2248,8 +2847,8 @@ def build_parser() -> argparse.ArgumentParser:
     pdoc.set_defaults(func=cmd_doctor)
 
     # install-rule
-    pir = sub.add_parser("install-rule", help="Install unified Skill or project rule for Antigravity, Codex, Claude, TRAE, Cursor, or generic")
-    pir.add_argument("--agent", choices=["antigravity", "codex", "claude", "trae", "cursor", "generic"], required=True)
+    pir = sub.add_parser("install-rule", help="Install unified Skill or project rule for Antigravity, Codex, Claude, TRAE, WorkBuddy, Cursor, or generic")
+    pir.add_argument("--agent", choices=["antigravity", "codex", "claude", "trae", "workbuddy", "cursor", "generic"], required=True)
     pir.add_argument("--scope", choices=["global", "project"], default="project", help="global (native Skill for all projects) or project (single folder)")
     pir.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")
     pir.add_argument("--format", choices=["json", "text"], default="json")
@@ -2257,7 +2856,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # uninstall-rule
     pur = sub.add_parser("uninstall-rule", help="Safely remove installed Skill or delegation rule")
-    pur.add_argument("--agent", choices=["antigravity", "codex", "claude", "trae", "cursor", "generic"], required=True)
+    pur.add_argument("--agent", choices=["antigravity", "codex", "claude", "trae", "workbuddy", "cursor", "generic"], required=True)
     pur.add_argument("--scope", choices=["global", "project"], default="project", help="global or project")
     pur.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")
     pur.add_argument("--format", choices=["json", "text"], default="json")
