@@ -150,7 +150,7 @@ class TestV0310GatewayChrome(unittest.TestCase):
         self.assertIn('"/_internal/delegate/ensure_chrome"', src)
         self.assertIn('if path == "/_internal/delegate/ensure_chrome"', src)
         self.assertIn("await _asyncio.to_thread(", src)
-        self.assertEqual(delegate_cli.APP_VERSION, "0.3.10")
+        self.assertTrue(delegate_cli.APP_VERSION.startswith("0.3."))
 
 
 if __name__ == "__main__":

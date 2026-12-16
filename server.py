@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.10: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
+"""WinControl_MCP v0.3.11: Unified Duplex Windows MCP server for remote Gemini Web Task control & local agent delegation."""
 
 from __future__ import annotations
 
@@ -518,14 +518,82 @@ def _is_under_root(target: Path, root: Path) -> bool:
     return target == root or root in target.parents
 
 
+def _is_safe_temp_delegate_root(target: Path) -> bool:
+    """Return True if `target` is a concrete project directory eligible for a task-scoped temporary pass.
+
+    Explicitly blocks drive roots, Windows/system directories, user home root, and sensitive dot-dirs
+    so that global-mode delegation never exposes system or credential folders.
+    """
+    try:
+        p = target.resolve()
+    except Exception:
+        return False
+    if not p.is_dir():
+        return False
+    # Never allow filesystem/drive roots (e.g. C:\, D:\, /)
+    if p.parent == p:
+        return False
+    p_low = str(p).rstrip("\\/").lower()
+    home = Path.home().resolve()
+    if p == home:
+        return False
+    # Block system roots and everything under them
+    sys_blocked: list[Path] = []
+    for env_k in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            try:
+                sys_blocked.append(Path(val).resolve())
+            except Exception:
+                pass
+    for sb in sys_blocked:
+        if _is_under_root(p, sb):
+            return False
+    # Block AppData roots directly (and sensitive credential/agent-config dot-dirs under home)
+    for env_k in ("APPDATA", "LOCALAPPDATA"):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            try:
+                if p == Path(val).resolve():
+                    return False
+            except Exception:
+                pass
+    sensitive_home_dirs = (
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".docker",
+        ".gemini",
+        ".codex",
+        ".claude",
+        ".trae",
+        ".trae-cn",
+        ".workbuddy",
+    )
+    for sname in sensitive_home_dirs:
+        if _is_under_root(p, (home / sname).resolve()):
+            return False
+    if p_low in ("c:\\users", "c:\\windows", "c:\\program files", "c:\\program files (x86)"):
+        return False
+    return True
+
+
 def _effective_allowed_roots() -> list[Path]:
-    """Return configured ALLOWED_ROOTS plus active isolated worktree paths (fast in-memory path)."""
+    """Return configured ALLOWED_ROOTS plus active worktrees and task-scoped temp-pass cwds (fast in-memory path)."""
     roots = list(ALLOWED_ROOTS)
     try:
         for wp_str in TASK_BUS.get_active_worktree_paths():
             wp = Path(wp_str).resolve()
             if wp.exists() and wp not in roots:
                 roots.append(wp)
+    except Exception:
+        pass
+    try:
+        for cwd_str in TASK_BUS.get_active_delegate_cwds():
+            cp = Path(cwd_str).resolve()
+            if _is_safe_temp_delegate_root(cp) and cp not in roots:
+                roots.append(cp)
     except Exception:
         pass
     return roots

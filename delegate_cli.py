@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.10 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
+"""WinControl_MCP v0.3.11 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
 
 Gives Antigravity, Codex, Claude Code, TRAE, WorkBuddy, Cursor, and any terminal/scripted agent a
 0-token-wait delegation workflow powered by Gemini Web (Mode 2A: Live MCP Duplex,
@@ -23,10 +23,10 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.3.10"
+APP_VERSION = "0.3.11"
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
-SKILL_VERSION = "0.3.9"
+SKILL_VERSION = "0.3.11"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 
 SESSION_PRESETS: dict[str, dict[str, Any]] = {
@@ -648,10 +648,15 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         authuser = acc.get("authuser")
         bmode = str(acc.get("browser_mode", "managed_profile") or "managed_profile")
 
-        # Validate user attachments
+        # Validate user attachments (allow active project cwd under temp pass too)
+        eff_attach_roots = list(allowed_roots)
+        if wt_info:
+            eff_attach_roots.append(effective_cwd)
+        elif is_safe_temp_delegate_root(effective_cwd):
+            eff_attach_roots.append(effective_cwd)
         validated_attaches = cdp_driver.validate_attach_files(
             list(task.get("attach_files") or []),
-            allowed_roots=allowed_roots + ([effective_cwd] if wt_info else []),
+            allowed_roots=eff_attach_roots,
             app_dir=BASE_DIR,
             redactor=redactor,
             attach_any=bool(getattr(args, "attach_any", False)),
@@ -1052,6 +1057,43 @@ def _is_path_within_roots(target: Path, roots: list[str]) -> bool:
     return False
 
 
+def is_safe_temp_delegate_root(target: Path) -> bool:
+    """Mirror of server._is_safe_temp_delegate_root: concrete project dir eligible for task-scoped temp pass."""
+    try:
+        p = target.resolve()
+    except Exception:
+        return False
+    if not p.is_dir() or p.parent == p:
+        return False
+    home = Path.home().resolve()
+    if p == home:
+        return False
+    for env_k in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            try:
+                sb = Path(val).resolve()
+                if p == sb or sb in p.parents:
+                    return False
+            except Exception:
+                pass
+    for env_k in ("APPDATA", "LOCALAPPDATA"):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            try:
+                if p == Path(val).resolve():
+                    return False
+            except Exception:
+                pass
+    for sname in (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".gemini", ".codex", ".claude", ".trae", ".trae-cn", ".workbuddy"):
+        sb = (home / sname).resolve()
+        if p == sb or sb in p.parents:
+            return False
+    if str(p).rstrip("\\/").lower() in ("c:\\users", "c:\\windows", "c:\\program files", "c:\\program files (x86)"):
+        return False
+    return True
+
+
 def _resolve_resume_source(
     gw: GatewayClient,
     resume_ref: str,
@@ -1152,15 +1194,20 @@ def cmd_delegate(args: argparse.Namespace) -> int:
                 pass
         setattr(args, "resume_url", resume_url)
 
-    # Non-mutating allowed_roots precheck warning for non-isolated MCP duplex tasks
+    # Task-scoped temp-pass notice vs blocked sensitive-root warning for non-isolated MCP duplex tasks
     allowed_roots = [str(r) for r in (cfg.get("allowed_roots") or []) if str(r).strip()]
     if (args.mode or "auto") in ("auto", "mcp") and not bool(args.isolate) and allowed_roots:
         if not _is_path_within_roots(target_cwd, allowed_roots):
             try:
-                sys.stderr.write(
-                    f"[wincontrol] WARNING: --cwd '{target_cwd}' 不在当前 allowed_roots 白名单内；"
-                    "Gemini MCP 文件读写可能受限于沙箱。可用 `wincontrol config get allowed_roots` 查看已放行目录，或在控制台系统设置中添加。\n"
-                )
+                if is_safe_temp_delegate_root(target_cwd):
+                    sys.stderr.write(
+                        f"[wincontrol] temp_pass: 本次委派运行期间已临时放行工作区 '{target_cwd}'（任务结束自动收回，不改动全局白名单）。\n"
+                    )
+                else:
+                    sys.stderr.write(
+                        f"[wincontrol] WARNING: --cwd '{target_cwd}' 属于系统敏感根目录，不会发放临时通行证且不在 allowed_roots 白名单内；"
+                        "请传入具体的工程子目录。\n"
+                    )
                 sys.stderr.flush()
             except Exception:
                 pass
@@ -1860,7 +1907,8 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
     )
     if ag == "codex":
         host_note = (
-            "\n- **Codex Windows 沙箱提示**：若本机开启了 `unelevated` 沙箱，首次调用工作区外的 `wincontrol.bat` 访问本机 `127.0.0.1` 网关可能需要确认放行；请按宿主正常审批流程申请，切勿尝试绕过沙箱。\n"
+            "\n- **严禁误触 Codex Computer Use（重要红线）**：本技能是通过本机命令行网关 `wincontrol.bat` 驱动 Gemini Web，**绝对禁止**调用 Codex 内置的 `computer-use` / `@oai/sky` 去截图、查看或点击 WinControl 控制台窗口或浏览器！无论用户输入 `$wincontrol` 还是 `/wincontrol`，都必须且仅允许直接执行下方的 `wincontrol.bat` 命令。\n"
+            "- **Codex 生效范围与沙箱提示**：Codex 仅在**新聊天（新线程）**中扫描加载新安装的技能（旧会话无法识别刚开启的技能，请开新聊天输入 `$wincontrol 自检` 验证）。若本机开启了 `unelevated` 沙箱，首次调用工作区外的 `wincontrol.bat` 访问本机 `127.0.0.1` 网关可能需要确认放行；请按宿主正常审批流程申请，切勿尝试绕过沙箱。\n"
         )
     elif ag == "trae":
         host_note = (
@@ -1876,12 +1924,13 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
     else:
         host_note = ""
 
+    desc_extra = "、/wincontrol（CLI 网关，严禁使用 Computer Use 抓窗口）" if ag == "codex" else ""
     return (
         "---\n"
         f"name: {SKILL_NAME}\n"
         f"{wb_frontmatter}"
         "description: >-\n"
-        f"  {trig} / WinControl 省额委派：当用户提到 {trig}、WinControl、winmcp、winworkmcp、省额委派、委派给 Gemini、交给 Gemini 做时立即激活。\n"
+        f"  {trig} / WinControl 省额委派：当用户提到 {trig}{desc_extra}、WinControl、winmcp、winworkmcp、省额委派、委派给 Gemini、交给 Gemini 做时立即激活。\n"
         "  将重度任务或本机操控委派给本机 WinControl_MCP 网关驱动的 Gemini Web（支持完整操控电脑与省额委派，等待期间 0 宿主 Token）。\n"
         "metadata:\n"
         f'  version: "{SKILL_VERSION}"\n'

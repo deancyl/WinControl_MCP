@@ -837,10 +837,13 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
   }}
 
   let userCount = 0;
+  let lastUserQuery = "";
   for (const q of S.user_queries) {{
     const nodes = Array.from(document.querySelectorAll(q));
     if (nodes.length > 0) {{
       userCount = nodes.length;
+      const lastU = nodes[nodes.length - 1];
+      lastUserQuery = ((lastU.innerText || lastU.textContent || "").trim()).slice(0, 4000);
       break;
     }}
   }}
@@ -888,6 +891,7 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
     rateLimited,
     responseCount,
     userCount,
+    lastUserQuery,
     thinkingTextLen,
     taskStepCount,
     lastReply,
@@ -2429,7 +2433,19 @@ def run_gemini_web_turn(
                         continue
 
             is_stale_baseline = bool(resume_existing and baseline_reply and cur_reply == baseline_reply and resp_cnt <= baseline_count)
-            has_new_reply = (not is_stale_baseline) and (
+            last_user_q = str(st.get("lastUserQuery", "") or "").strip()
+            # Cross-session collision guard: if this turn's prompt embedded `task_id` (e.g. mcp_duplex)
+            # and the page's visible last user query does NOT contain `task_id` (nor does the reply carry
+            # our nonce), the tab likely navigated to a different concurrent conversation on the same account.
+            # Refuse to harvest that foreign conversation's reply as our task's completion.
+            is_foreign_session = bool(
+                task_id
+                and (task_id in (prompt or ""))
+                and last_user_q
+                and (task_id not in last_user_q)
+                and (extract_nonce_result(cur_reply, nonce) is None if cur_reply else True)
+            )
+            has_new_reply = (not is_stale_baseline) and (not is_foreign_session) and (
                 resp_cnt > baseline_count or (cur_reply and cur_reply != last_reply and (not resume_existing or cur_reply != baseline_reply))
             )
             is_task_transitional = (
@@ -2438,7 +2454,7 @@ def run_gemini_web_turn(
             )
 
             # Check HTML-safe nonce sentinel
-            if cur_reply and not is_task_transitional and not is_stale_baseline:
+            if cur_reply and not is_task_transitional and not is_stale_baseline and not is_foreign_session:
                 extracted = extract_nonce_result(cur_reply, nonce)
                 if extracted is not None and not is_gen:
                     return {

@@ -531,6 +531,17 @@ class TaskBus:
                         out.append(wp)
             return out
 
+    def get_active_delegate_cwds(self) -> list[str]:
+        """Pure in-memory fast path returning active delegated task working directories (temp pass)."""
+        with self._lock:
+            out: list[str] = []
+            for t in self._tasks.values():
+                if t.get("status") in ACTIVE_STATES:
+                    cwd_s = str(t.get("effective_cwd") or t.get("cwd") or "").strip()
+                    if cwd_s and cwd_s not in out:
+                        out.append(cwd_s)
+            return out
+
     def get_last_verified_success(self) -> dict[str, Any] | None:
         """Return metadata of the most recent completed delegated task, if any."""
         with self._lock:

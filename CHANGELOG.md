@@ -4,6 +4,20 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.3.11] - 2026-12-16
+
+### 反向委派「临时通行证」、防并行串台守卫与 Codex 防误触 Computer Use 加固 (`task_bus.py`, `server.py`, `cdp_driver.py`, `delegate_cli.py`, `tray_app.py`)
+- **反向委派任务期「临时通行证」**：
+  - `task_bus.py` 新增纯内存 `get_active_delegate_cwds()`，`server.py` 的 `_effective_allowed_roots()` 在委派任务运行期间自动临时放行当前工程目录（`effective_cwd`），任务结束立刻自动收回；
+  - 内置 `_is_safe_temp_delegate_root()` 安全黑名单：严禁对磁盘根目录（`C:\`/`D:\`）、`Windows`/`Program Files`/`ProgramData`、用户主目录根目录及 `.ssh`/`.aws`/`.gemini`/`.codex`/`.trae-cn` 等敏感目录发放临时通行证；
+  - 彻底解决开启「全局开关」后每换一个工程目录就被静态 `allowed_roots` 拦截或刷屏警告的割裂，同时保持正向远程控本机严格守住静态白名单底线。
+- **防同账号并行任务串台收错窗口 (`cdp_driver.py`)**：
+  - `probe_js` 同步抓取 `lastUserQuery`；当 `mcp_duplex` 任务的 `prompt` 携带 `task_id` 但当前页最后一条用户提问气泡不含该 `task_id`（且回复不含本次 `nonce`）时，判定为同账号并行异会话（`is_foreign_session`），拒绝提前误收割别家任务的回复。
+- **Codex Skill 防误触 Computer Use 加固 (`delegate_cli.py`, `tray_app.py`)**：
+  - Codex 专用 `SKILL.md` 升级至 `v0.3.11`：明令禁止调用 Codex 内置 `computer-use` / `@oai/sky` 去抓 WinControl 窗口，同时兼容 `$wincontrol` 与 `/wincontrol` 触发词，并提示 Codex 需在「新聊天」中加载新安装的技能。
+
+---
+
 ## [v0.3.10] - 2026-12-14
 
 ### 根治 TRAE / IDE 沙箱终端拉不起托管 Chrome 导致 CDP 超时 (`server.py`, `delegate_cli.py`, `cdp_driver.py`, `tray_app.py`)
