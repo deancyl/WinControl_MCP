@@ -4,6 +4,55 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.4.3] - 2026-12-16
+
+### 全端 Agent 生图与 Craft Flow 纯本地协同路由优化 (`delegate_cli.py`, `tray_app.py`)
+- **自然语言自动唤醒（Skill Frontmatter / Metadata 升级）**：
+  - 为 Codex / TRAE / Claude Code / WorkBuddy 的全局 `SKILL.md`（及 Codex `agents/openai.yaml`、WorkBuddy 双语 frontmatter）补齐生图、海报、封面、分镜、参考图改图与 Craft Flow 分镜素材触发词，用户无需显式敲 `/wincontrol` 或 `$wincontrol` 即可自动激活 `wincontrol image`（绝不回复“无法生图”，绝不误触 Codex Computer Use）；
+  - 为 Antigravity 全局 `SKILL.md` 与单项目规则补齐精准三方分流触发条件。
+- **分宿主「生图与 Craft Flow 协同决策矩阵」（何时调用 / 何时不调用）**：
+  - **Antigravity**：清晰划分 `wincontrol image`（连续参考图分镜 / 原会话改图 / 2K+ 无损原图直落盘 / 省额度批量出图 / 自动维护 `storyboard_manifest.json`） vs Craft Flow 纯本地零费工具（画布排版 / SVG 改字 / 时间线粗剪 MP4，严禁未签名 `flow-ui.exe` 或付费 API） vs 原生 `image-generator`（单张独立快图） vs Mermaid/SVG 代码图；
+  - **Codex / TRAE / Claude Code / WorkBuddy / Cursor**：无原生生图宿主默认主动走 `wincontrol image` + `--output-dir` + `--no-text`（后续加字底图）并自动维护 `storyboard_manifest.json`，完成后提示在 Antigravity 侧边栏用 Craft Flow 纯本地画布接力，同时明确 Mermaid/SVG 与总开关关闭时的不调用边界。
+- **`wincontrol ping` 实时能力探针 (`capabilities`)**：`ping --format json` 新增 `capabilities` 摘要（`image_gen`、`auto_storyboard_manifest`、`craft_flow_installed`、`craft_flow_mode: "local_only_zero_cost"`、`craft_flow_local_tools`），各端一次自检即可准确获知本机出图与 Craft Flow 协同状态。
+
+---
+
+## [v0.4.2] - 2026-12-16
+
+### Craft Flow 纯本地画布/SVG/时间线资产协同 & 7 天待取回收据 (`media_store.py`, `delegate_cli.py`, `task_bus.py`, `server.py`, `tray_app.py`)
+- **工程侧分镜资产清单 (`storyboard_manifest.json`)**：`wincontrol image` / `resume` / `harvest` 成功落盘图片后默认自动原子更新 `<output_dir>/storyboard_manifest.json`（支持 `--no-manifest` 关闭，坏 JSON 自动备份 `.corrupted`，保留用户自定义的 `label`/`durationSec`/`motion` 字段，可直接对接 Craft Flow `build_scene_timeline` 与 `add_layer(autoCutout=false)`）；紧凑报告同步透传 `manifest_path`。
+- **7 天待取回收据（Receipt）防重复扣额**：新建 `media_store.MediaReceiptStore`（`.runtime/media_receipts.json`，无 Cookie/Token/完整提示词，7 天自动滚动清理），新增 `wincontrol harvest --list-pending` 与 `--clear-receipt <task_id|all>`，超时或中断后零额度一键补抓，杜绝重复出图。
+- **Craft Flow 只读探测与 Antigravity 纯本地协同护栏**：`wincontrol doctor` 新增纯只读 `craft_flow` 插件探测（不代装、不运行未签名 `.exe`）；Antigravity `SKILL.md` (`v0.4.2`) 明确限定仅衔接纯本地零费工具，硬禁止静默调用付费 API（`autoCutout=true` / `extract_layers` / `polish_project` / `transcribe`）或 `studio_*` 内部工具。
+- **临时通行证收紧为「仅已开全局的客户端生效」**：`server.py` 与 `delegate_cli.py` 校验调用端已开启「全局」开关且 `delegate.auto_temp_pass` 开启时才发放临时通行证。
+
+---
+
+## [v0.4.1] - 2026-12-16
+
+### 反向委派「自动临时放行当前项目目录」热生效开关 (`server.py`, `delegate_cli.py`, `tray_app.py`, `config.example.json`)
+- **小白友好型独立开关**：在控制台「系统设置 → 白名单工作区目录」正下方新增热生效勾选框 **「自动临时放行当前项目目录（推荐 · 热生效）」**（对应配置 `delegate.auto_temp_pass`，默认 `true`），并附通俗说明：开启时在任意具体工程目录发起 `/wincontrol` / `$wincontrol` 自动临时放行且任务结束即收回（系统盘与敏感目录永远拦截）；关闭后立刻退回严格只认静态 `allowed_roots` 白名单，无需重启服务。
+- **后端与 CLI 联动**：`server.py` 的 `_effective_allowed_roots()` 与 `delegate_cli.py` 的预检提示/附件白名单均实时尊重 `delegate.auto_temp_pass` 开关状态。
+
+---
+
+## [v0.4.0] - 2026-12-16
+
+### 端到端「出图优化模式」、拟人防风控防线、Shadow Tab 影子页收割与五端 Agent 适配 (`cdp_driver.py`, `task_bus.py`, `server.py`, `delegate_cli.py`, `local_mcp_bridge.py`, `tray_app.py`, `ui_state.py`)
+- **出图优化模式 (`wincontrol image` / `--mode image`)**：
+  - 独立于 Cloudflare 隧道与 DevMode，强制锁定 `Chat` 模式并自动通过 `Upload & tools` 白名单激活原生「Create image / 生成图片」工具（硬排除 `Personalize` / `Create video` 等副作用项），绝不被 `--attach` 劫持至 `Task` 模式，且不向生图提示词注入 `task_id` / Nonce 污染画面；
+  - 修复既有参考图上传链路（兼容 `Upload & tools -> Upload files` 两步展开，并将上传就绪探测严格限定在输入区预览容器，根治页面头像导致 0ms 误判上传完成的 Bug）；
+  - 纯 CDP 三轨无损原图提取（① `Browser.setDownloadBehavior` + 悬停点击 `Download full size` → ② 页内 `fetch` → ③ `Network.getResponseBody` 免疫 CORS），经 `Pillow` 校验魔数/宽高/画幅后原子落盘至工程 `--output-dir`（`is_safe_output_dir` 允许未建子目录且拦截系统/敏感路径）；
+  - Watchdog 与 `harvest` 全面支持纯图零文本完成与 Fail-Closed（无有效图片返回 `error_code: "no_image_generated"`）；`resume` 自动继承原任务的 `image_gen` 模式与 `output_dir`；`build_compact_report` 在 3 KiB 裁剪中优先保护 `images[]` 完整。
+- **合规拟人交互节奏与重媒体防风控熔断**：
+  - `CdpClient` 升级为 `human_move_and_click`（多步缓动轨迹 + 盒内微偏移 + 微停顿）与 `human_type_text`（`<=600` 字逐字真实键入 + `Shift+Enter` 换行，超长分块停顿），消除 0ms 瞬移点击与一次性粘贴触发的软拒答；
+  - `task_bus.py` 新增 `MediaPacingGuard`（默认全局 12s / 单账号 25s 串行退避 + 连续 2 次软拒答自动 5 分钟熔断 + `wincontrol guard-reset` 手动复位）及独立 `account:<id>:image` 冷却通道；
+  - 修复 `_build_probe_js` 限流检测被侧边栏历史标题 `"Usage Limit Reached"` 误报的 Bug；新增主标签页 SPA 停滞超 60s 时的 **Shadow Tab 影子页跨页收割**，防止假超时丢图。
+- **五端 Agent 客户端差异化 Skill (`v0.4.0`) 与控制台对齐**：
+  - 同步升级 Antigravity（TTFT 保护）、Codex（严禁 `computer-use` 抓窗口/点下载 + 工程相对路径直落盘）、Claude Code、TRAE CN（禁 `--isolate` + 工程直落盘）与 WorkBuddy 的受管 `SKILL.md`；
+  - `tray_app.py` 系统设置面板同步补齐出图与媒体间隔热生效配置（Settings Parity），`ui_state.py` 活动流新增 `反向 · 🎨 出图优化` 徽标与张数展示。
+
+---
+
 ## [v0.3.11] - 2026-12-16
 
 ### 反向委派「临时通行证」、防并行串台守卫与 Codex 防误触 Computer Use 加固 (`task_bus.py`, `server.py`, `cdp_driver.py`, `delegate_cli.py`, `tray_app.py`)

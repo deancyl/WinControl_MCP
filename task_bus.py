@@ -160,6 +160,12 @@ class TaskBus:
         self._tasks: dict[str, dict[str, Any]] = {}
         self._cooldowns: dict[str, dict[str, Any]] = {}
         self._last_reap_ts: float = 0.0
+        # v0.4.0 MediaPacingGuard state (global/per-account stagger + consecutive soft-failure breaker)
+        self._last_media_global_ts: float = 0.0
+        self._last_media_account_ts: dict[str, float] = {}
+        self._media_consecutive_soft_fails: int = 0
+        self._media_circuit_open_until: float = 0.0
+        self._media_circuit_reason: str = ""
         self._load()
 
     def _load(self) -> None:
@@ -221,6 +227,12 @@ class TaskBus:
         export_patch_only: bool = False,
         attach_files: list[str] | None = None,
         verify_cmd: str = "",
+        output_dir: str = "",
+        filename: str = "",
+        aspect: str = "",
+        style: str = "",
+        no_text: bool = False,
+        no_manifest: bool = False,
         worker_pid: int | None = None,
     ) -> dict[str, Any]:
         now = time.time()
@@ -263,6 +275,15 @@ class TaskBus:
             "patch_path": "",
             "attach_files": list(attach_files or []),
             "verify_cmd": verify_cmd or "",
+            "output_dir": str(output_dir or ""),
+            "filename": str(filename or ""),
+            "aspect": str(aspect or ""),
+            "style": str(style or ""),
+            "no_text": bool(no_text),
+            "no_manifest": bool(no_manifest),
+            "images": [],
+            "manifest_path": "",
+            "image_tool_activated": None,
             "verify_gate_rejects": 0,
             "verify_gate_tripped": False,
             "last_verify_gate_output": "",
@@ -415,7 +436,11 @@ class TaskBus:
         next_steps: str = "",
         full_markdown: str = "",
         error: str = "",
+        error_code: str = "",
         exit_code: int | None = None,
+        images: list[dict[str, Any]] | None = None,
+        manifest_path: str = "",
+        image_tool_activated: bool | None = None,
     ) -> dict[str, Any] | None:
         """Called by Gemini Web (`win_report_task_done`) or Bundle Fallback runner."""
         norm_status = status if status in TERMINAL_STATES else "completed"
@@ -458,6 +483,16 @@ class TaskBus:
             if report_lines:
                 t["report_lines"] = report_lines
             t["error"] = red_error
+            if error_code:
+                t["error_code"] = str(error_code)
+            elif norm_status == "completed":
+                t["error_code"] = ""
+            if images is not None:
+                t["images"] = list(images)
+            if manifest_path:
+                t["manifest_path"] = str(manifest_path)
+            if image_tool_activated is not None:
+                t["image_tool_activated"] = bool(image_tool_activated)
             t["exit_code"] = int(exit_code)
             t["human_event"] = None
             t["finished_at"] = now
@@ -540,6 +575,20 @@ class TaskBus:
                     cwd_s = str(t.get("effective_cwd") or t.get("cwd") or "").strip()
                     if cwd_s and cwd_s not in out:
                         out.append(cwd_s)
+            return out
+
+    def get_active_delegate_temp_pass_entries(self) -> list[tuple[str, str]]:
+        """Return [(host_agent, cwd), ...] for active delegated tasks so server can require global-switch opt-in."""
+        with self._lock:
+            out: list[tuple[str, str]] = []
+            seen: set[tuple[str, str]] = set()
+            for t in self._tasks.values():
+                if t.get("status") in ACTIVE_STATES:
+                    host = str(t.get("host_agent") or "cli").strip().lower()
+                    cwd_s = str(t.get("effective_cwd") or t.get("cwd") or "").strip()
+                    if cwd_s and (host, cwd_s) not in seen:
+                        seen.add((host, cwd_s))
+                        out.append((host, cwd_s))
             return out
 
     def get_last_verified_success(self) -> dict[str, Any] | None:
@@ -667,6 +716,61 @@ class TaskBus:
                     active[k] = copy
             return active
 
+    # --- v0.4.0 MediaPacingGuard (Serial Stagger + Soft-Failure Circuit Breaker) ---
+
+    def get_media_guard_state(self, *, account_id: str = "", global_stagger_sec: float = 12.0, account_interval_sec: float = 25.0) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            circuit_rem = max(0.0, self._media_circuit_open_until - now)
+            global_wait = max(0.0, self._last_media_global_ts + max(0.0, float(global_stagger_sec)) - now) if self._last_media_global_ts > 0 else 0.0
+            acc_last = self._last_media_account_ts.get(account_id, 0.0) if account_id else 0.0
+            acc_wait = max(0.0, acc_last + max(0.0, float(account_interval_sec)) - now) if acc_last > 0 else 0.0
+            return {
+                "circuit_open": circuit_rem > 0,
+                "circuit_remaining_sec": int(round(circuit_rem)),
+                "circuit_reason": self._media_circuit_reason if circuit_rem > 0 else "",
+                "consecutive_soft_fails": self._media_consecutive_soft_fails,
+                "wait_sec": round(max(global_wait, acc_wait), 2),
+                "global_wait_sec": round(global_wait, 2),
+                "account_wait_sec": round(acc_wait, 2),
+            }
+
+    def record_media_start(self, account_id: str) -> None:
+        now = time.time()
+        with self._lock:
+            self._last_media_global_ts = now
+            if account_id:
+                self._last_media_account_ts[account_id] = now
+
+    def record_media_success(self, account_id: str = "") -> None:
+        with self._lock:
+            self._media_consecutive_soft_fails = 0
+            if account_id:
+                self._last_media_account_ts[account_id] = time.time()
+
+    def record_media_soft_failure(self, reason: str, *, threshold: int = 2, breaker_sec: float = 300.0) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            self._media_consecutive_soft_fails += 1
+            tripped = False
+            if self._media_consecutive_soft_fails >= max(1, int(threshold)):
+                self._media_circuit_open_until = now + max(30.0, float(breaker_sec))
+                self._media_circuit_reason = (reason or "consecutive_soft_refusal")[:240]
+                tripped = True
+            return {
+                "tripped": tripped,
+                "consecutive_soft_fails": self._media_consecutive_soft_fails,
+                "circuit_remaining_sec": int(max(0.0, self._media_circuit_open_until - now)),
+                "circuit_reason": self._media_circuit_reason,
+            }
+
+    def reset_media_guard(self) -> dict[str, Any]:
+        with self._lock:
+            self._media_consecutive_soft_fails = 0
+            self._media_circuit_open_until = 0.0
+            self._media_circuit_reason = ""
+            return {"ok": True, "circuit_open": False, "consecutive_soft_fails": 0}
+
     # --- Compact JSON Report (<= 3 KiB for Host Agent) ---
 
     @staticmethod
@@ -718,6 +822,16 @@ class TaskBus:
             report["fix_hint"] = str(task.get("fix_hint", ""))
         if task.get("error"):
             report["error"] = str(task["error"])
+        if task.get("error_code"):
+            report["error_code"] = str(task["error_code"])
+        if isinstance(task.get("images"), list) and task.get("images"):
+            report["images"] = list(task["images"])[:12]
+        if task.get("manifest_path"):
+            report["manifest_path"] = str(task["manifest_path"])
+        if task.get("image_tool_activated") is not None:
+            report["image_tool_activated"] = bool(task["image_tool_activated"])
+        if task.get("output_dir"):
+            report["output_dir"] = str(task["output_dir"])
         if task.get("isolation_branch"):
             report["isolation_branch"] = str(task["isolation_branch"])
         if task.get("commit_sha"):
@@ -740,11 +854,13 @@ class TaskBus:
             return len(json.dumps(d, ensure_ascii=False).encode("utf-8"))
 
         if _size(report) > max_bytes:
-            # Trim summary progressively while keeping downgrade info & report_path intact
-            while _size(report) > max_bytes and len(report["summary"]) > 120:
-                report["summary"] = report["summary"][: int(len(report["summary"]) * 0.7)] + "...(见 report_path)"
+            # Trim summary & non-essential fields progressively while keeping downgrade info, report_path, and images[] intact
+            while _size(report) > max_bytes and len(report["summary"]) > 80:
+                report["summary"] = report["summary"][: int(len(report["summary"]) * 0.65)] + "...(见 report_path)"
             if _size(report) > max_bytes and len(report["files_changed"]) > 8:
                 report["files_changed"] = report["files_changed"][:8]
             if _size(report) > max_bytes and "next_steps" in report:
-                report["next_steps"] = report["next_steps"][:120]
+                report["next_steps"] = report["next_steps"][:100]
+            if _size(report) > max_bytes and len(report["summary"]) > 40:
+                report["summary"] = report["summary"][:40] + "..."
         return report

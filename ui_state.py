@@ -273,6 +273,90 @@ def build_unified_accounts(
     }
 
 
+_IMAGE_UI_NOISE_EXACT = {
+    "edit",
+    "download",
+    "download full size",
+    "share",
+    "copy",
+    "more",
+}
+
+
+def _is_gemini_image_ui_noise(text: str) -> bool:
+    s = " ".join(str(text or "").strip().lower().split())
+    if not s:
+        return True
+    if s in _IMAGE_UI_NOISE_EXACT:
+        return True
+    if s.startswith("you can also:") and "reusable style" in s:
+        return True
+    return False
+
+
+def _fmt_bytes_short(n: int) -> str:
+    if n <= 0:
+        return ""
+    if n >= 1024 * 1024:
+        return f"{n / (1024 * 1024):.1f} MB"
+    if n >= 1024:
+        return f"{max(1, n // 1024)} KB"
+    return f"{n} B"
+
+
+def _format_image_activity_detail(t: dict[str, Any], *, st_raw: str, summary: str) -> str:
+    imgs = t.get("images") if isinstance(t.get("images"), list) else []
+    valid_imgs = [im for im in imgs if isinstance(im, dict) and (im.get("path") or im.get("rel_path"))]
+    if valid_imgs:
+        first = valid_imgs[0]
+        raw_p = str(first.get("path") or first.get("rel_path") or "")
+        fname = raw_p.replace("\\", "/").rsplit("/", 1)[-1] or "image.png"
+        w = int(first.get("width") or 0)
+        h = int(first.get("height") or 0)
+        sz = _fmt_bytes_short(int(first.get("bytes") or 0))
+        meta_parts: list[str] = []
+        if w > 0 and h > 0:
+            meta_parts.append(f"{w}×{h}")
+        if sz:
+            meta_parts.append(sz)
+        meta_str = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+        rel_p = str(first.get("rel_path") or raw_p).replace("\\", "/")
+        if len(valid_imgs) > 1:
+            base = f"{fname}{meta_str} 等 {len(valid_imgs)} 张 → {rel_p}"
+        else:
+            base = f"{fname}{meta_str} → {rel_p}"
+        if str(t.get("manifest_path") or "").strip():
+            base += " · 已写分镜清单"
+        return base[:160]
+
+    if st_raw in ("running", "queued", "dispatched", "awaiting_human"):
+        out_dir = str(t.get("output_dir") or "").replace("\\", "/").strip("/")
+        fname = str(t.get("filename") or "").strip()
+        aspect = str(t.get("aspect") or "").strip()
+        target = "/".join(x for x in (out_dir, fname) if x) or "工作区默认目录"
+        asp_str = f" ({aspect})" if aspect else ""
+        return f"正在出图 → {target}{asp_str}"[:160]
+
+    err_code = str(t.get("error_code") or "").strip()
+    err_msg = str(t.get("error") or "").replace("\n", " ").strip()
+    if err_code == "no_image_generated":
+        if summary and not _is_gemini_image_ui_noise(summary):
+            return f"未生成有效图片 ({err_code})：{summary[:80]} · 可用 harvest 零额度补抓"[:160]
+        return f"Gemini 未生成有效图片 ({err_code}) · 可用 harvest 零额度补抓"
+    if err_msg:
+        # Strip trailing UI button noise appended after colon
+        for sep in ("：", ":"):
+            if sep in err_msg:
+                head, tail = err_msg.rsplit(sep, 1)
+                if _is_gemini_image_ui_noise(tail):
+                    err_msg = head.strip()
+                    break
+        return err_msg[:160]
+    if summary and not _is_gemini_image_ui_noise(summary):
+        return summary[:140]
+    return ""
+
+
 def build_unified_activity_feed(
     cfg: dict[str, Any],
     clients_snap: dict[str, Any] | None,
@@ -366,6 +450,9 @@ def build_unified_activity_feed(
             exec_mode = str(t.get("execution_mode", "") or "")
             if downgraded:
                 mode_tag = f"反向 · 📦 简化模式({REASON_SHORT_ZH.get(dg_reason, dg_reason)})"
+            elif exec_mode == "image_gen":
+                imgs_n = len(t.get("images") or []) if isinstance(t.get("images"), list) else 0
+                mode_tag = f"反向 · 🎨 出图优化({imgs_n}张)" if imgs_n > 0 else "反向 · 🎨 出图优化"
             elif exec_mode == "mcp_duplex":
                 mode_tag = "反向 · ⚡ 完整模式"
             else:
@@ -381,7 +468,12 @@ def build_unified_activity_feed(
 
             prompt = str(t.get("prompt", "") or "").replace("\n", " ").strip()
             summary = str(t.get("summary", "") or "").replace("\n", " ").strip()
-            detail = summary[:140] if summary else str(t.get("downgrade_message", "") or "")[:140]
+            if exec_mode == "image_gen":
+                detail = _format_image_activity_detail(t, st_raw=st_raw, summary=summary)
+                if not detail:
+                    detail = str(t.get("downgrade_message", "") or "")[:140]
+            else:
+                detail = summary[:140] if summary else str(t.get("downgrade_message", "") or "")[:140]
             evt_tags: list[str] = []
             esc_r = str(t.get("mode_escalated_reason", "") or "")
             fb_r = str(t.get("ui_mode_fallback_reason", "") or "")

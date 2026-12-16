@@ -579,8 +579,99 @@ def _is_safe_temp_delegate_root(target: Path) -> bool:
     return True
 
 
+def is_safe_output_dir(target: Path, *, app_dir: Path | None = None) -> bool:
+    """Validate an image output directory path (does NOT require target to exist yet).
+
+    Blocks drive roots, Windows/system folders, user home root, sensitive dot-dirs,
+    `.git` internals, and WinControl_MCP's own installation directory.
+    """
+    try:
+        p = target.resolve(strict=False)
+    except Exception:
+        return False
+    if p.parent == p:
+        return False
+    p_low = str(p).rstrip("\\/").lower()
+    home = Path.home().resolve()
+    if p == home:
+        return False
+    for part in p.parts:
+        if part.lower() == ".git":
+            return False
+    if app_dir is not None:
+        try:
+            app_r = app_dir.resolve()
+            if _is_under_root(p, app_r):
+                return False
+        except Exception:
+            pass
+    for env_k in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            try:
+                if _is_under_root(p, Path(val).resolve()):
+                    return False
+            except Exception:
+                pass
+    for env_k in ("APPDATA", "LOCALAPPDATA"):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            try:
+                if p == Path(val).resolve():
+                    return False
+            except Exception:
+                pass
+    sensitive_home_dirs = (
+        ".ssh", ".aws", ".gnupg", ".kube", ".docker",
+        ".gemini", ".codex", ".claude", ".trae", ".trae-cn", ".workbuddy",
+    )
+    for sname in sensitive_home_dirs:
+        if _is_under_root(p, (home / sname).resolve()):
+            return False
+    if p_low in ("c:\\users", "c:\\windows", "c:\\program files", "c:\\program files (x86)"):
+        return False
+    return True
+
+
+def _is_auto_temp_pass_enabled() -> bool:
+    """Hot-read `delegate.auto_temp_pass` from config.json (default True for ergonomic global-switch UX)."""
+    try:
+        cfg_now = _load_config()
+        dcfg = cfg_now.get("delegate")
+        if isinstance(dcfg, dict) and "auto_temp_pass" in dcfg:
+            return bool(dcfg.get("auto_temp_pass"))
+        return True
+    except Exception:
+        return True
+
+
+def _is_host_agent_global_enabled(host_agent: str) -> bool:
+    """Return True only when the caller host agent has its global Skill switch turned ON.
+
+    For known 5 global-capable hosts (antigravity/codex/claude/trae/workbuddy), requires that exact
+    host's global SKILL.md to exist. For generic `cli`/`mcp_bridge`, requires at least one global switch ON.
+    """
+    home = Path.home()
+    codex_home = Path(os.environ.get("CODEX_HOME", "").strip() or (home / ".codex"))
+    trae_home = home / ".trae-cn"
+    if not trae_home.exists() and (home / ".trae").exists():
+        trae_home = home / ".trae"
+    wb_home = home / ".workbuddy"
+    skill_map: dict[str, Path] = {
+        "antigravity": home / ".gemini" / "config" / "skills" / "wincontrol" / "SKILL.md",
+        "codex": codex_home / "skills" / "wincontrol" / "SKILL.md",
+        "claude": home / ".claude" / "skills" / "wincontrol" / "SKILL.md",
+        "trae": trae_home / "skills" / "wincontrol" / "SKILL.md",
+        "workbuddy": wb_home / "skills" / "wincontrol" / "SKILL.md",
+    }
+    ag = (host_agent or "").strip().lower()
+    if ag in skill_map:
+        return skill_map[ag].is_file()
+    return any(p.is_file() for p in skill_map.values())
+
+
 def _effective_allowed_roots() -> list[Path]:
-    """Return configured ALLOWED_ROOTS plus active worktrees and task-scoped temp-pass cwds (fast in-memory path)."""
+    """Return configured ALLOWED_ROOTS plus active worktrees and optional task-scoped temp-pass cwds (only when global switch is ON)."""
     roots = list(ALLOWED_ROOTS)
     try:
         for wp_str in TASK_BUS.get_active_worktree_paths():
@@ -589,13 +680,21 @@ def _effective_allowed_roots() -> list[Path]:
                 roots.append(wp)
     except Exception:
         pass
-    try:
-        for cwd_str in TASK_BUS.get_active_delegate_cwds():
-            cp = Path(cwd_str).resolve()
-            if _is_safe_temp_delegate_root(cp) and cp not in roots:
-                roots.append(cp)
-    except Exception:
-        pass
+    if _is_auto_temp_pass_enabled():
+        try:
+            entries = (
+                TASK_BUS.get_active_delegate_temp_pass_entries()
+                if hasattr(TASK_BUS, "get_active_delegate_temp_pass_entries")
+                else [("cli", c) for c in TASK_BUS.get_active_delegate_cwds()]
+            )
+            for host_ag, cwd_str in entries:
+                if not _is_host_agent_global_enabled(host_ag):
+                    continue
+                cp = Path(cwd_str).resolve()
+                if _is_safe_temp_delegate_root(cp) and cp not in roots:
+                    roots.append(cp)
+        except Exception:
+            pass
     return roots
 
 
@@ -5439,6 +5538,12 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                     export_patch_only=bool(body.get("export_patch_only", False)),
                     attach_files=body.get("attach_files") if isinstance(body.get("attach_files"), list) else [],
                     verify_cmd=str(body.get("verify_cmd", "") or ""),
+                    output_dir=str(body.get("output_dir", "") or ""),
+                    filename=str(body.get("filename", "") or ""),
+                    aspect=str(body.get("aspect", "") or ""),
+                    style=str(body.get("style", "") or ""),
+                    no_text=bool(body.get("no_text", False)),
+                    no_manifest=bool(body.get("no_manifest", False)),
                     worker_pid=body.get("worker_pid"),
                 )
                 resp = JSONResponse({"ok": True, "task": t})
@@ -5492,12 +5597,56 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                     next_steps=str(body.get("next_steps", "") or ""),
                     full_markdown=str(body.get("full_markdown", "") or ""),
                     error=str(body.get("error", "") or ""),
+                    error_code=str(body.get("error_code", "") or ""),
                     exit_code=body.get("exit_code"),
+                    images=body.get("images") if isinstance(body.get("images"), list) else None,
+                    manifest_path=str(body.get("manifest_path", "") or ""),
+                    image_tool_activated=body.get("image_tool_activated") if isinstance(body.get("image_tool_activated"), bool) else None,
                 )
                 if not t:
                     resp = JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)
                 else:
                     resp = JSONResponse({"ok": True, "task": t, "report": TASK_BUS.build_compact_report(t)})
+                await resp(scope, receive, send)
+                return
+            if path == "/_internal/delegate/media_guard":
+                if scope.get("method", "GET") == "POST":
+                    body = await _read_json_body()
+                    action = str(body.get("action", "state") or "state").strip().lower()
+                    if action == "reset":
+                        out = TASK_BUS.reset_media_guard()
+                    elif action == "start":
+                        TASK_BUS.record_media_start(str(body.get("account_id", "") or ""))
+                        out = {"ok": True}
+                    elif action == "success":
+                        TASK_BUS.record_media_success(str(body.get("account_id", "") or ""))
+                        out = {"ok": True}
+                    elif action == "soft_failure":
+                        out = TASK_BUS.record_media_soft_failure(
+                            str(body.get("reason", "soft_refusal") or "soft_refusal"),
+                            threshold=int(body.get("threshold", 2) or 2),
+                            breaker_sec=float(body.get("breaker_sec", 300) or 300),
+                        )
+                    else:
+                        dcfg = _load_config().get("delegate", {})
+                        out = TASK_BUS.get_media_guard_state(
+                            account_id=str(body.get("account_id", "") or ""),
+                            global_stagger_sec=float(dcfg.get("media_min_global_stagger_sec", 12) or 12),
+                            account_interval_sec=float(dcfg.get("media_min_account_interval_sec", 25) or 25),
+                        )
+                    resp = JSONResponse(out)
+                else:
+                    qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
+                    acc_q = (qs.get("account_id", [""])[0] or "").strip()
+                    dcfg = _load_config().get("delegate", {})
+                    out = TASK_BUS.get_media_guard_state(
+                        account_id=acc_q,
+                        global_stagger_sec=float(dcfg.get("media_min_global_stagger_sec", 12) or 12),
+                        account_interval_sec=float(dcfg.get("media_min_account_interval_sec", 25) or 25),
+                    )
+                    resp = JSONResponse(out)
+                await resp(scope, receive, send)
+                return
                 await resp(scope, receive, send)
                 return
             if path == "/_internal/delegate/wait" and scope.get("method", "GET") == "POST":

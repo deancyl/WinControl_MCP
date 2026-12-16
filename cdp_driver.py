@@ -17,12 +17,16 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
+import random
 import re
+import shutil
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -420,6 +424,9 @@ class CdpClient:
         self.ws = MiniWSClient(ws_url, timeout=timeout)
         self._next_id = 1
         self.events: list[dict[str, Any]] = []
+        self._mouse_x: float = 0.0
+        self._mouse_y: float = 0.0
+        self._has_mouse_pos: bool = False
 
     def send(self, method: str, params: dict[str, Any] | None = None, timeout: float = 10.0) -> dict[str, Any]:
         req_id = self._next_id
@@ -457,38 +464,82 @@ class CdpClient:
             raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
         return res.get("result", {}).get("value")
 
-    def mouse_move(self, x: float, y: float) -> None:
-        """Trusted CDP mouse move (used for submenu hover such as Thinking level)."""
-        try:
-            self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=10.0)
-        except TimeoutError:
-            time.sleep(0.15)
-            self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=10.0)
+    def mouse_move(self, x: float, y: float, *, steps: int = 1, sleep_fn: Callable[[float], None] = time.sleep) -> None:
+        """Trusted CDP mouse move with optional multi-step human-like trajectory."""
+        tx, ty = float(x), float(y)
+        n_steps = max(1, int(steps or 1))
+        if n_steps > 1 and self._has_mouse_pos:
+            sx, sy = self._mouse_x, self._mouse_y
+            for i in range(1, n_steps + 1):
+                t = i / n_steps
+                # Smoothstep easing for natural cursor acceleration/deceleration
+                ease = t * t * (3.0 - 2.0 * t)
+                cx = sx + (tx - sx) * ease
+                cy = sy + (ty - sy) * ease
+                self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy}, timeout=10.0)
+                if i < n_steps:
+                    sleep_fn(random.uniform(0.008, 0.018))
+        else:
+            try:
+                self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": tx, "y": ty}, timeout=10.0)
+            except TimeoutError:
+                sleep_fn(0.15)
+                self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": tx, "y": ty}, timeout=10.0)
+        self._mouse_x, self._mouse_y = tx, ty
+        self._has_mouse_pos = True
+
+    def human_move_and_click(
+        self,
+        x: float,
+        y: float,
+        *,
+        box: dict[str, float] | None = None,
+        steps: int | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Compliant human-paced trajectory move + natural in-box offset click (no instant 0ms teleport)."""
+        tx, ty = float(x), float(y)
+        if isinstance(box, dict) and float(box.get("width", 0) or 0) > 6 and float(box.get("height", 0) or 0) > 6:
+            bx = float(box.get("x", tx))
+            by = float(box.get("y", ty))
+            bw = float(box["width"])
+            bh = float(box["height"])
+            tx = bx + random.uniform(max(2.0, bw * 0.25), max(2.1, bw * 0.75))
+            ty = by + random.uniform(max(2.0, bh * 0.25), max(2.1, bh * 0.75))
+        else:
+            tx += random.uniform(-1.5, 1.5)
+            ty += random.uniform(-1.5, 1.5)
+        n_steps = int(steps) if steps is not None else random.randint(5, 9)
+        if not self._has_mouse_pos:
+            self._mouse_x = max(10.0, tx - random.uniform(40.0, 120.0))
+            self._mouse_y = max(10.0, ty - random.uniform(25.0, 90.0))
+            self._has_mouse_pos = True
+        self.mouse_move(tx, ty, steps=n_steps, sleep_fn=sleep_fn)
+        sleep_fn(random.uniform(0.06, 0.14))
+        self.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": tx, "y": ty, "button": "left", "clickCount": 1},
+            timeout=10.0,
+        )
+        sleep_fn(random.uniform(0.025, 0.055))
+        self.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": tx, "y": ty, "button": "left", "clickCount": 1},
+            timeout=10.0,
+        )
 
     def mouse_click(self, x: float, y: float) -> None:
-        """Trusted CDP mouse click with single non-mutating mouseMoved retry."""
-        try:
-            self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=10.0)
-        except TimeoutError:
-            time.sleep(0.15)
-            self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, timeout=10.0)
-        self.send(
-            "Input.dispatchMouseEvent",
-            {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
-            timeout=10.0,
-        )
-        self.send(
-            "Input.dispatchMouseEvent",
-            {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
-            timeout=10.0,
-        )
+        """Trusted CDP mouse click using natural trajectory pacing."""
+        self.human_move_and_click(x, y)
 
-    def press_key(self, key: str, code: str = "", windows_vk: int = 0) -> None:
+    def press_key(self, key: str, code: str = "", windows_vk: int = 0, modifiers: int = 0) -> None:
         base: dict[str, Any] = {"key": key}
         if code:
             base["code"] = code
         if windows_vk:
             base["windowsVirtualKeyCode"] = windows_vk
+        if modifiers:
+            base["modifiers"] = int(modifiers)
         down_params = {"type": "keyDown", **base}
         if key == "Enter":
             down_params["text"] = "\r"
@@ -496,14 +547,69 @@ class CdpClient:
         self.send("Input.dispatchKeyEvent", down_params, timeout=5.0)
         self.send("Input.dispatchKeyEvent", {"type": "keyUp", **base}, timeout=5.0)
 
+    def press_shift_enter(self) -> None:
+        """Insert a soft newline inside Gemini Web rich-textarea without submitting."""
+        self.press_key("Enter", "Enter", 13, modifiers=8)
+
     def insert_text(self, text: str) -> None:
         self.send("Input.insertText", {"text": text}, timeout=10.0)
+
+    def human_type_text(self, text: str, *, sleep_fn: Callable[[float], None] = time.sleep) -> None:
+        """Human-paced typing: real per-char keystrokes for ASCII, small IME-like insertText bursts (2-5 chars) for CJK/Unicode,
+        and chunked insertText with micro-pauses for >600 chars."""
+        if not text:
+            return
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if len(text) <= 600:
+            for idx, line in enumerate(lines):
+                if idx > 0:
+                    self.press_shift_enter()
+                    sleep_fn(random.uniform(0.035, 0.085))
+                pos = 0
+                n = len(line)
+                while pos < n:
+                    ch = line[pos]
+                    if ord(ch) < 128:
+                        self.send("Input.dispatchKeyEvent", {"type": "char", "text": ch}, timeout=5.0)
+                        sleep_fn(random.uniform(0.014, 0.028))
+                        pos += 1
+                    else:
+                        # Group consecutive non-ASCII (CJK/emoji) into natural 2-5 char IME bursts
+                        burst = random.randint(2, 5)
+                        end = pos
+                        while end < n and (end - pos) < burst and ord(line[end]) >= 128:
+                            end += 1
+                        self.insert_text(line[pos:end])
+                        sleep_fn(random.uniform(0.035, 0.075))
+                        pos = end
+        else:
+            for idx, line in enumerate(lines):
+                if idx > 0:
+                    self.press_shift_enter()
+                    sleep_fn(random.uniform(0.045, 0.095))
+                if not line:
+                    continue
+                step = 240
+                for off in range(0, len(line), step):
+                    self.insert_text(line[off : off + step])
+                    sleep_fn(random.uniform(0.045, 0.095))
 
     def pop_event(self, method: str) -> dict[str, Any] | None:
         for i, ev in enumerate(self.events):
             if ev.get("method") == method:
                 return self.events.pop(i)
         return None
+
+    def drain_events(self, method: str) -> list[dict[str, Any]]:
+        matched: list[dict[str, Any]] = []
+        keep: list[dict[str, Any]] = []
+        for ev in self.events:
+            if ev.get("method") == method:
+                matched.append(ev)
+            else:
+                keep.append(ev)
+        self.events = keep
+        return matched
 
     def close(self) -> None:
         self.ws.close()
@@ -598,6 +704,53 @@ DEFAULT_SELECTORS: dict[str, list[str]] = {
         ".cdk-overlay-pane [role='option']",
         ".cdk-overlay-pane mat-option",
         "mat-option",
+    ],
+    "tools_menu_button": [
+        "button[aria-label='Upload & tools']",
+        "button[aria-label*='Upload & tools' i]",
+        "button[aria-label*='上传与工具']",
+        "button[aria-label*='Tools' i]",
+        "button[aria-label*='Add file' i]",
+        "button[aria-label*='Upload' i]",
+    ],
+    "tools_menu_items": [
+        ".cdk-overlay-pane [role='menuitemcheckbox']",
+        ".cdk-overlay-pane [role='menuitem']",
+        ".cdk-overlay-pane button.mat-mdc-menu-item",
+        ".cdk-overlay-container [role='menuitemcheckbox']",
+        ".cdk-overlay-container [role='menuitem']",
+    ],
+    "upload_file_option": [
+        ".cdk-overlay-pane [role='menuitem'][aria-label*='Upload files' i]",
+        ".cdk-overlay-container [role='menuitem'][aria-label*='Upload files' i]",
+        ".cdk-overlay-pane [role='menuitem']",
+    ],
+    "generated_images": [
+        "generated-image img",
+        "single-image img",
+        "model-response img",
+        "[data-test-id='model-response'] img",
+        "immersive-panel img",
+    ],
+    "image_download_button": [
+        "button[aria-label*='Download full size' i]",
+        "button[aria-label*='下载原图']",
+        "button[aria-label*='下载完整尺寸']",
+        "button[data-test-id*='download' i]",
+        "generated-image button[aria-label*='Download' i]",
+        "single-image button[aria-label*='Download' i]",
+    ],
+    "canvas_panel": [
+        "immersive-panel",
+        "code-immersive-panel",
+        "[data-test-id='immersive-panel']",
+    ],
+    "new_chat_button": [
+        "button[aria-label*='New chat' i]",
+        "a[aria-label*='New chat' i]",
+        "button[aria-label*='新对话']",
+        "a[aria-label*='新对话']",
+        "[data-test-id='new-chat-button']",
     ],
 }
 
@@ -864,11 +1017,79 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
   const editorTextLen = editorText.length;
   const sendEnabled = Boolean(sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true");
 
-  const rateLimited =
-    lowerBody.includes("you've reached your limit") ||
-    lowerBody.includes("reached your usage limit") ||
-    lowerBody.includes("too many requests") ||
-    lowerBody.includes("已达到使用上限");
+  // Rate-limit detection: strictly exclude sidebar navigation history titles (avoid false positives from past "Usage Limit Reached" chats)
+  let mainRateText = "";
+  const mainScopes = Array.from(document.querySelectorAll("main, [role='main'], .cdk-overlay-container, mat-snack-bar-container, [role='alert']"));
+  if (mainScopes.length > 0) {{
+    for (const sc of mainScopes) {{
+      if (sc.closest("nav, bard-sidenav, mat-sidenav, [role='navigation']")) continue;
+      mainRateText += " " + ((sc.innerText || sc.textContent || "").slice(0, 6000));
+    }}
+  }} else {{
+    const clone = document.body ? document.body.cloneNode(true) : null;
+    if (clone) {{
+      clone.querySelectorAll("nav, bard-sidenav, mat-sidenav, [role='navigation']").forEach(n => n.remove());
+      mainRateText = (clone.innerText || clone.textContent || "").slice(0, 12000);
+    }}
+  }}
+  const lowerMainRate = mainRateText.toLowerCase();
+  const isNonBillingNotice =
+    lowerMainRate.includes("switched to") ||
+    lowerMainRate.includes("automatically switched");
+  const rateLimited = !isNonBillingNotice && (
+    lowerMainRate.includes("you've reached your limit") ||
+    lowerMainRate.includes("reached your usage limit") ||
+    lowerMainRate.includes("too many requests") ||
+    lowerMainRate.includes("已达到使用上限") ||
+    lowerMainRate.includes("达到生成上限")
+  );
+
+  // Generated images probe: strictly scoped to model-response & visible immersive-panel (NEVER message-content alone)
+  const generatedImages = [];
+  const seenImgSrc = new Set();
+  const modelRespNodes = Array.from(document.querySelectorAll("model-response, [data-test-id='model-response']"));
+  const imageScopes = [];
+  if (modelRespNodes.length > 0) {{
+    imageScopes.push(modelRespNodes[modelRespNodes.length - 1]);
+  }}
+  for (const cpSel of (S.canvas_panel || [])) {{
+    for (const cp of document.querySelectorAll(cpSel)) {{
+      if (isVisible(cp)) imageScopes.push(cp);
+    }}
+  }}
+  for (const sc of imageScopes) {{
+    for (const img of sc.querySelectorAll("img")) {{
+      const src = img.currentSrc || img.src || "";
+      if (!src || seenImgSrc.has(src)) continue;
+      if (img.closest("user-query, .avatar, .mavatar-container, bard-avatar, nav, bard-sidenav")) continue;
+      const nw = Number(img.naturalWidth || 0);
+      const nh = Number(img.naturalHeight || 0);
+      const inGenWrap = Boolean(img.closest("generated-image, single-image, [class*='generated-image'], [data-test-id*='generated-image']"));
+      if (!inGenWrap && (!img.complete || nw < 256 || nh < 256)) continue;
+      if (inGenWrap && (!img.complete || nw < 128 || nh < 128)) continue;
+      seenImgSrc.add(src);
+      generatedImages.push({{
+        src: src.slice(0, 2048),
+        naturalWidth: nw,
+        naturalHeight: nh,
+        complete: Boolean(img.complete),
+        inGenWrap,
+      }});
+    }}
+  }}
+  let totalGeneratedImageCount = 0;
+  for (const mr of modelRespNodes) {{
+    for (const img of mr.querySelectorAll("img")) {{
+      const src = img.currentSrc || img.src || "";
+      if (!src || img.closest("user-query, .avatar, .mavatar-container, bard-avatar")) continue;
+      const nw = Number(img.naturalWidth || 0);
+      const nh = Number(img.naturalHeight || 0);
+      const inGenWrap = Boolean(img.closest("generated-image, single-image, [class*='generated-image']"));
+      if ((inGenWrap && img.complete && nw >= 128 && nh >= 128) || (img.complete && nw >= 256 && nh >= 256)) {{
+        totalGeneratedImageCount += 1;
+      }}
+    }}
+  }}
 
   const convMatch = url.match(/\\/app\\/([a-zA-Z0-9_-]{{8,}})/);
 
@@ -895,6 +1116,9 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
     thinkingTextLen,
     taskStepCount,
     lastReply,
+    generatedImageCount: generatedImages.length,
+    totalGeneratedImageCount,
+    generatedImages,
   }};
 }})()
 """
@@ -1697,6 +1921,7 @@ def _insert_mention_and_prompt(
     selectors: dict[str, list[str]],
     mention_app: str,
     prompt: str,
+    use_human_typing: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[bool, bool, str]:
     """Two-stage insertion: select @App mention chip first, then insert prompt body.
@@ -1757,8 +1982,26 @@ def _insert_mention_and_prompt(
     if mention_clean and body.lower().startswith(f"@{mention_clean.lower()}"):
         body = body[len(mention_clean) + 1:].lstrip()
     if body:
-        cdp.insert_text(body)
-    sleep_fn(0.35)
+        if use_human_typing and hasattr(cdp, "human_type_text"):
+            cdp.human_type_text(body, sleep_fn=sleep_fn)
+        else:
+            cdp.insert_text(body)
+        # Verify text actually landed in editor (prevents silent IME/char drop -> false-positive empty submit)
+        try:
+            landed = int(
+                cdp.eval_js(
+                    "(() => { const el = document.querySelector(\"div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true'], div[role='textbox'][contenteditable='true']\"); return el ? ((el.innerText || el.textContent || '').replace(/\\u200b/g, '').trim().length) : -1; })()",
+                    await_promise=False,
+                    timeout=3.0,
+                )
+                or 0
+            )
+            if landed == 0:
+                cdp.insert_text(body)
+                sleep_fn(0.25)
+        except Exception:
+            pass
+    sleep_fn(random.uniform(0.36, 0.68) if use_human_typing else 0.35)
     # If send button stayed disabled after CDP insertText, dispatch a data-less input event (never touch innerHTML)
     try:
         pt_chk = _find_send_button_point(cdp, selectors)
@@ -1883,6 +2126,713 @@ def _submit_with_verification(
     return False, last_st
 
 
+# ---------------------------------------------------------------------------
+# v0.4.0 Image Generation Mode: Tool Activation, Upload Fix, Three-Track
+# Extraction, Shadow-Tab Harvesting & Soft-Refusal Detection
+# ---------------------------------------------------------------------------
+_SOFT_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:i\s+can'?t\s+(?:generate|create|draw|make)\s+(?:that|this|an?\s+image|images|pictures))\b", re.IGNORECASE),
+    re.compile(r"\b(?:unable\s+to\s+(?:generate|create)\s+(?:that|this|an?\s+image|images))\b", re.IGNORECASE),
+    re.compile(r"\b(?:something\s+went\s+wrong|couldn'?t\s+generate\s+(?:an?\s+image|that))\b", re.IGNORECASE),
+    re.compile(r"(?:无法生成(?:该|此|这张)?图片|不能生成(?:该|此)?图片|暂时无法为你生成图片|出了点问题|生成图片失败)"),
+)
+
+_MENU_EXCLUDED_RE = re.compile(
+    r"\b(?:personalize|settings|create\s+video|search\s+google|upload\s+files|add\s+from\s+drive|import\s+code|more\s+uploads|switch\s+model|copy|delete)\b|个性化|设置|生成视频|创建视频|上传文件|从云端硬盘",
+    re.IGNORECASE,
+)
+_IMAGE_TOOL_WHITELIST_RE = re.compile(
+    r"^(?:create\s+images?|generate\s+images?|imagen|nano\s+banana|生成图片|创建图片|图片生成)$|\bcreate\s+images?\b|生成图片|创建图片",
+    re.IGNORECASE,
+)
+_MORE_TOOLS_RE = re.compile(r"\bmore\s+tools\b|更多工具", re.IGNORECASE)
+_UPLOAD_FILES_RE = re.compile(r"\bupload\s+files?\b|上传文件", re.IGNORECASE)
+
+
+def is_soft_refusal_reply(text: str) -> bool:
+    """Detect common Gemini Web soft-refusal or transient generation failure texts."""
+    s = (text or "").strip()
+    if not s or len(s) > 1200:
+        return False
+    return any(p.search(s) for p in _SOFT_REFUSAL_PATTERNS)
+
+
+def _parse_aspect_ratio(aspect: str) -> float | None:
+    s = (aspect or "").strip()
+    if not s:
+        return None
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*[:/xX]\s*(\d+(?:\.\d+)?)$", s)
+    if not m:
+        return None
+    w, h = float(m.group(1)), float(m.group(2))
+    if w <= 0 or h <= 0:
+        return None
+    return w / h
+
+
+def _allocate_unique_image_path(out_dir: Path, stem: str, ext: str) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clean_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (stem or "image").strip()).strip(". ") or "image"
+    clean_ext = ext if ext.startswith(".") else f".{ext}"
+    clean_ext = clean_ext.lower()
+    if clean_ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        clean_ext = ".png"
+    cand = out_dir / f"{clean_stem}{clean_ext}"
+    if not cand.exists():
+        return cand
+    for idx in range(2, 1000):
+        cand = out_dir / f"{clean_stem}_{idx:02d}{clean_ext}"
+        if not cand.exists():
+            return cand
+    return out_dir / f"{clean_stem}_{int(time.time())}{clean_ext}"
+
+
+def _validate_and_save_image_bytes(
+    raw_bytes: bytes,
+    *,
+    output_dir: Path,
+    filename_stem: str,
+    cwd: Path | None = None,
+    expected_aspect: str = "",
+    source: str = "unknown",
+) -> dict[str, Any] | None:
+    """Validate image magic/dimensions via Pillow and atomically persist to output_dir."""
+    if not raw_bytes or len(raw_bytes) < 512:
+        return None
+    try:
+        from PIL import Image  # type: ignore[import-untyped]
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            im.load()
+            width, height = im.size
+            fmt = (im.format or "PNG").upper()
+    except Exception:
+        return None
+
+    if width < 64 or height < 64:
+        return None
+
+    ext_map = {"PNG": ".png", "JPEG": ".jpg", "WEBP": ".webp"}
+    mime_map = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
+    ext = ext_map.get(fmt, ".png")
+    mime = mime_map.get(fmt, "image/png")
+
+    dest = _allocate_unique_image_path(output_dir, filename_stem, ext)
+    tmp_path = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_bytes(raw_bytes)
+        os.replace(tmp_path, dest)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+
+    exp_ratio = _parse_aspect_ratio(expected_aspect)
+    aspect_match: bool | None = None
+    if exp_ratio is not None and height > 0:
+        actual_ratio = width / height
+        aspect_match = abs(actual_ratio - exp_ratio) / exp_ratio <= 0.14
+
+    rel_path = ""
+    if cwd is not None:
+        try:
+            rel_path = str(dest.resolve().relative_to(cwd.resolve())).replace("\\", "/")
+        except Exception:
+            rel_path = ""
+
+    meta: dict[str, Any] = {
+        "path": str(dest.resolve()),
+        "rel_path": rel_path,
+        "file_uri": dest.resolve().as_uri(),
+        "width": int(width),
+        "height": int(height),
+        "bytes": int(len(raw_bytes)),
+        "mime": mime,
+        "source": source,
+    }
+    if aspect_match is not None:
+        meta["aspect_match"] = aspect_match
+    return meta
+
+
+def _find_visible_element_point(cdp: Any, selectors_list: list[str]) -> dict[str, float] | None:
+    q_json = json.dumps(selectors_list, ensure_ascii=False)
+    return cdp.eval_js(
+        f"""(() => {{
+          const list = {q_json};
+          for (const q of list) {{
+            for (const el of document.querySelectorAll(q)) {{
+              const r = el.getBoundingClientRect();
+              if (r.width <= 4 || r.height <= 4) continue;
+              const cs = getComputedStyle(el);
+              if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") continue;
+              return {{x: r.left + r.width / 2, y: r.top + r.height / 2, boxX: r.left, boxY: r.top, width: r.width, height: r.height}};
+            }}
+          }}
+          return null;
+        }})()""",
+        await_promise=False,
+        timeout=5.0,
+    )
+
+
+def _list_overlay_menu_items(cdp: Any, selectors: dict[str, list[str]]) -> list[dict[str, Any]]:
+    item_sels = selectors.get("tools_menu_items") or DEFAULT_SELECTORS["tools_menu_items"]
+    q_json = json.dumps(item_sels, ensure_ascii=False)
+    items = cdp.eval_js(
+        f"""(() => {{
+          const list = {q_json};
+          const out = [];
+          const seen = new Set();
+          for (const q of list) {{
+            for (const el of document.querySelectorAll(q)) {{
+              if (seen.has(el)) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width <= 4 || r.height <= 4) continue;
+              const cs = getComputedStyle(el);
+              if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") continue;
+              seen.add(el);
+              out.push({{
+                text: ((el.innerText || el.textContent || "").trim().replace(/\\s+/g, " ")).slice(0, 120),
+                aria: (el.getAttribute("aria-label") || "").slice(0, 120),
+                role: el.getAttribute("role") || "",
+                checked: el.getAttribute("aria-checked") === "true" || el.getAttribute("aria-pressed") === "true",
+                disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
+                x: r.left + r.width / 2,
+                y: r.top + r.height / 2,
+                boxX: r.left,
+                boxY: r.top,
+                width: r.width,
+                height: r.height
+              }});
+            }}
+          }}
+          return out;
+        }})()""",
+        await_promise=False,
+        timeout=5.0,
+    )
+    return list(items or [])
+
+
+def _activate_image_tool_on_page(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bool, str]:
+    """Activate Gemini Web's native 'Create image' tool via Upload & tools menu with strict whitelist (never clicks Personalize)."""
+    # 1. Check if an active Create image chip is already visible in input area
+    already = bool(
+        cdp.eval_js(
+            """(() => {
+              const scope = document.querySelector("input-area-v2, rich-textarea, form, main") || document.body;
+              if (!scope) return false;
+              for (const el of scope.querySelectorAll("button, [role='button'], mat-chip, [class*='chip']")) {
+                const r = el.getBoundingClientRect();
+                if (r.width <= 4 || r.height <= 4) continue;
+                const txt = ((el.innerText || el.getAttribute("aria-label") || "").trim());
+                if (/^(?:create\\s+images?|imagen|生成图片|创建图片)(?:\\s*[×x])?$/i.test(txt)) {
+                  const pressed = el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-checked") === "true";
+                  const removable = /remove|deselect|关闭|移除/i.test(el.getAttribute("aria-label") || "") || Boolean(el.querySelector("mat-icon, [aria-label*='remove' i]"));
+                  if (pressed || removable) return true;
+                }
+              }
+              return false;
+            })()""",
+            await_promise=False,
+            timeout=5.0,
+        )
+    )
+    if already:
+        return True, "already_active"
+
+    tools_sels = selectors.get("tools_menu_button") or DEFAULT_SELECTORS["tools_menu_button"]
+    btn_pt = _find_visible_element_point(cdp, tools_sels)
+    if not btn_pt:
+        return False, "tools_button_not_found"
+
+    def _click_pt(pt: dict[str, Any]) -> None:
+        if hasattr(cdp, "human_move_and_click"):
+            cdp.human_move_and_click(
+                float(pt["x"]),
+                float(pt["y"]),
+                box={"x": pt.get("boxX", pt["x"]), "y": pt.get("boxY", pt["y"]), "width": pt.get("width", 0), "height": pt.get("height", 0)},
+                sleep_fn=sleep_fn,
+            )
+        else:
+            cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+
+    _click_pt(btn_pt)
+    sleep_fn(0.45)
+
+    for attempt in range(2):
+        items = _list_overlay_menu_items(cdp, selectors)
+        # Whitelist match Create image & strictly exclude Personalize/Settings/Create video/etc.
+        for it in items:
+            if it.get("disabled"):
+                continue
+            combined = f"{it.get('text', '')} {it.get('aria', '')}".strip()
+            if not combined or _MENU_EXCLUDED_RE.search(combined):
+                continue
+            if _IMAGE_TOOL_WHITELIST_RE.search(combined):
+                if it.get("checked"):
+                    try:
+                        cdp.press_key("Escape", "Escape", 27)
+                    except Exception:
+                        pass
+                    return True, "already_checked"
+                _click_pt(it)
+                sleep_fn(0.45)
+                return True, f"activated:{it.get('text') or it.get('aria')}"
+
+        if attempt == 0:
+            more_item = next(
+                (it for it in items if not it.get("disabled") and _MORE_TOOLS_RE.search(f"{it.get('text', '')} {it.get('aria', '')}")),
+                None,
+            )
+            if more_item:
+                _click_pt(more_item)
+                sleep_fn(0.45)
+                continue
+        break
+
+    try:
+        cdp.press_key("Escape", "Escape", 27)
+    except Exception:
+        pass
+    return False, "create_image_item_not_found"
+
+
+def _attach_files_to_page(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    attach_files: list[Path],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Attach local files/reference images via direct input[type=file] or two-step Upload & tools -> Upload files,
+    then verify preview readiness strictly inside the input area (never fooled by user avatar <img>)."""
+    if not attach_files:
+        return True
+    file_paths = [str(p.resolve()) for p in attach_files]
+    expected_img_count = sum(1 for p in attach_files if p.suffix.lower() in IMAGE_EXTS)
+    attached = False
+
+    try:
+        doc = cdp.send("DOM.getDocument", {"depth": -1}, timeout=8.0)
+        root_id = doc.get("root", {}).get("nodeId", 0)
+        q = cdp.send("DOM.querySelector", {"nodeId": root_id, "selector": "input[type='file']"}, timeout=5.0)
+        node_id = q.get("nodeId", 0)
+    except Exception:
+        node_id = 0
+
+    if node_id:
+        cdp.send("DOM.setFileInputFiles", {"nodeId": node_id, "files": file_paths}, timeout=10.0)
+        attached = True
+    else:
+        cdp.send("Page.setInterceptFileChooserDialog", {"enabled": True}, timeout=5.0)
+        try:
+            tools_sels = selectors.get("tools_menu_button") or DEFAULT_SELECTORS["tools_menu_button"]
+            upload_pt = _find_visible_element_point(cdp, tools_sels)
+            if upload_pt:
+                cdp.mouse_click(float(upload_pt["x"]), float(upload_pt["y"]))
+                sleep_fn(0.45)
+                # Check if FileChooser opened immediately (older single-step button)
+                ev = cdp.pop_event("Page.fileChooserOpened")
+                if not ev:
+                    # Two-step menu: click "Upload files" item
+                    items = _list_overlay_menu_items(cdp, selectors)
+                    up_item = next(
+                        (
+                            it for it in items
+                            if not it.get("disabled")
+                            and _UPLOAD_FILES_RE.search(f"{it.get('text', '')} {it.get('aria', '')}")
+                        ),
+                        None,
+                    )
+                    if up_item:
+                        cdp.mouse_click(float(up_item["x"]), float(up_item["y"]))
+                        ev_deadline = time.time() + 5.0
+                        while time.time() < ev_deadline:
+                            ev = cdp.pop_event("Page.fileChooserOpened")
+                            if ev:
+                                break
+                            sleep_fn(0.2)
+                if ev:
+                    backend_id = ev.get("params", {}).get("backendNodeId")
+                    if backend_id:
+                        cdp.send("DOM.setFileInputFiles", {"backendNodeId": backend_id, "files": file_paths}, timeout=10.0)
+                        attached = True
+        finally:
+            try:
+                cdp.send("Page.setInterceptFileChooserDialog", {"enabled": False}, timeout=5.0)
+            except Exception:
+                pass
+
+    # Scoped attachment preview wait (strictly inside input area; ignores user avatar imgs)
+    att_deadline = time.time() + 25.0
+    while time.time() < att_deadline:
+        ok_att = cdp.eval_js(
+            f"""(() => {{
+              const inputScope = document.querySelector("input-area-v2, .input-area-container, form") || document.body;
+              const loading = inputScope.querySelector(".upload-spinner, mat-progress-bar, [aria-busy='true']");
+              if (loading) return false;
+              const expImgs = {expected_img_count};
+              if (expImgs > 0) {{
+                const previewImgs = Array.from(inputScope.querySelectorAll(
+                  "uploader-file-preview img, .file-preview img, [data-test-id*='attachment'] img, [class*='preview'] img, img[src^='data:image'], img[src^='blob:']"
+                )).filter(i => !i.closest("nav, bard-sidenav, .avatar, [class*='avatar'], [class*='profile']") && i.complete && i.naturalWidth > 0);
+                return previewImgs.length >= expImgs;
+              }}
+              const chips = inputScope.querySelectorAll("uploader-file-preview, .file-preview, [data-test-id*='attachment'], [aria-label*='Remove' i]");
+              return chips.length > 0 || true;
+            }})()""",
+            await_promise=False,
+            timeout=5.0,
+        )
+        if ok_att:
+            break
+        sleep_fn(0.4)
+    return attached
+
+
+def _collect_network_image_requests(cdp: Any, tracked: list[dict[str, str]]) -> None:
+    """Drain Network.responseReceived events and record generated-image requestIds for Track-3 fallback."""
+    if not hasattr(cdp, "drain_events"):
+        return
+    for ev in cdp.drain_events("Network.responseReceived"):
+        params = ev.get("params") or {}
+        resp = params.get("response") or {}
+        url = str(resp.get("url") or "")
+        mime = str(resp.get("mimeType") or "").lower()
+        rid = str(params.get("requestId") or "")
+        if not rid or not url:
+            continue
+        if mime.startswith("image/") or "googleusercontent.com" in url or url.startswith("blob:"):
+            tracked.append({"requestId": rid, "url": url, "mime": mime})
+    if len(tracked) > 120:
+        del tracked[:-120]
+
+
+def _extract_generated_images_three_track(
+    cdp: Any,
+    *,
+    selectors: dict[str, list[str]],
+    generated_images: list[dict[str, Any]],
+    output_dir: Path,
+    filename_stem: str,
+    cwd: Path | None = None,
+    expected_aspect: str = "",
+    prefer_full_size: bool = True,
+    network_requests: list[dict[str, str]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[dict[str, Any]]:
+    """Compliant pure-CDP three-track image extraction:
+    Track 1: Browser.setDownloadBehavior + hover & click 'Download full size' (lossless original)
+    Track 2: In-page fetch(url, {credentials:'include'}) -> Base64 (blob:/data:/CORS-allowed)
+    Track 3: CDP Network.getResponseBody(requestId) (CORS-immune, zero Cookie decryption)
+    """
+    saved: list[dict[str, Any]] = []
+    if not generated_images:
+        return saved
+
+    net_reqs = list(network_requests or [])
+    _collect_network_image_requests(cdp, net_reqs)
+    dl_sels = selectors.get("image_download_button") or DEFAULT_SELECTORS["image_download_button"]
+    dl_sels_json = json.dumps(dl_sels, ensure_ascii=False)
+
+    for idx, img_info in enumerate(generated_images):
+        src = str(img_info.get("src") or "").strip()
+        if not src:
+            continue
+        stem = filename_stem if len(generated_images) == 1 else f"{filename_stem}_{idx + 1:02d}"
+        raw_bytes: bytes | None = None
+        track_used = ""
+
+        # Track 1: Browser.setDownloadBehavior + Download full size button
+        if prefer_full_size:
+            tmp_dl_dir = Path(tempfile.mkdtemp(prefix="wc_imgdl_"))
+            try:
+                cdp.send(
+                    "Browser.setDownloadBehavior",
+                    {"behavior": "allowAndName", "downloadPath": str(tmp_dl_dir), "eventsEnabled": True},
+                    timeout=5.0,
+                )
+                # Scroll target image into view, hover to reveal overlay controls, then locate full-size download button
+                src_json = json.dumps(src)
+                hover_pt = cdp.eval_js(
+                    f"""(() => {{
+                      const targetSrc = {src_json};
+                      const imgs = Array.from(document.querySelectorAll("model-response img, [data-test-id='model-response'] img, generated-image img, single-image img, immersive-panel img"));
+                      const img = imgs.find(i => (i.currentSrc || i.src || "") === targetSrc) || imgs[imgs.length - 1];
+                      if (!img) return null;
+                      img.scrollIntoView({{block: "center", inline: "center"}});
+                      const r = img.getBoundingClientRect();
+                      return {{x: r.left + r.width / 2, y: r.top + r.height / 2}};
+                    }})()""",
+                    await_promise=False,
+                    timeout=5.0,
+                )
+                if isinstance(hover_pt, dict) and "x" in hover_pt:
+                    cdp.mouse_move(float(hover_pt["x"]), float(hover_pt["y"]), steps=4, sleep_fn=sleep_fn)
+                    sleep_fn(0.35)
+
+                dl_pt = cdp.eval_js(
+                    f"""(() => {{
+                      const targetSrc = {src_json};
+                      const dlSels = {dl_sels_json};
+                      const imgs = Array.from(document.querySelectorAll("model-response img, [data-test-id='model-response'] img, generated-image img, single-image img, immersive-panel img"));
+                      const img = imgs.find(i => (i.currentSrc || i.src || "") === targetSrc) || imgs[imgs.length - 1];
+                      const scope = (img && (img.closest("generated-image, single-image, model-response, [data-test-id='model-response'], immersive-panel"))) || document;
+                      for (const q of dlSels) {{
+                        for (const b of scope.querySelectorAll(q)) {{
+                          if (b.closest("code-block, pre")) continue;
+                          const lbl = ((b.getAttribute("aria-label") || b.innerText || "").toLowerCase());
+                          if (lbl.includes("download code") || lbl.includes("下载代码")) continue;
+                          const r = b.getBoundingClientRect();
+                          if (r.width <= 4 || r.height <= 4) continue;
+                          const cs = getComputedStyle(b);
+                          if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") continue;
+                          return {{x: r.left + r.width / 2, y: r.top + r.height / 2}};
+                        }}
+                      }}
+                      return null;
+                    }})()""",
+                    await_promise=False,
+                    timeout=5.0,
+                )
+                if isinstance(dl_pt, dict) and "x" in dl_pt:
+                    cdp.mouse_click(float(dl_pt["x"]), float(dl_pt["y"]))
+                    dl_deadline = time.time() + 20.0
+                    while time.time() < dl_deadline:
+                        # Check Browser.downloadProgress or completed file in tmp_dl_dir
+                        if hasattr(cdp, "drain_events"):
+                            for ev in cdp.drain_events("Browser.downloadProgress"):
+                                st_ev = str((ev.get("params") or {}).get("state") or "")
+                                if st_ev == "completed":
+                                    break
+                        files = [
+                            f for f in tmp_dl_dir.iterdir()
+                            if f.is_file() and not f.name.endswith(".crdownload") and not f.name.endswith(".tmp") and f.stat().st_size > 512
+                        ]
+                        if files:
+                            raw_bytes = files[0].read_bytes()
+                            track_used = "download_full_size"
+                            break
+                        sleep_fn(0.3)
+            except Exception:
+                raw_bytes = None
+            finally:
+                try:
+                    cdp.send("Browser.setDownloadBehavior", {"behavior": "default"}, timeout=3.0)
+                except Exception:
+                    pass
+                shutil.rmtree(tmp_dl_dir, ignore_errors=True)
+
+        # Track 2: In-page offscreen <canvas> lossless readback at full naturalWidth x naturalHeight
+        # (Immune to Gemini Web calling URL.revokeObjectURL() right after <img> finishes decoding!)
+        if not raw_bytes:
+            try:
+                src_json = json.dumps(src)
+                b64_canvas = cdp.eval_js(
+                    f"""(() => {{
+                      try {{
+                        const targetSrc = {src_json};
+                        const imgs = Array.from(document.querySelectorAll("model-response img, [data-test-id='model-response'] img, generated-image img, single-image img, immersive-panel img"));
+                        const img = imgs.find(i => (i.currentSrc || i.src || "") === targetSrc) || imgs[imgs.length - 1];
+                        if (!img || !img.complete || img.naturalWidth < 64 || img.naturalHeight < 64) return null;
+                        const cv = document.createElement("canvas");
+                        cv.width = img.naturalWidth;
+                        cv.height = img.naturalHeight;
+                        const ctx = cv.getContext("2d");
+                        if (!ctx) return null;
+                        ctx.drawImage(img, 0, 0);
+                        const dataUrl = cv.toDataURL("image/png");
+                        const idx = dataUrl.indexOf(",");
+                        return idx > 0 ? dataUrl.slice(idx + 1) : null;
+                      }} catch (e) {{
+                        return null;
+                      }}
+                    }})()""",
+                    await_promise=False,
+                    timeout=15.0,
+                )
+                if isinstance(b64_canvas, str) and len(b64_canvas) > 100:
+                    raw_bytes = base64.b64decode(b64_canvas)
+                    track_used = "canvas_lossless"
+            except Exception:
+                raw_bytes = None
+
+        # Track 3: In-page fetch(src, {credentials: 'include'}) -> Base64
+        if not raw_bytes:
+            try:
+                if src.startswith("data:image/"):
+                    _, b64_part = src.split(",", 1)
+                    raw_bytes = base64.b64decode(b64_part)
+                    track_used = "data_uri"
+                else:
+                    src_json = json.dumps(src)
+                    b64_res = cdp.eval_js(
+                        f"""(async () => {{
+                          try {{
+                            const resp = await fetch({src_json}, {{ credentials: "include" }});
+                            if (!resp.ok) return null;
+                            const blob = await resp.blob();
+                            const buf = await blob.arrayBuffer();
+                            const bytes = new Uint8Array(buf);
+                            let bin = "";
+                            const chunk = 0x8000;
+                            for (let i = 0; i < bytes.length; i += chunk) {{
+                              bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                            }}
+                            return btoa(bin);
+                          }} catch (e) {{
+                            return null;
+                          }}
+                        }})()""",
+                        await_promise=True,
+                        timeout=15.0,
+                    )
+                    if isinstance(b64_res, str) and len(b64_res) > 100:
+                        raw_bytes = base64.b64decode(b64_res)
+                        track_used = "page_fetch"
+            except Exception:
+                raw_bytes = None
+
+        # Track 3: CDP Network.getResponseBody (CORS-immune, compliant, zero Cookie decryption)
+        if not raw_bytes:
+            _collect_network_image_requests(cdp, net_reqs)
+            matched_rid = ""
+            # Exact URL match first, then prefix/host match from latest to oldest
+            for rec in reversed(net_reqs):
+                if rec.get("url") == src:
+                    matched_rid = rec["requestId"]
+                    break
+            if not matched_rid:
+                src_base = src.split("=", 1)[0]
+                for rec in reversed(net_reqs):
+                    if src_base and rec.get("url", "").startswith(src_base):
+                        matched_rid = rec["requestId"]
+                        break
+            if matched_rid:
+                try:
+                    body_res = cdp.send("Network.getResponseBody", {"requestId": matched_rid}, timeout=12.0)
+                    body_str = str(body_res.get("body") or "")
+                    if body_str:
+                        raw_bytes = base64.b64decode(body_str) if body_res.get("base64Encoded") else body_str.encode("latin-1", errors="ignore")
+                        track_used = "cdp_network_body"
+                except Exception:
+                    raw_bytes = None
+
+        if raw_bytes:
+            meta = _validate_and_save_image_bytes(
+                raw_bytes,
+                output_dir=output_dir,
+                filename_stem=stem,
+                cwd=cwd,
+                expected_aspect=expected_aspect,
+                source=track_used or "unknown",
+            )
+            if meta:
+                saved.append(meta)
+
+    return saved
+
+
+def _probe_shadow_tab_for_images(
+    *,
+    cdp_port: int,
+    conversation_url: str,
+    selectors: dict[str, list[str]],
+    output_dir: Path,
+    filename_stem: str,
+    cwd: Path | None = None,
+    expected_aspect: str = "",
+    prefer_full_size: bool = True,
+    cdp_factory: Callable[[str], Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any] | None:
+    """When main SPA tab stalls during image generation, open a lightweight Shadow Tab to harvest completed images."""
+    if not conversation_url or not extract_conversation_id(conversation_url):
+        return None
+    if cdp_port <= 0 and cdp_factory is None:
+        return None
+
+    target_id = ""
+    ws_url = ""
+    if cdp_factory is not None:
+        ws_url = conversation_url
+    else:
+        try:
+            q_url = urllib.parse.quote(conversation_url, safe=":/?&=%")
+            req = urllib.request.Request(f"http://127.0.0.1:{cdp_port}/json/new?{q_url}", method="PUT")
+            try:
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    tab = json.loads(resp.read().decode("utf-8"))
+            except Exception:
+                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/new?{q_url}", timeout=8) as resp:
+                    tab = json.loads(resp.read().decode("utf-8"))
+            target_id = str(tab.get("id") or "")
+            ws_url = str(tab.get("webSocketDebuggerUrl") or "")
+        except Exception:
+            return None
+
+    if not ws_url:
+        return None
+
+    probe_js = _build_probe_js(selectors)
+    shadow_cdp = cdp_factory(ws_url) if cdp_factory is not None else CdpClient(ws_url, timeout=10.0)
+    net_reqs: list[dict[str, str]] = []
+    try:
+        shadow_cdp.send("Page.enable", timeout=5.0)
+        shadow_cdp.send("Runtime.enable", timeout=5.0)
+        try:
+            shadow_cdp.send("Network.enable", timeout=5.0)
+        except Exception:
+            pass
+        deadline = time.time() + 18.0
+        while time.time() < deadline:
+            st = shadow_cdp.eval_js(probe_js, await_promise=False, timeout=6.0) or {}
+            _collect_network_image_requests(shadow_cdp, net_reqs)
+            imgs = list(st.get("generatedImages") or [])
+            if imgs and not st.get("isGenerating"):
+                saved = _extract_generated_images_three_track(
+                    shadow_cdp,
+                    selectors=selectors,
+                    generated_images=imgs,
+                    output_dir=output_dir,
+                    filename_stem=filename_stem,
+                    cwd=cwd,
+                    expected_aspect=expected_aspect,
+                    prefer_full_size=prefer_full_size,
+                    network_requests=net_reqs,
+                    sleep_fn=sleep_fn,
+                )
+                if saved:
+                    return {
+                        "images": saved,
+                        "reply": sanitize_gemini_dom_text(str(st.get("lastReply") or "")),
+                        "conversation_url": str(st.get("url") or conversation_url),
+                        "via_shadow_tab": True,
+                    }
+            sleep_fn(1.0)
+        return None
+    except Exception:
+        return None
+    finally:
+        try:
+            shadow_cdp.close()
+        except Exception:
+            pass
+        if target_id and cdp_port > 0:
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/close/{target_id}", timeout=4)
+            except Exception:
+                pass
+
+
 def run_gemini_web_turn(
     *,
     ws_url: str,
@@ -1909,17 +2859,33 @@ def run_gemini_web_turn(
     task_id: str = "",
     resume_existing: bool = False,
     expected_conversation_id: str = "",
+    media_mode: bool = False,
+    output_dir: Path | None = None,
+    filename_stem: str = "",
+    cwd: Path | None = None,
+    expected_aspect: str = "",
+    prefer_full_size: bool = True,
+    shadow_probe_after_sec: float = 60.0,
+    cdp_port: int = 0,
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Execute one resilient Gemini Web turn via CDP (UI mode, model & thinking level, two-stage mention, Task/stall-aware Watchdog)."""
+    """Execute one resilient Gemini Web turn via CDP (UI mode, model & thinking level, two-stage mention, Task/stall/image-aware Watchdog)."""
     selectors = load_selectors()
     probe_js = _build_probe_js(selectors)
     cdp = cdp_factory(ws_url) if cdp_factory is not None else CdpClient(ws_url, timeout=10.0)
     reported_conv_url = ""
+    network_image_requests: list[dict[str, str]] = []
+    image_tool_activated = False
+    image_tool_detail = ""
     try:
         cdp.send("Page.enable", timeout=5.0)
         cdp.send("Runtime.enable", timeout=5.0)
+        if media_mode:
+            try:
+                cdp.send("Network.enable", timeout=5.0)
+            except Exception:
+                pass
         try:
             cdp.send("Page.bringToFront", timeout=5.0)
         except Exception:
@@ -2083,66 +3049,37 @@ def run_gemini_web_turn(
             except Exception:
                 pass
 
-        # 3. Native file/image attachments via CDP DOM.setFileInputFiles
-        if attach_files:
-            file_paths = [str(p.resolve()) for p in attach_files]
-            has_image = any(p.suffix.lower() in IMAGE_EXTS for p in attach_files)
-            doc = cdp.send("DOM.getDocument", {"depth": -1}, timeout=8.0)
-            root_id = doc.get("root", {}).get("nodeId", 0)
-            q = cdp.send("DOM.querySelector", {"nodeId": root_id, "selector": "input[type='file']"}, timeout=5.0)
-            node_id = q.get("nodeId", 0)
-            if node_id:
-                cdp.send("DOM.setFileInputFiles", {"nodeId": node_id, "files": file_paths}, timeout=10.0)
-            else:
-                cdp.send("Page.setInterceptFileChooserDialog", {"enabled": True}, timeout=5.0)
-                upload_pt = cdp.eval_js(
-                    "(() => { const b = document.querySelector(\"button[aria-label*='Upload'], button[aria-label*='上传'], button[aria-label*='Add file']\"); if (!b) return null; const r = b.getBoundingClientRect(); return {x: r.left+r.width/2, y: r.top+r.height/2}; })()",
-                    await_promise=False,
-                    timeout=5.0,
+        # 2b. Activate native 'Create image' tool when media_mode=True (Chat mode only, strict whitelist)
+        if media_mode and not resume_existing:
+            try:
+                image_tool_activated, image_tool_detail = _activate_image_tool_on_page(
+                    cdp, selectors, sleep_fn=sleep_fn
                 )
-                if upload_pt:
-                    cdp.mouse_click(float(upload_pt["x"]), float(upload_pt["y"]))
-                    ev_deadline = time.time() + 5.0
-                    while time.time() < ev_deadline:
-                        ev = cdp.pop_event("Page.fileChooserOpened")
-                        if ev:
-                            backend_id = ev.get("params", {}).get("backendNodeId")
-                            if backend_id:
-                                cdp.send("DOM.setFileInputFiles", {"backendNodeId": backend_id, "files": file_paths}, timeout=10.0)
-                            break
-                        sleep_fn(0.2)
-                cdp.send("Page.setInterceptFileChooserDialog", {"enabled": False}, timeout=5.0)
+            except Exception as exc:
+                image_tool_activated, image_tool_detail = False, f"activate_err:{exc}"
 
-            att_deadline = time.time() + 25.0
-            while time.time() < att_deadline:
-                ok_img = cdp.eval_js(
-                    f"""(() => {{
-                      const loading = document.querySelector(".upload-spinner, mat-progress-bar, [aria-busy='true']");
-                      if (loading) return false;
-                      if ({'true' if has_image else 'false'}) {{
-                        const imgs = Array.from(document.querySelectorAll("img"));
-                        return imgs.some(i => i.complete && i.naturalWidth > 0);
-                      }}
-                      return true;
-                    }})()""",
-                    await_promise=False,
-                    timeout=5.0,
-                )
-                if ok_img:
-                    break
-                sleep_fn(0.4)
+        # 3. Native file/image attachments via CDP (direct input or Upload & tools -> Upload files + scoped preview wait)
+        if attach_files:
+            _attach_files_to_page(cdp, selectors, attach_files, sleep_fn=sleep_fn)
 
         # 4. Two-stage @Mention chip insertion + 4-way verified submission with 3 retries
         baseline_count = int(probe.get("responseCount", 0) or 0)
         baseline_users = int(probe.get("userCount", 0) or 0)
+        baseline_img_total = int(probe.get("totalGeneratedImageCount", 0) or 0)
+        baseline_img_srcs = {
+            str(x.get("src") or "")
+            for x in (probe.get("generatedImages") or [])
+            if isinstance(x, dict) and x.get("src")
+        }
         baseline_reply = sanitize_gemini_dom_text(str(probe.get("lastReply", "") or "")) if resume_existing else ""
         had_conv_id = bool(probe.get("conversationId") or extract_conversation_id(str(probe.get("url", ""))))
 
         ok_ins, chip_confirmed, ins_err = _insert_mention_and_prompt(
             cdp,
             selectors=selectors,
-            mention_app=mention_app,
+            mention_app="" if media_mode else mention_app,
             prompt=prompt,
+            use_human_typing=media_mode,
             sleep_fn=sleep_fn,
         )
         if not ok_ins:
@@ -2197,10 +3134,13 @@ def run_gemini_web_turn(
             if on_conversation_url:
                 on_conversation_url(reported_conv_url)
 
-        # 5. Three-source, Task- & Stall-Aware Watchdog (DOM + Task steps + MCP gateway progress)
+        # 5. Three-source, Task- & Stall- & Image-Aware Watchdog
         start_ts = time.time()
         deadline = start_ts + max(15.0, float(timeout_sec))
         effective_idle = max(20.0, float(idle_timeout_sec))
+        last_shadow_probe_at = 0.0
+        img_stable_ticks = 0
+        last_img_sig = ""
         human_wait_started: float | None = None
         last_hb = start_ts
         last_progress_at = start_ts
@@ -2367,19 +3307,31 @@ def run_gemini_web_turn(
             task_steps = int(st.get("taskStepCount", 0) or 0)
             has_copy_btn = bool(st.get("hasCopyBtn"))
             is_gen = bool(st.get("isGenerating"))
-            dom_sig = (len(raw_reply_str), think_len, task_steps, resp_cnt, is_gen)
+            if media_mode:
+                _collect_network_image_requests(cdp, network_image_requests)
+            raw_gen_imgs = list(st.get("generatedImages") or [])
+            new_gen_imgs = [
+                im for im in raw_gen_imgs
+                if isinstance(im, dict)
+                and str(im.get("src") or "")
+                and (not resume_existing or str(im.get("src") or "") not in baseline_img_srcs)
+            ]
+            total_img_cnt = int(st.get("totalGeneratedImageCount", 0) or 0)
+            new_img_count = len(new_gen_imgs) if new_gen_imgs else max(0, total_img_cnt - baseline_img_total)
+            dom_sig = (len(raw_reply_str), think_len, task_steps, resp_cnt, is_gen, new_img_count)
             if dom_sig != last_dom_sig:
                 last_dom_sig = dom_sig
                 last_progress_at = now
 
             # Guard for Gemini Web Chat + 4 Neon backend <pending-response> stall (tokensave Strategy A):
-            # If a brand-new Chat turn has 0 response containers, no /app/<id>, and no MCP start for >=90s,
+            # If a brand-new Chat turn has 0 response containers, no /app/<id>, no MCP start, and no generated images for >=90s,
             # click Stop and return chat_pending_stall early for clean cold-reset escalation.
             if (
                 resolved_ui_mode == "chat"
                 and not had_conv_id
                 and not reported_conv_url
                 and resp_cnt <= baseline_count
+                and new_img_count == 0
                 and not last_gw_sig[2]
                 and chat_pending_stall_sec > 0
                 and (now - start_ts) >= float(chat_pending_stall_sec)
@@ -2453,8 +3405,117 @@ def run_gemini_web_turn(
                 and _is_task_transitional_reply(raw_reply_str, has_copy_btn, task_steps)
             )
 
-            # Check HTML-safe nonce sentinel
-            if cur_reply and not is_task_transitional and not is_stale_baseline and not is_foreign_session:
+            # Media mode (image_gen) completion path: allow zero-text image-only replies & fail-closed on text-only refusal
+            if media_mode and not is_foreign_session:
+                if new_gen_imgs and not is_gen:
+                    cur_img_sig = "|".join(
+                        f"{im.get('src', '')}:{im.get('naturalWidth', 0)}x{im.get('naturalHeight', 0)}"
+                        for im in new_gen_imgs
+                    )
+                    if cur_img_sig == last_img_sig:
+                        img_stable_ticks += 1
+                    else:
+                        last_img_sig = cur_img_sig
+                        img_stable_ticks = 1
+                    if img_stable_ticks >= 2:
+                        eff_out_dir = output_dir or (cwd / "outputs" / "wincontrol_images" if cwd else Path(tempfile.gettempdir()) / "wincontrol_images")
+                        stem = filename_stem or (task_id or f"img_{int(time.time())}")
+                        saved_imgs = _extract_generated_images_three_track(
+                            cdp,
+                            selectors=selectors,
+                            generated_images=new_gen_imgs,
+                            output_dir=eff_out_dir,
+                            filename_stem=stem,
+                            cwd=cwd,
+                            expected_aspect=expected_aspect,
+                            prefer_full_size=prefer_full_size,
+                            network_requests=network_image_requests,
+                            sleep_fn=sleep_fn,
+                        )
+                        if saved_imgs:
+                            return {
+                                "status": "completed",
+                                "exit_code": 0,
+                                "reply": cur_reply or f"已生成 {len(saved_imgs)} 张图片",
+                                "raw_reply": cur_reply,
+                                "images": saved_imgs,
+                                "image_tool_activated": image_tool_activated,
+                                "image_tool_detail": image_tool_detail,
+                                "resolved_model": resolved_model,
+                                "resolved_ui_mode": resolved_ui_mode,
+                                "resolved_thinking_level": resolved_thinking_level,
+                                "ui_mode_fallback_reason": ui_mode_fallback_reason,
+                                "conversation_url": reported_conv_url,
+                            }
+                elif has_new_reply and not is_gen and cur_reply and not is_stale_baseline:
+                    # Text-only response without any generated image -> stabilize then fail-closed
+                    if cur_reply == last_reply:
+                        stable_ticks += 1
+                        if stable_ticks >= 4:
+                            soft_refusal = is_soft_refusal_reply(cur_reply)
+                            return {
+                                "status": "failed",
+                                "exit_code": 1,
+                                "error_code": "no_image_generated",
+                                "soft_refusal": soft_refusal,
+                                "error": f"Gemini 未生成有效图片（仅返回文本回复）：{cur_reply[:260]}",
+                                "reply": cur_reply,
+                                "raw_reply": cur_reply,
+                                "images": [],
+                                "image_tool_activated": image_tool_activated,
+                                "image_tool_detail": image_tool_detail,
+                                "resolved_model": resolved_model,
+                                "resolved_ui_mode": resolved_ui_mode,
+                                "resolved_thinking_level": resolved_thinking_level,
+                                "ui_mode_fallback_reason": ui_mode_fallback_reason,
+                                "conversation_url": reported_conv_url,
+                            }
+                    else:
+                        last_reply = cur_reply
+                        stable_ticks = 0
+
+                # Shadow Tab rescue if main SPA tab stalls during image generation
+                if (
+                    shadow_probe_after_sec > 0
+                    and reported_conv_url
+                    and new_img_count == 0
+                    and (now - start_ts) >= float(shadow_probe_after_sec)
+                    and (now - last_shadow_probe_at) >= 35.0
+                ):
+                    last_shadow_probe_at = now
+                    eff_out_dir = output_dir or (cwd / "outputs" / "wincontrol_images" if cwd else Path(tempfile.gettempdir()) / "wincontrol_images")
+                    stem = filename_stem or (task_id or f"img_{int(time.time())}")
+                    shadow_res = _probe_shadow_tab_for_images(
+                        cdp_port=cdp_port,
+                        conversation_url=reported_conv_url,
+                        selectors=selectors,
+                        output_dir=eff_out_dir,
+                        filename_stem=stem,
+                        cwd=cwd,
+                        expected_aspect=expected_aspect,
+                        prefer_full_size=prefer_full_size,
+                        cdp_factory=cdp_factory,
+                        sleep_fn=sleep_fn,
+                    )
+                    if shadow_res and shadow_res.get("images"):
+                        return {
+                            "status": "completed",
+                            "exit_code": 0,
+                            "reply": shadow_res.get("reply") or f"已通过 Shadow Tab 跨页收割 {len(shadow_res['images'])} 张图片",
+                            "raw_reply": shadow_res.get("reply") or "",
+                            "images": shadow_res["images"],
+                            "via_shadow_tab": True,
+                            "image_tool_activated": image_tool_activated,
+                            "image_tool_detail": image_tool_detail,
+                            "resolved_model": resolved_model,
+                            "resolved_ui_mode": resolved_ui_mode,
+                            "resolved_thinking_level": resolved_thinking_level,
+                            "ui_mode_fallback_reason": ui_mode_fallback_reason,
+                            "conversation_url": shadow_res.get("conversation_url") or reported_conv_url,
+                        }
+
+            # Check HTML-safe nonce sentinel (non-media mode)
+            if not media_mode and cur_reply and not is_task_transitional and not is_stale_baseline and not is_foreign_session:
                 extracted = extract_nonce_result(cur_reply, nonce)
                 if extracted is not None and not is_gen:
                     return {
@@ -2469,7 +3530,7 @@ def run_gemini_web_turn(
                         "conversation_url": reported_conv_url,
                     }
 
-            if has_new_reply and not is_gen and cur_reply and not is_task_transitional and not is_stale_baseline:
+            if not media_mode and has_new_reply and not is_gen and cur_reply and not is_task_transitional and not is_stale_baseline:
                 if cur_reply == last_reply:
                     stable_ticks += 1
                     needed_ticks = 2 if (resolved_ui_mode == "task" and has_copy_btn) else (6 if resolved_ui_mode == "task" else 4)
@@ -2554,24 +3615,40 @@ def harvest_gemini_conversation(
     ws_url: str,
     nonce: str = "",
     wait_finish_sec: float = 60.0,
+    media_mode: bool = False,
+    output_dir: Path | None = None,
+    filename_stem: str = "",
+    cwd: Path | None = None,
+    expected_aspect: str = "",
+    prefer_full_size: bool = True,
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Zero-quota harvest: read the latest reply from an existing Gemini conversation tab without sending a new prompt."""
+    """Zero-quota harvest: read the latest reply (and generated images in media_mode) from an existing Gemini conversation tab."""
     selectors = load_selectors()
     probe_js = _build_probe_js(selectors)
     cdp = cdp_factory(ws_url) if cdp_factory is not None else CdpClient(ws_url, timeout=10.0)
+    net_reqs: list[dict[str, str]] = []
     try:
         cdp.send("Page.enable", timeout=5.0)
         cdp.send("Runtime.enable", timeout=5.0)
+        if media_mode:
+            try:
+                cdp.send("Network.enable", timeout=5.0)
+            except Exception:
+                pass
 
         deadline = time.time() + max(5.0, float(wait_finish_sec))
         last_reply = ""
         stable_ticks = 0
+        img_stable_ticks = 0
+        last_img_sig = ""
         final_url = ""
         while time.time() < deadline:
             st = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or {}
             final_url = str(st.get("url", "") or final_url)
+            if media_mode:
+                _collect_network_image_requests(cdp, net_reqs)
             if st.get("needsLogin") or st.get("hasCaptcha"):
                 return {
                     "ok": False,
@@ -2582,7 +3659,41 @@ def harvest_gemini_conversation(
                 }
             cur_reply = sanitize_gemini_dom_text(str(st.get("lastReply", "") or ""))
             is_gen = bool(st.get("isGenerating"))
-            if cur_reply and not is_gen:
+            if media_mode:
+                gen_imgs = [im for im in (st.get("generatedImages") or []) if isinstance(im, dict) and im.get("src")]
+                if gen_imgs and not is_gen:
+                    sig = "|".join(f"{im.get('src', '')}:{im.get('naturalWidth', 0)}x{im.get('naturalHeight', 0)}" for im in gen_imgs)
+                    if sig == last_img_sig:
+                        img_stable_ticks += 1
+                    else:
+                        last_img_sig = sig
+                        img_stable_ticks = 1
+                    if img_stable_ticks >= 2:
+                        eff_out_dir = output_dir or (cwd / "outputs" / "wincontrol_images" if cwd else Path(tempfile.gettempdir()) / "wincontrol_images")
+                        stem = filename_stem or f"harvest_{int(time.time())}"
+                        saved_imgs = _extract_generated_images_three_track(
+                            cdp,
+                            selectors=selectors,
+                            generated_images=gen_imgs,
+                            output_dir=eff_out_dir,
+                            filename_stem=stem,
+                            cwd=cwd,
+                            expected_aspect=expected_aspect,
+                            prefer_full_size=prefer_full_size,
+                            network_requests=net_reqs,
+                            sleep_fn=sleep_fn,
+                        )
+                        if saved_imgs:
+                            return {
+                                "ok": True,
+                                "status": "completed",
+                                "exit_code": 0,
+                                "reply": cur_reply or f"已拾取 {len(saved_imgs)} 张图片",
+                                "raw_reply": cur_reply,
+                                "images": saved_imgs,
+                                "conversation_url": final_url,
+                            }
+            elif cur_reply and not is_gen:
                 if cur_reply == last_reply:
                     stable_ticks += 1
                     if stable_ticks >= 2:
@@ -2600,7 +3711,7 @@ def harvest_gemini_conversation(
                     stable_ticks = 0
             sleep_fn(1.0)
 
-        if last_reply:
+        if not media_mode and last_reply:
             extracted = extract_nonce_result(last_reply, nonce) if nonce else None
             return {
                 "ok": True,
@@ -2614,7 +3725,8 @@ def harvest_gemini_conversation(
             "ok": False,
             "status": "failed",
             "exit_code": 1,
-            "error": "未在目标会话页读到有效助手回复（可能页面尚未加载完或未产生回复）。",
+            "error_code": "no_image_generated" if media_mode else "",
+            "error": "未在目标会话页读到有效生成图片（可能页面尚未加载完或未产生图片）。" if media_mode else "未在目标会话页读到有效助手回复（可能页面尚未加载完或未产生回复）。",
             "conversation_url": final_url,
         }
     finally:

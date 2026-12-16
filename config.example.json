@@ -37,11 +37,17 @@
   "max_output_chars": 8000,
   "delegate": {
     "enabled": false,
+    "auto_temp_pass": true,
     "redaction_enabled": true,
     "redaction_allow_paths": [],
     "human_grace_sec": 120,
     "chrome_path": "",
     "default_session_preset": "balanced",
+    "image_output_dir": "",
+    "image_prefer_full_size": true,
+    "image_timeout_sec": 180,
+    "media_min_global_stagger_sec": 12,
+    "media_min_account_interval_sec": 25,
     "default_model_candidates": [
       "Neon",
       "Hydrogen",

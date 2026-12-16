@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.11 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.4.3 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -587,7 +587,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.3.11")
+        self.root.title("WinControl MCP 控制台 v0.4.3")
         self.root.geometry("980x730")
         self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
@@ -703,7 +703,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.3.11 · Gemini 控本机 + 省额委派 + Skills 管理",
+            text="统一双工桌面引擎 v0.4.3 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + Skills 管理",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
             anchor="w",
@@ -979,11 +979,33 @@ class WinControlDesktopApp:
         self.ent_cf.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=True))
         ctk.CTkButton(scroll, text="显隐", width=96, fg_color="#334155", command=self._toggle_cf).grid(row=3, column=2, padx=(4, 10), pady=6)
 
-        # Allowed roots visual list + Browse button (restart)
+        # Allowed roots visual list + Browse button (restart) + v0.4.1 Auto Temp-Pass Toggle (hot)
         ctk.CTkLabel(scroll, text="白名单工作区目录").grid(row=4, column=0, padx=10, pady=6, sticky="nw")
-        self.txt_roots = ctk.CTkTextbox(scroll, height=74)
-        self.txt_roots.grid(row=4, column=1, padx=6, pady=6, sticky="ew")
+        roots_col = ctk.CTkFrame(scroll, fg_color="transparent")
+        roots_col.grid(row=4, column=1, padx=6, pady=6, sticky="ew")
+        roots_col.grid_columnconfigure(0, weight=1)
+        self.txt_roots = ctk.CTkTextbox(roots_col, height=74)
+        self.txt_roots.grid(row=0, column=0, sticky="ew")
         self.txt_roots.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=True))
+
+        temp_pass_card = ctk.CTkFrame(roots_col, corner_radius=6, fg_color="#111827", border_width=1, border_color="#1e293b")
+        temp_pass_card.grid(row=1, column=0, pady=(6, 0), sticky="ew")
+        self.var_auto_temp_pass = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            temp_pass_card,
+            text="自动临时放行当前项目目录（仅已开「全局」的客户端生效 · 热生效）",
+            variable=self.var_auto_temp_pass,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda: self._mark_dirty(restart=False),
+        ).pack(anchor="w", padx=10, pady=(7, 2))
+        ctk.CTkLabel(
+            temp_pass_card,
+            text="开启后：仅当对应 AI 工具在「账号与接入」已点开「全局」开关时，在任意代码目录用 /wincontrol（或 Codex $wincontrol）会自动临时放行当前项目，任务结束立刻收回（系统盘和 .ssh / .codex 等敏感目录永远拦截）。未开全局或关闭此项时：严格只允许访问上方白名单目录。",
+            font=ctk.CTkFont(size=11),
+            text_color="#94a3b8",
+            wraplength=540,
+            justify="left",
+        ).pack(anchor="w", padx=10, pady=(0, 7))
         root_btns = ctk.CTkFrame(scroll, fg_color="transparent")
         root_btns.grid(row=4, column=2, padx=(4, 10), pady=6, sticky="n")
         ctk.CTkButton(root_btns, text="+ 浏览添加", width=96, command=self._browse_add_root).pack(pady=(0, 4))
@@ -1090,11 +1112,38 @@ class WinControlDesktopApp:
         self.ent_model_cands.grid(row=1, column=1, columnspan=2, padx=(0, 10), pady=4, sticky="ew")
         self.ent_model_cands.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
 
-        ctk.CTkLabel(del_box, text="浏览器路径", font=ctk.CTkFont(size=11)).grid(row=2, column=0, padx=(10, 6), pady=(4, 8), sticky="w")
+        ctk.CTkLabel(del_box, text="浏览器路径", font=ctk.CTkFont(size=11)).grid(row=2, column=0, padx=(10, 6), pady=(4, 4), sticky="w")
         self.ent_chrome_path = ctk.CTkEntry(del_box, placeholder_text="留空自动探测 Chrome / Edge 可执行文件")
-        self.ent_chrome_path.grid(row=2, column=1, padx=(0, 6), pady=(4, 8), sticky="ew")
+        self.ent_chrome_path.grid(row=2, column=1, padx=(0, 6), pady=(4, 4), sticky="ew")
         self.ent_chrome_path.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
-        ctk.CTkButton(del_box, text="浏览...", width=72, fg_color="#334155", command=self._browse_chrome_path).grid(row=2, column=2, padx=(0, 10), pady=(4, 8))
+        ctk.CTkButton(del_box, text="浏览...", width=72, fg_color="#334155", command=self._browse_chrome_path).grid(row=2, column=2, padx=(0, 10), pady=(4, 4))
+
+        # v0.4.0 Image Generation & Media Pacing Settings (Settings Parity, hot-applied)
+        ctk.CTkLabel(del_box, text="默认出图目录", font=ctk.CTkFont(size=11)).grid(row=3, column=0, padx=(10, 6), pady=4, sticky="w")
+        self.ent_img_out_dir = ctk.CTkEntry(del_box, placeholder_text="留空则直落盘到当前工程 outputs/wincontrol_images/")
+        self.ent_img_out_dir.grid(row=3, column=1, columnspan=2, padx=(0, 10), pady=4, sticky="ew")
+        self.ent_img_out_dir.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+
+        img_r4 = ctk.CTkFrame(del_box, fg_color="transparent")
+        img_r4.grid(row=4, column=0, columnspan=3, padx=8, pady=(2, 8), sticky="ew")
+        self.var_img_full = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            img_r4,
+            text="优先下载无损原图",
+            variable=self.var_img_full,
+            command=lambda: self._mark_dirty(restart=False),
+        ).pack(side="left", padx=(0, 10))
+        ctk.CTkLabel(img_r4, text="出图超时(s):", font=ctk.CTkFont(size=11)).pack(side="left", padx=(2, 3))
+        self.ent_img_timeout = ctk.CTkEntry(img_r4, width=54)
+        self.ent_img_timeout.pack(side="left", padx=(0, 8))
+        self.ent_img_timeout.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+        ctk.CTkLabel(img_r4, text="全局/单号间隔(s):", font=ctk.CTkFont(size=11)).pack(side="left", padx=(2, 3))
+        self.ent_media_stagger = ctk.CTkEntry(img_r4, width=44)
+        self.ent_media_stagger.pack(side="left", padx=(0, 4))
+        self.ent_media_stagger.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+        self.ent_media_acc_interval = ctk.CTkEntry(img_r4, width=44)
+        self.ent_media_acc_interval.pack(side="left")
+        self.ent_media_acc_interval.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
 
         # Quick Data & Maintenance Shortcuts (v0.3.5 ~ v0.3.8)
         ctk.CTkLabel(scroll, text="数据与维护快捷入口").grid(row=9, column=0, padx=10, pady=6, sticky="w")
@@ -1273,6 +1322,7 @@ class WinControlDesktopApp:
         _set_entry_preserve_placeholder(self.ent_vis_key, str(cfg.get("vision_api_key", "") or "").strip())
 
         dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+        self.var_auto_temp_pass.set(bool(dcfg.get("auto_temp_pass", True)))
         self.var_redaction.set(bool(dcfg.get("redaction_enabled", True)))
         self.ent_human_grace.delete(0, "end")
         self.ent_human_grace.insert(0, str(int(dcfg.get("human_grace_sec", 120) or 120)))
@@ -1281,6 +1331,14 @@ class WinControlDesktopApp:
         cands = dcfg.get("default_model_candidates") or ["Neon", "Hydrogen", "Auto"]
         _set_entry_preserve_placeholder(self.ent_model_cands, ", ".join(str(x) for x in cands if str(x).strip()))
         _set_entry_preserve_placeholder(self.ent_chrome_path, str(dcfg.get("chrome_path", "") or "").strip())
+        _set_entry_preserve_placeholder(self.ent_img_out_dir, str(dcfg.get("image_output_dir", "") or "").strip())
+        self.var_img_full.set(bool(dcfg.get("image_prefer_full_size", True)))
+        self.ent_img_timeout.delete(0, "end")
+        self.ent_img_timeout.insert(0, str(int(dcfg.get("image_timeout_sec", 180) or 180)))
+        self.ent_media_stagger.delete(0, "end")
+        self.ent_media_stagger.insert(0, str(int(dcfg.get("media_min_global_stagger_sec", 12) or 12)))
+        self.ent_media_acc_interval.delete(0, "end")
+        self.ent_media_acc_interval.insert(0, str(int(dcfg.get("media_min_account_interval_sec", 25) or 25)))
 
         self.var_approval.set(bool(cfg.get("interactive_approval", True)))
         prof = _get_profile(cfg)
@@ -1323,6 +1381,7 @@ class WinControlDesktopApp:
         except ValueError:
             pass
         dcfg = cfg.setdefault("delegate", {})
+        dcfg["auto_temp_pass"] = bool(self.var_auto_temp_pass.get())
         dcfg["redaction_enabled"] = bool(self.var_redaction.get())
         try:
             dcfg["human_grace_sec"] = max(30, min(int(self.ent_human_grace.get().strip()), 600))
@@ -1336,6 +1395,24 @@ class WinControlDesktopApp:
             dcfg["chrome_path"] = chrome_p
         else:
             dcfg.pop("chrome_path", None)
+        img_out = self.ent_img_out_dir.get().strip()
+        if img_out:
+            dcfg["image_output_dir"] = img_out
+        else:
+            dcfg.pop("image_output_dir", None)
+        dcfg["image_prefer_full_size"] = bool(self.var_img_full.get())
+        try:
+            dcfg["image_timeout_sec"] = max(45, min(int(self.ent_img_timeout.get().strip()), 600))
+        except ValueError:
+            pass
+        try:
+            dcfg["media_min_global_stagger_sec"] = max(0, min(int(self.ent_media_stagger.get().strip()), 120))
+        except ValueError:
+            pass
+        try:
+            dcfg["media_min_account_interval_sec"] = max(0, min(int(self.ent_media_acc_interval.get().strip()), 300))
+        except ValueError:
+            pass
 
         _write_cfg(cfg)
         self._load_cfg_to_ui()

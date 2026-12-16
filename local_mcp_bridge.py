@@ -54,6 +54,9 @@ def wincontrol_delegate_start(
     forbid_write: list[str] | None = None,
     attach: list[str] | None = None,
     verify: str = "",
+    output_dir: str = "",
+    filename: str = "",
+    aspect: str = "",
 ) -> str:
     """Start a delegated Gemini Web task in detached mode (returns task_id immediately without risking MCP timeout)."""
     cmd = ["delegate", "--detach", "--format", "json", "--host-agent", "mcp_bridge", "--task", task, "--mode", mode, "--account", account]
@@ -71,6 +74,12 @@ def wincontrol_delegate_start(
         cmd.extend(["--attach", f])
     if verify:
         cmd.extend(["--verify", verify])
+    if output_dir:
+        cmd.extend(["--output-dir", output_dir])
+    if filename:
+        cmd.extend(["--filename", filename])
+    if aspect:
+        cmd.extend(["--aspect", aspect])
     return _run_cli(cmd, timeout=20)
 
 

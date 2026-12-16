@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.3.11 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
+"""WinControl_MCP v0.4.3 — Universal Host-Agent Delegate CLI & Unified Skill Installer.
 
 Gives Antigravity, Codex, Claude Code, TRAE, WorkBuddy, Cursor, and any terminal/scripted agent a
 0-token-wait delegation workflow powered by Gemini Web (Mode 2A: Live MCP Duplex,
@@ -23,10 +23,10 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.3.11"
+APP_VERSION = "0.4.3"
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
-SKILL_VERSION = "0.3.11"
+SKILL_VERSION = "0.4.3"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 
 SESSION_PRESETS: dict[str, dict[str, Any]] = {
@@ -87,6 +87,14 @@ def get_account_mode_cooldowns(cooldowns: dict[str, Any] | None, acc_id: str) ->
     return g_rem, c_rem, t_rem
 
 
+def get_account_image_cooldown(cooldowns: dict[str, Any] | None, acc_id: str) -> int:
+    """Return remaining cooldown seconds for the isolated `image` channel (never pollutes chat/task)."""
+    cd = cooldowns if isinstance(cooldowns, dict) else {}
+    g_rem = int((cd.get(f"account:{acc_id}") or {}).get("remaining_sec", 0) or 0)
+    i_rem = int((cd.get(f"account:{acc_id}:image") or {}).get("remaining_sec", 0) or 0)
+    return max(g_rem, i_rem)
+
+
 def resolve_web_session_strategy(
     cfg: dict[str, Any],
     acc: dict[str, Any] | None,
@@ -123,6 +131,26 @@ def resolve_web_session_strategy(
         eff_thinking = raw_think
     else:
         eff_thinking = str(pdef["default_thinking_level"])
+
+    if exec_mode == "image_gen":
+        img_cd = get_account_image_cooldown(cooldowns, acc_id)
+        default_img_wait = float(dcfg.get("image_timeout_sec", 180) or 180)
+        max_wait_sec = float(explicit_max_wait) if (explicit_max_wait is not None and float(explicit_max_wait) > 0) else default_img_wait
+        idle_timeout_sec = float(explicit_idle_timeout) if (explicit_idle_timeout is not None and float(explicit_idle_timeout) > 0) else max(90.0, min(150.0, default_img_wait * 0.75))
+        return {
+            "preset": "image_gen",
+            "ui_mode": "chat",
+            "thinking_level": "",
+            "fallback_chat_thinking_level": "",
+            "allow_task_escalation": False,
+            "allow_chat_fallback": False,
+            "ui_mode_fallback_reason": "",
+            "max_wait_sec": max_wait_sec,
+            "idle_timeout_sec": idle_timeout_sec,
+            "chat_cooldown_sec": 0,
+            "task_cooldown_sec": 0,
+            "image_cooldown_sec": img_cd,
+        }
 
     if eff_ui_req == "auto":
         has_attach = bool(task.get("attach_files"))
@@ -174,6 +202,7 @@ def _run_turn_with_self_heal(
     set_cooldown_fn: Callable[[str, int, str], None],
     notice_fn: Callable[[str], None] | None = None,
     is_resume: bool = False,
+    cooldown_channel: str = "",
     can_retry_send_not_submitted_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Execute one Gemini Web turn with bounded (max 1) Strategy-A self-healing escalation & per-mode cooldowns."""
@@ -239,11 +268,12 @@ def _run_turn_with_self_heal(
             turn["mode_escalated_reason"] = escalated_reason
             return turn
 
-    # 1. Rate-limit handling: per-(account, mode) cooldown + optional single fallback Task -> Chat
+    # 1. Rate-limit handling: per-(account, mode/channel) cooldown + optional single fallback Task -> Chat
     if turn.get("status") == "rate_limited":
         retry_after = int(turn.get("retry_after_sec", 300) or 300)
-        set_cooldown_fn(f"account:{acc_id}:{actual_mode}", retry_after, "rate_limited")
-        if actual_mode == "task" and allow_chat_fb and chat_cd == 0:
+        cd_channel = (cooldown_channel or actual_mode or "chat").strip().lower()
+        set_cooldown_fn(f"account:{acc_id}:{cd_channel}", retry_after, "rate_limited")
+        if cd_channel != "image" and actual_mode == "task" and allow_chat_fb and chat_cd == 0:
             escalated_reason = "task_rate_limited_fallback_to_chat"
             _emit(f"Task 模式触发限流，已冷却 Task 通道 {retry_after}s，冷开新页回退 Chat · 4 Neon ({fallback_chat_thinking})。")
             cold_tab = open_tab_fn(True)
@@ -261,8 +291,8 @@ def _run_turn_with_self_heal(
         turn["mode_escalated_reason"] = escalated_reason
         return turn
 
-    # 2. Chat 90s <pending-response> stall -> cold-reset escalation (max 1)
-    if actual_mode == "chat" and turn.get("error_code") == "chat_pending_stall":
+    # 2. Chat 90s <pending-response> stall -> cold-reset escalation (max 1; never escalate image_gen to Task)
+    if cooldown_channel != "image" and actual_mode == "chat" and turn.get("error_code") == "chat_pending_stall":
         if allow_task_esc and task_cd == 0:
             escalated_reason = "chat_pending_stall_to_task"
             _emit("Chat · 4 Neon 疑似服务端挂起（90s 无首字），冷开新页单次自愈升级至 Task · 4 Neon。")
@@ -293,9 +323,10 @@ def _run_turn_with_self_heal(
         turn["mode_escalated_reason"] = escalated_reason
         return turn
 
-    # 3. Sporadic Chat short refusal (<600 chars, non-external-closed) -> single Task escalation
+    # 3. Sporadic Chat short refusal (<600 chars, non-external-closed) -> single Task escalation (disabled for image_gen)
     if (
-        actual_mode == "chat"
+        cooldown_channel != "image"
+        and actual_mode == "chat"
         and turn.get("status") == "completed"
         and not turn.get("external_closed")
         and allow_task_esc
@@ -338,6 +369,7 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 import bundle_fallback
 import cdp_driver
 import checkpoints
+import media_store
 import redaction
 import task_bus
 import worktree_iso
@@ -434,6 +466,11 @@ class GatewayClient:
         ok, res = self._req("POST", "/_internal/delegate/cooldown", {}, timeout=5.0)
         return res.get("cooldowns", {}) if ok and isinstance(res, dict) else {}
 
+    def media_guard(self, action: str = "state", **kwargs: Any) -> tuple[bool, dict[str, Any]]:
+        payload = {"action": action, **kwargs}
+        ok, res = self._req("POST", "/_internal/delegate/media_guard", payload, timeout=5.0)
+        return ok, res if isinstance(res, dict) else {}
+
     def ensure_chrome(self, account_id: str, *, visible: bool = False, open_url: str = "") -> tuple[bool, Any]:
         return self._req(
             "POST",
@@ -528,6 +565,19 @@ def select_account_and_mode(
         eff_cd_rem = min(c_rem, t_rem) if g_rem == 0 else g_rem
         readiness = cdp_driver.probe_account_readiness(a, tunnel_online=tunnel_online, public_url=public_url)
         evaluated.append((a, readiness, eff_cd_rem))
+
+    # 0. Image generation mode: independent of Cloudflare tunnel & DevMode; uses isolated `image` cooldown
+    if requested_mode == "image":
+        img_eval = []
+        for a in pool:
+            acc_id = str(a.get("id", "default"))
+            img_cd = get_account_image_cooldown(cooldowns, acc_id)
+            img_eval.append((a, img_cd))
+        avail = [x for x in img_eval if x[1] == 0]
+        if avail:
+            return avail[0][0], "image_gen", "", ""
+        min_cd = min(x[1] for x in img_eval)
+        return None, "rate_limited", "rate_limited", f"所有可用账号的生图通道均在冷却中，请约 {min_cd} 秒后重试。"
 
     # 1. If user explicitly requested bundle mode
     if requested_mode == "bundle":
@@ -648,11 +698,13 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         authuser = acc.get("authuser")
         bmode = str(acc.get("browser_mode", "managed_profile") or "managed_profile")
 
-        # Validate user attachments (allow active project cwd under temp pass too)
+        # Validate user attachments (allow active project cwd under temp pass only when enabled AND global switch is ON)
+        auto_temp_pass = bool(dcfg.get("auto_temp_pass", True))
+        host_ag_worker = str(task.get("host_agent") or "cli").strip().lower()
         eff_attach_roots = list(allowed_roots)
         if wt_info:
             eff_attach_roots.append(effective_cwd)
-        elif is_safe_temp_delegate_root(effective_cwd):
+        elif auto_temp_pass and is_global_skill_installed(host_ag_worker) and is_safe_temp_delegate_root(effective_cwd):
             eff_attach_roots.append(effective_cwd)
         validated_attaches = cdp_driver.validate_attach_files(
             list(task.get("attach_files") or []),
@@ -708,8 +760,54 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         start_tag, end_tag = cdp_driver.result_delimiters(nonce)
         model_cands = list(task.get("model_candidates") or dcfg.get("default_model_candidates") or ["Neon", "Hydrogen", "Auto"])
         mention_app = ""
+        image_out_dir: Path | None = None
+        image_filename_stem = ""
+        image_aspect = str(task.get("aspect", "") or "").strip()
+        image_style = str(task.get("style", "") or "").strip()
+        image_no_text = bool(task.get("no_text", False))
+        image_prefer_full = bool(dcfg.get("image_prefer_full_size", True))
 
-        if exec_mode == "mcp_duplex":
+        if exec_mode == "image_gen":
+            # Resolve & validate output_dir (defaults to config image_output_dir or <cwd>/outputs/wincontrol_images)
+            raw_out = str(task.get("output_dir") or dcfg.get("image_output_dir") or "").strip()
+            if raw_out:
+                cand_out = Path(raw_out)
+                if not cand_out.is_absolute():
+                    cand_out = effective_cwd / cand_out
+            else:
+                cand_out = effective_cwd / "outputs" / "wincontrol_images"
+            image_out_dir = cand_out.resolve(strict=False)
+            if not is_safe_output_dir(image_out_dir, app_dir=BASE_DIR):
+                raise RuntimeError(f"非法的出图保存目录（安全拦截）：{image_out_dir}；请指定工程内的合法子目录。")
+            image_filename_stem = str(task.get("filename") or "").strip() or task_id
+            # MediaPacingGuard: check circuit breaker & enforce serial stagger before launching browser turn
+            ok_mg, mg_state = gw.media_guard("state", account_id=acc_id)
+            if ok_mg and isinstance(mg_state, dict):
+                if mg_state.get("circuit_open"):
+                    rem_cb = int(mg_state.get("circuit_remaining_sec", 60) or 60)
+                    cb_reason = str(mg_state.get("circuit_reason", "consecutive_soft_refusal") or "")
+                    gw.report_done({
+                        "task_id": task_id,
+                        "status": "rate_limited",
+                        "error_code": "media_circuit_open",
+                        "error": f"生图保护熔断器已开启（剩余 {rem_cb}s，原因：{cb_reason}）。请稍候或执行 `wincontrol guard-reset` 手动复位。",
+                        "next_steps": "可先运行 `wincontrol guard-reset` 或切换备用账号重试。",
+                        "exit_code": 15,
+                    })
+                    return 15
+                wait_s = float(mg_state.get("wait_sec", 0) or 0)
+                if wait_s > 0.2:
+                    _stderr_progress(f"media_pacing task={task_id} waiting={round(wait_s, 1)}s account={acc_id}")
+                    time.sleep(wait_s)
+            gw.media_guard("start", account_id=acc_id)
+            web_prompt = _build_image_generation_prompt(
+                str(task.get("prompt", "") or ""),
+                aspect=image_aspect,
+                style=image_style,
+                no_text=image_no_text,
+            )
+            all_attaches = validated_attaches
+        elif exec_mode == "mcp_duplex":
             mention_app = str(acc.get("app_mention", "WinControl") or "WinControl").lstrip("@")
             web_prompt = (
                 f"请调用 `win_get_pending_task(task_id=\"{task_id}\")` 获取完整委派任务指令与工作区约束，"
@@ -798,6 +896,20 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         def _on_conversation_url(conv_url: str) -> None:
             if conv_url:
                 gw.update_task({"task_id": task_id, "conversation_url": conv_url})
+                if exec_mode == "image_gen":
+                    try:
+                        media_store.MediaReceiptStore(RUNTIME_DIR).record_pending(
+                            task_id=task_id,
+                            account_id=acc_id,
+                            conversation_url=conv_url,
+                            cwd=str(effective_cwd),
+                            output_dir=str(image_out_dir or ""),
+                            filename=image_filename_stem,
+                            aspect=image_aspect,
+                            prompt=str(task.get("prompt", "") or ""),
+                        )
+                    except Exception:
+                        pass
 
         def _poll_gateway_progress() -> tuple[float, int, bool]:
             started = False
@@ -886,6 +998,13 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                 task_id=task_id,
                 resume_existing=is_resume_turn,
                 expected_conversation_id=resume_exp_cid,
+                media_mode=(exec_mode == "image_gen"),
+                output_dir=image_out_dir,
+                filename_stem=image_filename_stem,
+                cwd=effective_cwd,
+                expected_aspect=image_aspect,
+                prefer_full_size=image_prefer_full,
+                cdp_port=port,
             )
 
         def _emit_notice(msg: str) -> None:
@@ -901,6 +1020,7 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             set_cooldown_fn=lambda k, sec, r: gw.set_cooldown(k, sec, r),
             notice_fn=_emit_notice,
             is_resume=is_resume_turn,
+            cooldown_channel="image" if exec_mode == "image_gen" else "",
             can_retry_send_not_submitted_fn=_can_retry_send_not_submitted,
         )
 
@@ -936,7 +1056,19 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                     wt_info = None
                 except Exception:
                     pass
-            gw.report_done({"task_id": task_id, "status": "rate_limited", "error": turn.get("error", ""), "exit_code": 15})
+            relay_hint = ""
+            if exec_mode == "image_gen":
+                other_accs = [str(a.get("id", "")) for a in get_accounts(cfg) if str(a.get("id", "")) and str(a.get("id", "")) != acc_id]
+                if other_accs:
+                    att_hint = f' --attach "{all_attaches[0]}"' if all_attaches else ""
+                    relay_hint = f'可切换备用账号接力：`wincontrol image --account {other_accs[0]} --cwd "{effective_cwd}"{att_hint} --task "..."`'
+            gw.report_done({
+                "task_id": task_id,
+                "status": "rate_limited",
+                "error": turn.get("error", ""),
+                "next_steps": relay_hint,
+                "exit_code": 15,
+            })
             return 15
 
         if turn.get("status") == "needs_human":
@@ -945,7 +1077,77 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             return 4
 
         if turn.get("status") != "completed":
+            if exec_mode == "image_gen" and turn.get("soft_refusal"):
+                gw.media_guard("soft_failure", reason=str(turn.get("error", "soft_refusal") or "soft_refusal"))
+            if exec_mode == "image_gen" and turn.get("error_code") == "no_image_generated":
+                raw_img_reply = str(turn.get("reply", "") or "").strip()
+                low_img_reply = " ".join(raw_img_reply.lower().split())
+                if low_img_reply in ("edit", "download", "download full size", "share", "copy", "more") or (
+                    low_img_reply.startswith("you can also:") and "reusable style" in low_img_reply
+                ):
+                    raw_img_reply = ""
+                gw.report_done({
+                    "task_id": task_id,
+                    "status": "failed",
+                    "error_code": "no_image_generated",
+                    "error": str(turn.get("error", "未生成有效图片")),
+                    "summary": raw_img_reply,
+                    "images": [],
+                    "image_tool_activated": turn.get("image_tool_activated"),
+                    "exit_code": 1,
+                })
+                return 1
             raise RuntimeError(turn.get("error", "委派执行失败"))
+
+        if exec_mode == "image_gen":
+            saved_imgs = list(turn.get("images") or [])
+            if not saved_imgs:
+                gw.report_done({
+                    "task_id": task_id,
+                    "status": "failed",
+                    "error_code": "no_image_generated",
+                    "error": "未提取到有效生成图片（Fail-Closed）。",
+                    "images": [],
+                    "image_tool_activated": turn.get("image_tool_activated"),
+                    "exit_code": 1,
+                })
+                return 1
+            gw.media_guard("success", account_id=acc_id)
+            manifest_path_str = ""
+            if not bool(task.get("no_manifest", False)) and image_out_dir is not None:
+                try:
+                    m_path, _ = media_store.update_storyboard_manifest(
+                        image_out_dir,
+                        cwd=effective_cwd,
+                        task_id=task_id,
+                        images=saved_imgs,
+                        prompt_summary=str(task.get("prompt", "") or ""),
+                        aspect=image_aspect,
+                        conversation_url=str(turn.get("conversation_url") or ""),
+                    )
+                    manifest_path_str = str(m_path)
+                except Exception:
+                    manifest_path_str = ""
+            try:
+                media_store.MediaReceiptStore(RUNTIME_DIR).mark_harvested(task_id, images=saved_imgs)
+            except Exception:
+                pass
+            img_paths = [str(im.get("path", "")) for im in saved_imgs if im.get("path")]
+            first_dim = f"{saved_imgs[0].get('width', 0)}x{saved_imgs[0].get('height', 0)}"
+            img_summary = f"已生成 {len(saved_imgs)} 张图片 ({first_dim})，保存至：{', '.join(img_paths)}"
+            gw.report_done({
+                "task_id": task_id,
+                "status": "completed",
+                "summary": img_summary,
+                "full_markdown": f"# WinControl 出图结果 ({task_id})\n\n" + "\n".join(f"- `{p}`" for p in img_paths) + (f"\n\n## Gemini 附言\n\n{turn.get('reply', '')}" if turn.get("reply") else ""),
+                "files_changed": img_paths,
+                "images": saved_imgs,
+                "manifest_path": manifest_path_str,
+                "image_tool_activated": turn.get("image_tool_activated"),
+                "exit_code": 0,
+            })
+            _stderr_progress(f"completed task={task_id} mode=image_gen images={len(saved_imgs)} elapsed={int(time.monotonic() - exec_started_mono)}s")
+            return 0
 
         files_changed: list[str] = []
         if exec_mode == "bundle_fallback":
@@ -1094,6 +1296,69 @@ def is_safe_temp_delegate_root(target: Path) -> bool:
     return True
 
 
+def is_safe_output_dir(target: Path, *, app_dir: Path | None = None) -> bool:
+    """Validate image output directory (allows not-yet-existing subdirs; blocks system/home/sensitive/.git/app_dir)."""
+    try:
+        p = target.resolve(strict=False)
+    except Exception:
+        return False
+    if p.parent == p:
+        return False
+    p_low = str(p).rstrip("\\/").lower()
+    home = Path.home().resolve()
+    if p == home:
+        return False
+    for part in p.parts:
+        if part.lower() == ".git":
+            return False
+    if app_dir is not None:
+        try:
+            ar = app_dir.resolve()
+            if p == ar or ar in p.parents:
+                return False
+        except Exception:
+            pass
+    for env_k in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            try:
+                sp = Path(val).resolve()
+                if p == sp or sp in p.parents:
+                    return False
+            except Exception:
+                pass
+    for env_k in ("APPDATA", "LOCALAPPDATA"):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            try:
+                if p == Path(val).resolve():
+                    return False
+            except Exception:
+                pass
+    for sname in (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".gemini", ".codex", ".claude", ".trae", ".trae-cn", ".workbuddy"):
+        sp = (home / sname).resolve()
+        if p == sp or sp in p.parents:
+            return False
+    if p_low in ("c:\\users", "c:\\windows", "c:\\program files", "c:\\program files (x86)"):
+        return False
+    return True
+
+
+def _build_image_generation_prompt(raw_prompt: str, *, aspect: str = "", style: str = "", no_text: bool = False) -> str:
+    """Build a clean, pure image-generation prompt (NEVER injects task_id, nonce, or @WinControl)."""
+    parts = [(raw_prompt or "").strip()]
+    hints: list[str] = []
+    if aspect:
+        hints.append(f"画面比例：{aspect}")
+    if style:
+        hints.append(f"画面风格：{style}")
+    if no_text:
+        hints.append("画面中不要出现任何文字、水印或字母")
+    if hints:
+        parts.append("；".join(hints) + "。")
+    return "\n".join(p for p in parts if p)
+
+
 def _resolve_resume_source(
     gw: GatewayClient,
     resume_ref: str,
@@ -1170,6 +1435,8 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     eff_ui_mode = getattr(args, "ui_mode", "inherit") or "inherit"
     eff_thinking = getattr(args, "thinking_level", "inherit") or "inherit"
     eff_preset = getattr(args, "preset", "inherit") or "inherit"
+    eff_mode = getattr(args, "mode", "auto") or "auto"
+    eff_output_dir = str(getattr(args, "output_dir", "") or "").strip()
 
     if resume_ref:
         src_task, src_err = _resolve_resume_source(gw, resume_ref, target_cwd if args.cwd else None)
@@ -1177,7 +1444,12 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             _print_result({"ok": False, "status": "failed", "exit_code": 2, "error": src_err}, args.format)
             return 2
         resume_url = str(src_task.get("conversation_url", "") or "").strip()
-        # Lock source account and UI mode unless user explicitly forced otherwise
+        # Lock source account, image_gen mode, output_dir, and UI mode unless user explicitly forced otherwise
+        src_exec = str(src_task.get("execution_mode") or "").strip().lower()
+        if src_exec == "image_gen" and eff_mode == "auto":
+            eff_mode = "image"
+        if not eff_output_dir and src_task.get("output_dir"):
+            eff_output_dir = str(src_task.get("output_dir") or "").strip()
         src_acc = str(src_task.get("resolved_account") or src_task.get("account_id") or "").strip()
         if src_acc and eff_account == "auto":
             eff_account = src_acc
@@ -1194,14 +1466,28 @@ def cmd_delegate(args: argparse.Namespace) -> int:
                 pass
         setattr(args, "resume_url", resume_url)
 
-    # Task-scoped temp-pass notice vs blocked sensitive-root warning for non-isolated MCP duplex tasks
+    # Task-scoped temp-pass notice vs disabled/not-global/blocked warning for non-isolated MCP duplex tasks
     allowed_roots = [str(r) for r in (cfg.get("allowed_roots") or []) if str(r).strip()]
-    if (args.mode or "auto") in ("auto", "mcp") and not bool(args.isolate) and allowed_roots:
+    dcfg_pre = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+    auto_temp_pass_on = bool(dcfg_pre.get("auto_temp_pass", True))
+    caller_agent = str(args.host_agent or "cli").strip().lower()
+    caller_global_on = is_global_skill_installed(caller_agent)
+    if eff_mode in ("auto", "mcp") and not bool(args.isolate) and allowed_roots:
         if not _is_path_within_roots(target_cwd, allowed_roots):
             try:
-                if is_safe_temp_delegate_root(target_cwd):
+                if not auto_temp_pass_on:
                     sys.stderr.write(
-                        f"[wincontrol] temp_pass: 本次委派运行期间已临时放行工作区 '{target_cwd}'（任务结束自动收回，不改动全局白名单）。\n"
+                        f"[wincontrol] WARNING: 当前已关闭「自动临时放行当前项目目录」，且 --cwd '{target_cwd}' 不在 allowed_roots 白名单内；"
+                        "请在控制台「系统设置」开启该开关，或将该目录加入白名单目录。\n"
+                    )
+                elif not caller_global_on:
+                    sys.stderr.write(
+                        f"[wincontrol] WARNING: 当前客户端 ({caller_agent}) 未开启「全局」开关，不会自动临时放行 '{target_cwd}'；"
+                        "请在控制台「账号与接入」开启全局开关，或将该目录加入白名单目录。\n"
+                    )
+                elif is_safe_temp_delegate_root(target_cwd):
+                    sys.stderr.write(
+                        f"[wincontrol] temp_pass: 已检测到全局开关已开启，本次委派运行期间已临时放行工作区 '{target_cwd}'（任务结束自动收回，不改动全局白名单）。\n"
                     )
                 else:
                     sys.stderr.write(
@@ -1222,7 +1508,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         "prompt": prompt,
         "cwd": str(target_cwd),
         "host_agent": args.host_agent or "cli",
-        "requested_mode": args.mode or "auto",
+        "requested_mode": eff_mode,
         "account_id": eff_account,
         "model_candidates": model_cands,
         "session_preset": eff_preset,
@@ -1230,11 +1516,17 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         "thinking_level": eff_thinking,
         "allow_write": list(args.allow_write or []),
         "forbid_write": list(args.forbid_write or []),
-        "isolate": bool(args.isolate),
+        "isolate": bool(args.isolate) if eff_mode != "image" else False,
         "base_ref": args.base_ref or "HEAD",
         "export_patch_only": bool(args.export_patch_only),
         "attach_files": list(args.attach or []),
         "verify_cmd": args.verify or "",
+        "output_dir": eff_output_dir,
+        "filename": str(getattr(args, "filename", "") or "").strip(),
+        "aspect": str(getattr(args, "aspect", "") or "").strip(),
+        "style": str(getattr(args, "style", "") or "").strip(),
+        "no_text": bool(getattr(args, "no_text", False)),
+        "no_manifest": bool(getattr(args, "no_manifest", False)),
         "worker_pid": os.getpid(),
     })
     if not ok_c or not isinstance(c_res, dict) or not c_res.get("task"):
@@ -1359,10 +1651,24 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_harvest(args: argparse.Namespace) -> int:
-    """Zero-quota harvest: read latest reply from an already-created Gemini conversation without re-dispatching."""
+    """Zero-quota harvest: read latest reply/images from an existing Gemini conversation, or manage 7-day pending media receipts."""
+    receipt_store = media_store.MediaReceiptStore(RUNTIME_DIR)
+    if bool(getattr(args, "list_pending", False)):
+        pending = receipt_store.list_pending(cwd=str(getattr(args, "cwd", "") or ""))
+        _print_result({"ok": True, "count": len(pending), "pending_receipts": pending}, args.format)
+        return 0
+    clear_target = str(getattr(args, "clear_receipt", "") or "").strip()
+    if clear_target:
+        removed = receipt_store.clear_receipt(clear_target)
+        _print_result({"ok": True, "cleared": removed, "target": clear_target}, args.format)
+        return 0
+
     cfg = load_config()
     gw = GatewayClient(cfg)
-    req_tid = str(args.task_id or "").strip()
+    req_tid = str(getattr(args, "task_id", "") or "").strip()
+    if not req_tid:
+        _print_result({"ok": False, "error": "请提供 task_id（或传 --list-pending 查看 7 天待取回收据）"}, args.format)
+        return 2
     if req_tid.lower() == "last":
         cwd_hint = Path(args.cwd).resolve() if getattr(args, "cwd", "") else None
         task, err_m = _resolve_resume_source(gw, "last", cwd_hint)
@@ -1397,10 +1703,27 @@ def cmd_harvest(args: argparse.Namespace) -> int:
 
     port = int(acc.get("cdp_port", 9222) or 9222)
     tab = cdp_driver.open_or_attach_conversation_tab(port, conv_url)
+    is_media_task = str(task.get("execution_mode") or "").strip().lower() == "image_gen" or str(task.get("requested_mode") or "").strip().lower() == "image"
+    hv_cwd = Path(str(task.get("cwd") or getattr(args, "cwd", "") or os.getcwd())).resolve()
+    hv_out_dir: Path | None = None
+    if is_media_task:
+        raw_out = str(task.get("output_dir") or dcfg.get("image_output_dir") or "").strip()
+        cand = Path(raw_out) if raw_out else (hv_cwd / "outputs" / "wincontrol_images")
+        if not cand.is_absolute():
+            cand = hv_cwd / cand
+        hv_out_dir = cand.resolve(strict=False)
+        if not is_safe_output_dir(hv_out_dir, app_dir=BASE_DIR):
+            hv_out_dir = (hv_cwd / "outputs" / "wincontrol_images").resolve(strict=False)
     hv = cdp_driver.harvest_gemini_conversation(
         ws_url=str(tab["webSocketDebuggerUrl"]),
         nonce=str(task.get("nonce", "") or ""),
         wait_finish_sec=float(getattr(args, "wait_finish_sec", 60) or 60),
+        media_mode=is_media_task,
+        output_dir=hv_out_dir,
+        filename_stem=str(task.get("filename") or req_tid),
+        cwd=hv_cwd,
+        expected_aspect=str(task.get("aspect") or ""),
+        prefer_full_size=bool(dcfg.get("image_prefer_full_size", True)),
     )
     if not hv.get("ok"):
         _print_result(hv, args.format)
@@ -1408,14 +1731,42 @@ def cmd_harvest(args: argparse.Namespace) -> int:
 
     existing_summary = str(task.get("summary", "") or "").strip()
     full_md = str(hv.get("raw_reply") or hv.get("reply") or "")
+    hv_imgs = list(hv.get("images") or []) if is_media_task else None
+    manifest_path_str = ""
+    if is_media_task and hv_imgs:
+        if not bool(task.get("no_manifest", False)) and not bool(getattr(args, "no_manifest", False)) and hv_out_dir is not None:
+            try:
+                m_path, _ = media_store.update_storyboard_manifest(
+                    hv_out_dir,
+                    cwd=hv_cwd,
+                    task_id=req_tid,
+                    images=hv_imgs,
+                    prompt_summary=str(task.get("prompt", "") or ""),
+                    aspect=str(task.get("aspect") or ""),
+                    conversation_url=conv_url,
+                )
+                manifest_path_str = str(m_path)
+            except Exception:
+                manifest_path_str = ""
+        try:
+            receipt_store.mark_harvested(req_tid, images=hv_imgs)
+        except Exception:
+            pass
+    hv_summary = existing_summary or str(hv.get("reply", ""))
+    if is_media_task and hv_imgs:
+        hv_paths = [str(im.get("path", "")) for im in hv_imgs if im.get("path")]
+        first_dim = f"{hv_imgs[0].get('width', 0)}x{hv_imgs[0].get('height', 0)}"
+        hv_summary = f"已生成 {len(hv_imgs)} 张图片 ({first_dim})，保存至：{', '.join(hv_paths)}"
     gw.report_done({
         "task_id": req_tid,
         "status": "completed",
-        "summary": existing_summary or str(hv.get("reply", "")),
+        "summary": hv_summary,
         "full_markdown": full_md,
-        "files_changed": list(task.get("files_changed") or []),
+        "files_changed": [str(im.get("path", "")) for im in (hv_imgs or []) if im.get("path")] or list(task.get("files_changed") or []),
         "commands_run": list(task.get("commands_run") or []),
         "next_steps": str(task.get("next_steps") or ""),
+        "images": hv_imgs,
+        "manifest_path": manifest_path_str,
         "exit_code": 0,
     })
     ok_f, f_res = gw.get_task(req_tid)
@@ -1458,6 +1809,11 @@ def cmd_resume(args: argparse.Namespace) -> int:
         allow_write=list(getattr(args, "allow_write", None) or []),
         forbid_write=list(getattr(args, "forbid_write", None) or []),
         verify=getattr(args, "verify", "") or "",
+        output_dir=getattr(args, "output_dir", "") or "",
+        filename=getattr(args, "filename", "") or "",
+        aspect=getattr(args, "aspect", "") or "",
+        style=getattr(args, "style", "") or "",
+        no_text=bool(getattr(args, "no_text", False)),
         detach=bool(getattr(args, "detach", False)),
         max_wait_sec=getattr(args, "max_wait_sec", None),
         idle_timeout_sec=getattr(args, "idle_timeout_sec", None),
@@ -1466,6 +1822,33 @@ def cmd_resume(args: argparse.Namespace) -> int:
         format=getattr(args, "format", "json") or "json",
     )
     return cmd_delegate(dl_args)
+
+
+def cmd_image(args: argparse.Namespace) -> int:
+    """Shortcut command for image generation mode (`wincontrol image ...`)."""
+    setattr(args, "mode", "image")
+    setattr(args, "isolate", False)
+    setattr(args, "base_ref", "HEAD")
+    setattr(args, "export_patch_only", False)
+    setattr(args, "allow_write", [])
+    setattr(args, "forbid_write", [])
+    setattr(args, "verify", "")
+    setattr(args, "context_file", [])
+    setattr(args, "skill", [])
+    setattr(args, "preset", "inherit")
+    setattr(args, "ui_mode", "chat")
+    setattr(args, "thinking_level", "inherit")
+    return cmd_delegate(args)
+
+
+def cmd_guard_reset(args: argparse.Namespace) -> int:
+    """Reset MediaPacingGuard soft-failure circuit breaker."""
+    cfg = load_config()
+    gw = GatewayClient(cfg)
+    ok, res = gw.media_guard("reset")
+    out = res if ok else {"ok": False, "error": res.get("error", "gateway_unreachable") if isinstance(res, dict) else str(res)}
+    _print_result(out, getattr(args, "format", "json") or "json")
+    return 0 if ok else 1
 
 
 _CONFIG_SECRET_KEYS = frozenset({
@@ -1646,12 +2029,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             _, rd["fix_hint"] = task_bus.DOWNGRADE_REASONS.get(rd["downgrade_reason"], ("", ""))
         accounts_report.append(rd)
 
+    craft_flow_info = media_store.detect_craft_flow_plugin()
     report = {
         "ok": gw_ok and bool(chrome_exe),
         "version": APP_VERSION,
         "gateway": {"online": gw_ok, "url": gw.base_url, "info": gw_info},
         "tunnel": {"online": tunnel_ok, "detail": tunnel_detail},
         "chrome": {"found": bool(chrome_exe), "path": chrome_exe},
+        "craft_flow": craft_flow_info,
         "accounts": accounts_report,
     }
     if args.format == "json":
@@ -1661,6 +2046,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"[{'PASS' if gw_ok else 'FAIL'}] 本地网关: {gw.base_url}")
         print(f"[{'PASS' if tunnel_ok else 'WARN'}] 公网隧道: {tunnel_detail}")
         print(f"[{'PASS' if chrome_exe else 'FAIL'}] 本机浏览器: {chrome_exe or '未找到 Chrome/Edge'}")
+        cf_badge = f"已安装 v{craft_flow_info.get('version') or '?'}" if craft_flow_info.get("installed") else "未安装（可选）"
+        print(f"[INFO] Craft Flow 本地协同: {cf_badge}")
         for a in accounts_report:
             badge = "MCP 双工就绪" if a["mcp_ready"] else f"仅打包降级 ({a['downgrade_reason']})"
             cdp_tag = "CDP在线" if a["cdp_reachable"] else "CDP未启动"
@@ -1849,6 +2236,13 @@ def cmd_ping(args: argparse.Namespace) -> int:
             ready_accounts=ready_accounts,
         )
 
+    try:
+        import media_store as _ms_ping  # type: ignore
+
+        cf_info = _ms_ping.detect_craft_flow_plugin()
+    except Exception:
+        cf_info = {"installed": False, "path": "", "version": ""}
+
     res = {
         "ok": bool(gw_ok),
         "version": APP_VERSION,
@@ -1859,6 +2253,25 @@ def cmd_ping(args: argparse.Namespace) -> int:
         "delegate_enabled": delegate_enabled,
         "ready_accounts": ready_accounts,
         "accounts": accounts_summary,
+        "capabilities": {
+            "image_gen": True,
+            "image_command": "wincontrol image",
+            "auto_storyboard_manifest": True,
+            "manifest_filename": "storyboard_manifest.json",
+            "craft_flow_installed": bool(cf_info.get("installed")),
+            "craft_flow_version": str(cf_info.get("version") or ""),
+            "craft_flow_mode": "local_only_zero_cost",
+            "craft_flow_local_tools": [
+                "open_studio",
+                "add_layer(autoCutout=false)",
+                "update_layers",
+                "inspect_svg",
+                "edit_svg",
+                "build_scene_timeline",
+                "caption_video(action=\"burn\")",
+                "export_project",
+            ],
+        },
         "verified_at": verify_rec["last_verified_at"] if verify_rec else 0.0,
         "note": (
             "WinControl 网关连通正常，已在控制台点亮该客户端的「已验证」状态。"
@@ -1873,9 +2286,9 @@ def cmd_ping(args: argparse.Namespace) -> int:
 def _render_codex_openai_yaml() -> str:
     return (
         "interface:\n"
-        '  display_name: "WinControl 省额委派"\n'
-        '  short_description: "通过 WinControl 网关将任务委派给 Gemini Web 执行 (MCP)"\n'
-        f'  default_prompt: "使用 ${SKILL_NAME} 检查本机 WinControl 网关连通性并汇报状态。"\n'
+        '  display_name: "WinControl 省额委派与生图"\n'
+        '  short_description: "通过 WinControl CLI 网关委派 Gemini Web 任务、零积分生图/分镜并自动生成 Craft Flow 清单（禁 Computer Use）"\n'
+        f'  default_prompt: "使用 ${SKILL_NAME} 检查本机 WinControl 网关连通性与生图/Craft Flow 协同能力并汇报状态。"\n'
         "policy:\n"
         "  allow_implicit_invocation: true\n"
     )
@@ -1900,48 +2313,90 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
     wb_frontmatter = (
         'display_name: "WinControl 省额委派"\n'
         'display_name_en: "WinControl Delegate"\n'
-        'description_zh: "通过本机 WinControl_MCP 网关将重度任务或本机操控委派给 Gemini Web 执行（等待期间 0 宿主 Token）。"\n'
-        'description_en: "Delegate heavy tasks to Gemini Web via local WinControl_MCP gateway with 0 host tokens spent waiting."\n'
+        'description_zh: "通过本机 WinControl_MCP 网关委派重度任务或零积分生图/出分镜，自动维护 Craft Flow 分镜清单 storyboard_manifest.json（等待期间 0 宿主 Token）。"\n'
+        'description_en: "Delegate heavy tasks or generate lossless images/storyboards with auto storyboard_manifest.json for Craft Flow via local WinControl_MCP gateway."\n'
         if ag == "workbuddy"
         else ""
     )
     if ag == "codex":
         host_note = (
-            "\n- **严禁误触 Codex Computer Use（重要红线）**：本技能是通过本机命令行网关 `wincontrol.bat` 驱动 Gemini Web，**绝对禁止**调用 Codex 内置的 `computer-use` / `@oai/sky` 去截图、查看或点击 WinControl 控制台窗口或浏览器！无论用户输入 `$wincontrol` 还是 `/wincontrol`，都必须且仅允许直接执行下方的 `wincontrol.bat` 命令。\n"
-            "- **Codex 生效范围与沙箱提示**：Codex 仅在**新聊天（新线程）**中扫描加载新安装的技能（旧会话无法识别刚开启的技能，请开新聊天输入 `$wincontrol 自检` 验证）。若本机开启了 `unelevated` 沙箱，首次调用工作区外的 `wincontrol.bat` 访问本机 `127.0.0.1` 网关可能需要确认放行；请按宿主正常审批流程申请，切勿尝试绕过沙箱。\n"
+            "\n- **严禁误触 Codex Computer Use（重要红线）**：本技能是通过本机命令行网关 `wincontrol.bat` 驱动 Gemini Web，**绝对禁止**调用 Codex 内置的 `computer-use` / `@oai/sky` 去截图、查看、点击 WinControl 控制台窗口或操作浏览器下载图片！无论用户输入 `$wincontrol` 还是 `/wincontrol`（含出图需求），都必须且仅允许直接执行下方的 `wincontrol.bat` 命令。\n"
+            "- **Codex 出图与沙箱落盘规范**：在 Codex 中执行出图时，**必须**通过 `--output-dir \"<当前工程内相对路径>\"`（如 `assets/storyboard`）让图片直落盘到当前工作区内，这样你无需跨沙箱审批即可直接 `view_image` 或引用；长出图提示词请先写入 UTF-8 文件再传 `--task-file`。\n"
+            "- **Codex 生效范围**：Codex 仅在**新聊天（新线程）**中扫描加载新安装的技能（旧会话无法识别刚开启的技能，请开新聊天输入 `$wincontrol 自检` 验证）。\n"
         )
     elif ag == "trae":
         host_note = (
             "\n- **TRAE 合规与审批提示**：本技能同时适用于 TRAE Agent 窗口与 IDE 窗口（可在对话中直接输入 `/wincontrol` 或口头说明“用 wincontrol 技能”触发；续聊或零额度拾取请使用 `/wincontrol-resume`）。若 TRAE 处于「手动审批」模式，首次运行 `wincontrol.bat` 时按弹窗放行即可，严禁绕过审批或直接访问 TRAE/WinControl 内部文件。\n"
-            "- **TRAE 沙箱与隔离分支协作规范**：`--isolate` 创建的隔离工作树位于 `%LOCALAPPDATA%\\WinControl_MCP\\worktrees`（TRAE 默认沙箱对其只读）且完成后会自动清理目录仅保留分支；**切勿**尝试直接读写 `worktrees` 目录，请直接在原工程目录执行 `git cherry-pick <commit_sha>` 或 `git apply <patch_path>` 合并成果；若读取 `.runtime\\reports\\<task_id>.md` 被沙箱拦截，优先消费 stdout JSON 的 `summary` 或执行 `wincontrol.bat status --format json`。\n"
+            "- **TRAE 沙箱、出图直落盘与隔离分支协作规范**：出图任务请务必传 `--output-dir \"<当前工程内相对路径>\"` 让图片直落盘至工程目录，直接消费 stdout JSON 中的 `images[]`，且**出图严禁传 `--isolate`**。代码改造使用 `--isolate` 时，工作树位于 `%LOCALAPPDATA%\\WinControl_MCP\\worktrees`，完成后直接在原工程执行 `git cherry-pick <commit_sha>` 或 `git apply <patch_path>`。\n"
             "- **TRAE 终端命令写法**：PowerShell 终端使用 `& \"<cli_path>\" ...`；若当前终端为 cmd 或 Git Bash，去掉前导 `& ` 直接执行 `\"<cli_path>\" ...`，且**不要**与 `;` / `&&` / 重定向链拼接，避免触发高危命令审批。\n"
         )
     elif ag == "workbuddy":
         host_note = (
-            "\n- **WorkBuddy 工作区防呆铁律**：WorkBuddy 默认会话目录（`~/WorkBuddy/<timestamp>/`）**不是 Git 仓库**且通常不在 `allowed_roots` 白名单内。调用 `delegate` 时，`--cwd` **必须**传入用户实际提及的代码工程路径（可先执行 `wincontrol.bat config get allowed_roots --format json` 合规查询已放行目录），**切勿**把 `~/WorkBuddy/<timestamp>` 直接传给 `--isolate`。\n"
+            "\n- **WorkBuddy 工作区与出图防呆铁律**：WorkBuddy 默认会话目录（`~/WorkBuddy/<timestamp>/`）**不是 Git 仓库**。代码改造委派时 `--cwd` **必须**传实际工程目录，严禁把默认会话目录传给 `--isolate`；灵感单图/出图任务可直落盘至工程 `--output-dir` 或 `~/WorkBuddy/<timestamp>/outputs/`，且**严禁传 `--isolate`**。\n"
             "- **WorkBuddy 合规边界**：仅通过本技能调用 `wincontrol.bat`，绝不触碰 `~/.workbuddy/` 下的 `buddy-skill-store`、sqlite、凭据或迁移标记文件。\n"
+        )
+    elif ag == "antigravity":
+        host_note = (
+            "\n- **Antigravity 出图与 TTFT 保护规范**：当用户明确要求用 `/wincontrol` 出图时，优先走 `wincontrol image` 直落盘至当前工程 `--output-dir`（默认自动维护 `storyboard_manifest.json`）；批量分镜出图后优先消费 stdout JSON 的 `images[]`（路径、分辨率、`aspect_match`）与 `manifest_path` 并输出可点击 `file://` 链接，**切勿**在 >150k token 主会话中把全量分镜图逐张 `read_file` 塞入上下文（批量视觉抽检请委派只读子代理）。\n"
+            "- **Craft Flow 纯本地后期协同（零积分 / 零付费 API / 零未签名 UIA）**：若本机已安装 `craft-flow` 插件（`craft-flow_studio` MCP），在用户要求做分镜画布排版、SVG 改字或时间线粗剪 MP4 时，直接读取 `storyboard_manifest.json`，**仅允许调用纯本地零费工具**：`open_studio`、`add_layer(autoCutout=false)`、`update_layers`、`inspect_svg`、`edit_svg`、`build_scene_timeline`、`caption_video(action=\"burn\")`、`export_project`。\n"
+            "  - **3 条协同硬红线**：① **严禁静默调用付费 API 工具**（`add_layer(autoCutout=true)` / `extract_layers` / `generate_layered_svg` / `polish_project` / `generate_audio` / `generate_video` / `caption_video(action=\"transcribe\")`），除非用户明确确认付费；② **严禁调用 `studio_*` 内部专用工具或绕过 Flow 查价确认**；③ 出图超时或中断后**严禁重复出图补下载**，先执行 `& \"" + cli_str + "\" harvest --list-pending --format json` 零额度拾取 7 天内待取回作品。\n"
+        )
+    elif ag == "claude":
+        host_note = (
+            "\n- **Claude Code 出图直落盘规范**：出图任务务必通过 `--output-dir \"<项目内相对路径>\"` 直落盘到项目目录（避免跨目录读取 `.runtime/` 触发权限确认）；批量分镜先核验 JSON 尺寸与 `aspect_match`，仅对关键帧或异常帧按需 `Read`。\n"
         )
     else:
         host_note = ""
 
     desc_extra = "、/wincontrol（CLI 网关，严禁使用 Computer Use 抓窗口）" if ag == "codex" else ""
+    if ag == "antigravity":
+        skill_desc = (
+            f"  {trig} / WinControl 省额委派与生图/Craft Flow 协同：当用户提到 {trig}、WinControl、winmcp、winworkmcp、省额委派、委派给 Gemini、交给 Gemini 做，\n"
+            "  或需要连续参考图分镜、原会话局部改图、2K+ 无损原图直落盘、省 Antigravity 额度批量出图、以及为 Craft Flow 纯本地画布/SVG/时间线准备带 storyboard_manifest.json 的分镜素材时立即激活。\n"
+        )
+        image_routing_matrix = (
+            "## 1.5 🎨 生图与 Craft Flow 纯本地协同决策矩阵（何时调用 / 何时不调用）\n"
+            "- **核心原则**：生图统一走 `wincontrol image`（合规 Gemini Web 通道、零 Flow 积分、自动写入 `<output_dir>/storyboard_manifest.json`），Craft Flow 仅用于**纯本地零费后期**（画布排版 / SVG 改字 / 时间线粗剪 MP4），**绝不**触发 Craft Flow 的未签名 `flow-ui.exe` RPA 或静默调用付费 API。\n"
+            "| 用户诉求 | 首选方式 | 关键动作 |\n"
+            "| :--- | :--- | :--- |\n"
+            "| 显式 `/wincontrol` 出图、多镜连续分镜（需 `--attach` 保持人设/画风一致）、原会话局部改图（`resume`）、批量出图省额度、2K+ 无损原图直落盘、或为 Craft Flow 准备分镜素材 | **`wincontrol image`** | 传 `--output-dir` + `--filename` + `--aspect`；若后续要在 Craft Flow 加字/排版，追加 `--no-text` 出纯底图 |\n"
+            "| 已有本地图片或 `storyboard_manifest.json`，需要分层画布排版、SVG 改字、时间线粗剪 MP4、烧录字幕 | **Craft Flow 纯本地零费工具**（需本机已装 `craft-flow` 插件） | 读取 `storyboard_manifest.json`，仅调用 `open_studio`、`add_layer(autoCutout=false)`、`update_layers`、`inspect_svg`、`edit_svg`、`build_scene_timeline`、`caption_video(action=\"burn\")`、`export_project` |\n"
+            "| 仅需 1 张快速独立配图/UI 占位图，不涉及分镜/参考图接力/Craft Flow，且用户未要求走 WinControl | **Antigravity 原生 `image-generator`** | 零外部依赖、单步最快 |\n"
+            "| 架构图 / 流程图 / 时序图 / 数据图表 / 纯代码矢量图标 | **直接写 Mermaid / SVG / 代码** | 无需调用生图模型 |\n\n"
+        )
+    else:
+        skill_desc = (
+            f"  {trig} / WinControl 省额委派与合规生图：当用户提到 {trig}{desc_extra}、WinControl、winmcp、winworkmcp、省额委派、委派给 Gemini、交给 Gemini 做，\n"
+            f"  或要求画图、生图、生成图片、做海报、画封面、出分镜、配图、参考图改图、制作 Craft Flow 分镜素材时（即使未显式输入 {trig}）立即激活。\n"
+            "  通过本机 WinControl_MCP CLI 网关驱动 Gemini Web 执行重度任务或零积分无损出图（自动维护 storyboard_manifest.json，等待期间 0 宿主 Token）。\n"
+        )
+        image_routing_matrix = (
+            "## 1.5 🎨 生图与 Craft Flow 分镜协同决策矩阵（何时调用 / 何时不调用）\n"
+            "- **✅ 应当主动调用 `wincontrol image`（无需等用户敲 `{trig}`）**：\n"
+            "  - 当前宿主无原生高质量生图能力。只要用户要求**画图、生图、生成海报/封面/插画/产品配图、多镜分镜、参考图一致性出图、原会话局部改图、或为 Craft Flow 生成分镜素材**，**直接调用下方 `wincontrol image`**（严禁回复“无法生成图片”、严禁画简陋 ASCII 敷衍、严禁调用桌面截图/Computer Use 点击浏览器）。\n"
+            "  - **与 Craft Flow 零风险接力**：`wincontrol image` 默认在 `--output-dir` 下自动原子维护 `storyboard_manifest.json`。若图片后续要放进 Craft Flow 画布加文字/改字或做时间线粗剪，主动追加 `--no-text` 生成无字纯底图，并用统一 `--output-dir` + 递增 `--filename`（如 `shot_01`、`shot_02`）+ `--attach <上镜或人设图>` 保持画风一致；完成后告知用户 `manifest_path`，提示可在 Antigravity 侧边栏打开 Craft Flow 纯本地画布/SVG/时间线直接导入排版与粗剪（绝不触发 Craft Flow 未签名 `flow-ui.exe` 或付费 API）。\n"
+            "  - **零额度防重复兜底**：若出图超时或中断，**严禁重复出图**，先执行 `& \"" + cli_str + "\" harvest --list-pending --format json` 零额度取回 7 天内已生成的作品。\n"
+            "- **⛔ 不应调用 `wincontrol image`**：\n"
+            "  - 架构图/流程图/数据图表/简单 UI 矢量图标（直接写 Mermaid / SVG / 代码）。\n"
+            "  - 网关返回 `403` / `delegate_disabled`（用户关了省额委派总开关）或无就绪账号时，直接如实提示用户开启，严禁绕过网关。\n\n"
+        ).replace("{trig}", trig)
     return (
         "---\n"
         f"name: {SKILL_NAME}\n"
         f"{wb_frontmatter}"
         "description: >-\n"
-        f"  {trig} / WinControl 省额委派：当用户提到 {trig}{desc_extra}、WinControl、winmcp、winworkmcp、省额委派、委派给 Gemini、交给 Gemini 做时立即激活。\n"
-        "  将重度任务或本机操控委派给本机 WinControl_MCP 网关驱动的 Gemini Web（支持完整操控电脑与省额委派，等待期间 0 宿主 Token）。\n"
+        f"{skill_desc}"
         "metadata:\n"
         f'  version: "{SKILL_VERSION}"\n'
         f'  managed-by: "{SKILL_MANAGED_BY}"\n'
         f'  host-agent: "{ag}"\n'
         "---\n"
-        f"# WinControl v{SKILL_VERSION} 统一省额委派技能 ({ag})\n\n"
-        "## 1. 触发原则（明确点名必委派 + 重任务按需）\n"
+        f"# WinControl v{SKILL_VERSION} 统一省额委派与生图协同技能 ({ag})\n\n"
+        "## 1. 触发原则（明确点名必委派 + 生图主动路由 + 重任务按需）\n"
         f"- **显式点名无条件走网关**：只要用户输入 `{trig}`，或口语提到 `WinControl` / `winmcp` / `winworkmcp` / `省额委派` / `交给 Gemini`，**无论任务大小一律走下方网关命令委派**，严禁以“任务简单”为由擅自本地处理。\n"
         "- **重度任务按需委派**：面对跨多文件代码审查、深度架构评估、长文档/PDF/截图分析、大规模重构（配合 `--isolate`）时可主动调用；日常 1~2 步简单本地修改保留在原生执行。\n"
         "- **免重启秒停纪律**：若执行命令返回 HTTP `403` 或 `delegate_disabled`（用户在控制台关闭了「省额委派模式」总开关），**立即停止委派并回归本地原生处理，严禁重试或要求重启客户端**。\n\n"
+        f"{image_routing_matrix}"
         "## 2. 反绕过红线（严禁违规直连）\n"
         "- **绝对禁止**直接 `import server`、调用 `WinControl_MCP` 源码内部函数、直接读取 `config.json` 中的凭据，或自己写本地脚本冒充 WinControl 网关执行。\n"
         f"- 如需查看当前允许目录或策略配置，请使用只读脱敏命令：`& \"{cli_str}\" config list --format json` 或 `& \"{cli_str}\" config get allowed_roots --format json`。\n"
@@ -1960,8 +2415,16 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
         "3. **尊重控制台默认模式**：默认**不要**传 `--preset` / `--ui-mode` / `--thinking-level`，直接服从 WinControl 控制台当前配置的策略档位（默认智能平衡：常规走 `Chat · 4 Neon High`，附件/隔离改码走 `Task · 4 Neon`）；仅当用户口头点名“用 Task 模式”或“用 High/Medium/Low”时再按需追加对应覆写参数。\n"
         "4. **隔离与只读审查分工**：代码改造型任务推荐加 `--isolate`（外部 `git worktree` 隔离）或 `--allow-write \"src/**\"`；**纯只读代码审查/未提交 diff 分析严禁加 `--isolate`**（因为 worktree 仅含 `HEAD` 提交且在受限沙箱下可能触发只读拦截），直接在原工程目录执行只读委派即可。\n"
         f"5. **原会话续聊与零额度拾取**：若需针对刚完成的任务继续追问，请使用 `{rtrig}` 或 `& \"{cli_str}\" resume <task_id|last> --task-file \"<followup.md>\" --format json`；若仅需零额度拾取结果，直接运行 `& \"{cli_str}\" resume <task_id|last> --format json`（或 `& \"{cli_str}\" harvest <task_id> --format json`），切勿盲目重跑。\n"
-        "6. **强制透明汇报与省 Token 读报告**：每次委派完成后向用户汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level`、`downgraded`；若 `\"downgraded\": true` 或存在 `mode_escalated_reason` / `ui_mode_fallback_reason`，必须如实说明。查看报告时遵循 `report_read_hint`（`short_report_read_full` 一次读完，避免重复切片）。\n"
-        "7. **退出码规范**：`0`=成功（优先读 `summary` 或按需读 `report_path`）；`4`=`needs_human`（提示用户在 WinControl 控制台点击「一键置顶浏览器窗口」完成登录/授权）；`15`=`rate_limited`（尊重 `retry_after_sec`）。"
+        "6. **出图优化模式（文生图 / 参考图生图 / 连续分镜）**：当用户要求用 WinControl 出图、画分镜或改图时，直接调用 `image` 子命令（自动走 Chat + Create image 原生生图通道、拟人节奏防软拒答、三轨无损原图直落盘至工程目录，并返回 `images[]` 元数据）：\n"
+        "```powershell\n"
+        f'& "{cli_str}" image --host-agent {ag} --cwd "<工作区路径>" --output-dir "outputs/storyboard" --filename "shot_01" --aspect "16:9" --task-file "<prompt.md>" --format json\n'
+        f'# 带人设/风格参考图出下一镜（可重复传 --attach）：\n'
+        f'& "{cli_str}" image --host-agent {ag} --cwd "<工作区路径>" --output-dir "outputs/storyboard" --filename "shot_02" --aspect "16:9" --attach "<ref.png>" --task-file "<prompt2.md>" --format json\n'
+        f'# 原会话局部改图（自动继承 image 模式与 output_dir）：\n'
+        f'& "{cli_str}" resume <task_id|last> --host-agent {ag} --cwd "<工作区路径>" --filename "shot_01_v2" --task "把光线改为温暖黄昏" --format json\n'
+        "```\n"
+        "7. **强制透明汇报与省 Token 读报告**：每次委派完成后向用户汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level`、`downgraded`（出图任务汇报 `images[]` 的本地路径与分辨率）；若 `\"downgraded\": true` 或存在 `mode_escalated_reason` / `ui_mode_fallback_reason`，必须如实说明。查看报告时遵循 `report_read_hint`（`short_report_read_full` 一次读完，避免重复切片）。\n"
+        "8. **退出码规范**：`0`=成功（优先读 `summary` / `images[]` 或按需读 `report_path`）；`4`=`needs_human`（提示用户在 WinControl 控制台点击「一键置顶浏览器窗口」完成登录/授权）；`15`=`rate_limited`（尊重冷却或按 `next_steps` 切备用账号接力；若触发媒体熔断可运行 `guard-reset`）。"
         f"{host_note}"
     )
 
@@ -2014,6 +2477,7 @@ def _render_resume_skill(agent: str, cli_bat: Path) -> str:
         "```\n\n"
         "## 3. 安全护栏\n"
         "- **绝不静默新开对话**：若原会话 ID 校验不匹配或原会话仍在生成中，CLI 会明确报错中止，绝不消耗新会话额度静默重开。\n"
+        "- **出图会话自动继承**：若源任务为 `image_gen` 出图任务，续聊改图或不带提示词的零额度拾取均自动继承 `image` 模式与原 `output_dir`，并把新图无损落盘返回 `images[]`。\n"
         "- **严禁直读 `config.json`**：如需查看配置，请使用 `& \"{cli_str}\" config list --format json` 或 `config get <key>`。\n"
         "- 完成后同样必须向用户透明汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level` 与 `downgraded`。"
         f"{trae_cmd_tip}"
@@ -2029,86 +2493,97 @@ def _render_rule(agent: str, cli_bat: Path, scope: str = "project") -> str:
     if ag == "antigravity":
         return f"""---
 trigger: model_decision
-description: WinControl v{SKILL_VERSION} 省额委派规则：当用户提到 WinControl/winmcp/winworkmcp/省额委派或遇重度多文件任务时，通过 wincontrol CLI 派单至 Gemini Web。
+description: WinControl v{SKILL_VERSION} 省额委派与生图/Craft Flow 协同规则：当用户提到 WinControl/winmcp/省额委派、遇重度多文件任务，或需要连续参考图分镜/原会话改图/Craft Flow 分镜素材时，通过 wincontrol CLI 派单至 Gemini Web。
 ---
 <!-- wincontrol-version: {SKILL_VERSION}; managed-by: {SKILL_MANAGED_BY} -->
-# WinControl v{SKILL_VERSION} 省 Token 双工委派规则 (Antigravity 项目级)
+# WinControl v{SKILL_VERSION} 省 Token 双工委派与生图协同规则 (Antigravity 项目级)
 
-## 触发与反绕过铁律
+## 触发与生图分流铁律
 - **明确指令必委派**：用户提到「省额委派」「委派给 Gemini」「WinControl」「winmcp」「winworkmcp」时，无论任务大小一律走下方网关命令委派。
+- **生图与 Craft Flow 协同分流**：连续分镜（`--attach`）、原会话改图（`resume`）、省额度批量出图或需生成 `storyboard_manifest.json` 给 Craft Flow 本地画布/SVG/时间线使用时，走 `wincontrol image`（需后期加字加 `--no-text`）；仅 1 张独立快图走原生 `image-generator`；Craft Flow 仅允许调用纯本地零费工具（`open_studio` / `add_layer(autoCutout=false)` / `edit_svg` / `build_scene_timeline` / `caption_video(action="burn")` / `export_project`），严禁静默调付费 API 或未签名 UIA。
 - **严禁绕过网关**：绝对禁止 `import server`、读取 `config.json` 或用本地脚本冒充 WinControl 网关执行。
 - **免重启秒停**：若命令返回 `403` / `delegate_disabled`（用户在控制台关掉了总开关），立即停止委派并回归本地处理，严禁重试。
 
 ## 自检与标准调用范式（严禁循环轮询）
 ```powershell
-# 自检连通性
+# 自检连通性（含 capabilities.image_gen 与 craft_flow_installed）
 & "{cli_str}" ping --host-agent antigravity --format json
 
-# 委派任务（较长提示词请先写入 UTF-8 文件 task.md；后台通知超时建议设为 300~480 秒，进度心跳会实时输出到 stderr 日志 `[wincontrol] ...`，无需中途反复查 ping/help）
+# 委派任务（较长提示词请先写入 UTF-8 文件 task.md；后台通知超时建议设为 300~480 秒）
 & "{cli_str}" delegate --host-agent antigravity --cwd "<工作区路径>" --task-file "<task.md>" --mode auto --format json
+
+# 合规生图与 Craft Flow 分镜清单自动维护（默认写 <output_dir>/storyboard_manifest.json）
+& "{cli_str}" image --host-agent antigravity --cwd "<工作区路径>" --output-dir "outputs/storyboard" --filename "shot_01" --aspect "16:9" --task-file "<prompt.md>" --format json
 ```
 - **尊重控制台默认模式**：默认**不要**传 `--preset` / `--ui-mode` / `--thinking-level`，直接沿用控制台热切换的策略档位（仅在用户明确指定时覆盖）。
-- 改造型任务建议追加 `--isolate` 或 `--allow-write "src/**"`.
-- 必须汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level`；若 `"downgraded": true` 或存在 `mode_escalated_reason` / `ui_mode_fallback_reason`，**必须**如实说明；读报告遵循 `report_read_hint`（`short_report_read_full` 一次读完）。
+- 改造型任务建议追加 `--isolate` 或 `--allow-write "src/**"`. 出图任务严禁加 `--isolate`。
+- 必须汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level`（出图汇报 `images[]` 与 `manifest_path`）；若 `"downgraded": true` 或存在 `mode_escalated_reason` / `ui_mode_fallback_reason`，**必须**如实说明；读报告遵循 `report_read_hint`（`short_report_read_full` 一次读完）。
 - 退出码：`0`=成功；`4`=`needs_human`；`15`=`rate_limited`。
 """
 
     if ag == "cursor":
         return f"""---
-description: WinControl v{SKILL_VERSION} Gemini Web delegation rule (trigger on WinControl/winmcp/winworkmcp/省额委派 or heavy multi-file tasks)
+description: WinControl v{SKILL_VERSION} Gemini Web delegation & image generation rule (trigger on WinControl/winmcp/省额委派, heavy tasks, or image/poster/storyboard/Craft Flow asset requests)
 alwaysApply: false
 ---
 <!-- wincontrol-version: {SKILL_VERSION}; managed-by: {SKILL_MANAGED_BY} -->
-# WinControl v{SKILL_VERSION} Gemini Web Delegation (Cursor)
+# WinControl v{SKILL_VERSION} Gemini Web Delegation & Image Studio (Cursor)
 
 - When the user mentions `WinControl`, `winmcp`, `winworkmcp`, `省额委派`, or asks to delegate to Gemini Web, ALWAYS delegate via the CLI below regardless of task size.
+- **Image / Storyboard / Craft Flow Assets**: Whenever the user asks to generate images, posters, covers, or storyboard frames (even without mentioning WinControl), call `wincontrol image` with `--output-dir` inside the project (never `--isolate`); it auto-maintains `storyboard_manifest.json` for zero-cost local Craft Flow canvas/SVG/timeline editing (add `--no-text` for text-free backgrounds). Skip for code diagrams (Mermaid/SVG).
 - **No bypass**: Never `import server`, read `config.json` secrets, or emulate the gateway locally.
 - **Instant kill-switch**: If HTTP `403` / `delegate_disabled` is returned, stop delegating immediately and handle locally.
 
 ```powershell
 & "{cli_str}" ping --host-agent cursor --format json
 & "{cli_str}" delegate --host-agent cursor --cwd "<workspace>" --task-file "<task.md>" --mode auto --format json
+& "{cli_str}" image --host-agent cursor --cwd "<workspace>" --output-dir "assets/storyboard" --filename "shot_01" --aspect "16:9" --task-file "<prompt.md>" --format json
 ```
 
-- Always report `task_id`, `execution_mode`, and any `"downgraded": true` (`downgrade_reason` + `fix_hint`).
+- Always report `task_id`, `execution_mode`, and any `"downgraded": true` (`downgrade_reason` + `fix_hint`), plus `images[]` and `manifest_path` for image jobs.
 - Exit codes: `0` success, `4` needs human approval/login, `15` rate limited.
 """
 
     if ag == "codex":
         return f"""<!-- WINCONTROL-DELEGATE:START -->
 <!-- wincontrol-version: {SKILL_VERSION}; managed-by: {SKILL_MANAGED_BY} -->
-## WinControl v{SKILL_VERSION} Gemini Web Delegation (Codex CLI)
+## WinControl v{SKILL_VERSION} Gemini Web Delegation & Image Generation (Codex CLI)
 
-Offload heavy repo analysis, multimodal inspection (`--attach`), or isolated refactoring (`--isolate`) to Gemini Web via WinControl with **0 host tokens spent waiting** (trigger immediately whenever the user mentions `WinControl` / `winmcp` / `winworkmcp` / `省额委派` / `委派给 Gemini`, regardless of task size):
+Offload heavy repo analysis, multimodal inspection (`--attach`), isolated refactoring (`--isolate`), or **image / poster / storyboard generation (auto-writing `storyboard_manifest.json` for Craft Flow local canvas/SVG/timeline)** to Gemini Web via WinControl with **0 host tokens spent waiting**:
+- Trigger immediately whenever the user mentions `$wincontrol` / `/wincontrol` / `WinControl` / `winmcp` / `省额委派` / `委派给 Gemini`, **OR** asks to draw/generate images, posters, covers, storyboards, or Craft Flow assets (never reply "I cannot generate images" and **NEVER** invoke Codex `computer-use` / `@oai/sky` to screenshot or click browsers).
+- Skip `wincontrol image` for pure code diagrams (Mermaid/SVG). Add `--no-text` if the image will receive text/SVG overlays in Craft Flow later; never pass `--isolate` on image jobs.
 
 ```powershell
-# Self-check
+# Self-check (returns capabilities.image_gen & craft_flow_installed)
 & "{cli_str}" ping --host-agent codex --format json
 # PowerShell-safe delegation (write long prompts to a UTF-8 file first)
 & "{cli_str}" delegate --host-agent codex --cwd "<repo_path>" --task-file "<task.md>" --mode auto --isolate --format json
+# Lossless image / storyboard generation (saves into project & updates storyboard_manifest.json)
+& "{cli_str}" image --host-agent codex --cwd "<repo_path>" --output-dir "assets/storyboard" --filename "shot_01" --aspect "16:9" --task-file "<prompt.md>" --format json
 ```
 
 - **No bypass**: Never `import server`, read `config.json` secrets, or run local scripts pretending to be WinControl.
 - **Instant kill-switch respect**: If the gateway returns `403` / `delegate_disabled`, immediately stop delegating and handle the task locally without retrying.
-- **Mandatory downgrade transparency**: Report `task_id`, `execution_mode`, and if `"downgraded": true`, clearly surface `downgrade_reason` and `fix_hint`.
+- **Mandatory downgrade transparency**: Report `task_id`, `execution_mode`, and if `"downgraded": true`, clearly surface `downgrade_reason` and `fix_hint` (for image jobs, report `images[]` and `manifest_path`).
 - Exit codes: `0` = completed (`<= 3 KiB` JSON report), `4` = `needs_human`, `15` = `rate_limited`.
 <!-- WINCONTROL-DELEGATE:END -->
 """
 
     return f"""<!-- WINCONTROL-DELEGATE:START -->
 <!-- wincontrol-version: {SKILL_VERSION}; managed-by: {SKILL_MANAGED_BY} -->
-## WinControl v{SKILL_VERSION} Universal Gemini Web Delegation ({ag})
+## WinControl v{SKILL_VERSION} Universal Gemini Web Delegation & Image Generation ({ag})
 
-Offload heavy code review, document/image analysis (`--attach`), or isolated edits (`--isolate`) to Gemini Web at 0 host wait tokens (trigger immediately when the user mentions `WinControl` / `winmcp` / `winworkmcp` / `省额委派` / Gemini delegation):
+Offload heavy code review, document/image analysis (`--attach`), isolated edits (`--isolate`), or **image / poster / storyboard generation (auto-writing `storyboard_manifest.json` for Craft Flow local canvas/SVG/timeline)** to Gemini Web at 0 host wait tokens (trigger on `WinControl` / `winmcp` / `省额委派`, or whenever the user asks to generate images/posters/storyboards/Craft Flow assets; skip for Mermaid/SVG code diagrams; never pass `--isolate` for images):
 
 ```powershell
 & "{cli_str}" ping --host-agent {ag} --format json
 & "{cli_str}" delegate --host-agent {ag} --cwd "<workspace>" --task-file "<task.md>" --mode auto --format json
+& "{cli_str}" image --host-agent {ag} --cwd "<workspace>" --output-dir "assets/storyboard" --filename "shot_01" --aspect "16:9" --task-file "<prompt.md>" --format json
 ```
 
 - Never `import server` or bypass the WinControl gateway locally.
 - If the gateway returns `403` / `delegate_disabled`, immediately fall back to normal local execution without retrying.
-- Always surface `task_id`, `execution_mode`, and any `"downgraded": true` (`downgrade_reason` + `fix_hint`).
+- Always surface `task_id`, `execution_mode`, and any `"downgraded": true` (`downgrade_reason` + `fix_hint`), plus `images[]` and `manifest_path` for image jobs.
 - Exit codes: `0` success, `4` needs human approval/login, `15` rate limited.
 <!-- WINCONTROL-DELEGATE:END -->
 """
@@ -2134,6 +2609,19 @@ def global_rule_target(agent: str) -> tuple[Path, Path] | None:
         tdir = _workbuddy_home() / "skills" / SKILL_NAME
         return tdir, tdir / "SKILL.md"
     return None
+
+
+def is_global_skill_installed(agent: str) -> bool:
+    """Return True if the specified agent has global WinControl skill enabled (or any host enabled for generic cli)."""
+    ag = (agent or "").strip().lower()
+    gt = global_rule_target(ag)
+    if gt is not None:
+        return gt[1].is_file()
+    for known in ("antigravity", "codex", "claude", "trae", "workbuddy"):
+        kgt = global_rule_target(known)
+        if kgt is not None and kgt[1].is_file():
+            return True
+    return False
 
 
 def _companion_resume_skill_path(agent: str, main_rule_path: Path, scope: str = "project") -> Path | None:
@@ -2823,7 +3311,7 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--cwd", default="", help="Target workspace directory")
     pd.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/workbuddy/cursor/cli)")
     pd.add_argument("--resume", default="", help="Resume an existing conversation by task_id or 'last'")
-    pd.add_argument("--mode", choices=["auto", "mcp", "bundle"], default="auto", help="Execution mode")
+    pd.add_argument("--mode", choices=["auto", "mcp", "bundle", "image"], default="auto", help="Execution mode")
     pd.add_argument("--account", default="auto", help="Account ID/label or 'auto'")
     pd.add_argument("--model", default="", help="Comma-separated model candidates (e.g. Neon,Hydrogen,Auto)")
     pd.add_argument("--preset", choices=["inherit", "balanced", "chat_high", "task_neon", "chat_fast"], default="inherit", help="Session preset override (default: inherit console config)")
@@ -2839,6 +3327,12 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--allow-write", action="append", default=[], help="Allowed write glob (repeatable)")
     pd.add_argument("--forbid-write", action="append", default=[], help="Forbidden write glob (repeatable)")
     pd.add_argument("--verify", default="", help="Verification command to run in bundle fallback mode")
+    pd.add_argument("--output-dir", default="", help="Output directory for image mode (relative to --cwd or absolute)")
+    pd.add_argument("--filename", default="", help="Output filename stem for image mode (auto-numbered on collision)")
+    pd.add_argument("--aspect", default="", help="Target aspect ratio hint for image mode (e.g. 16:9, 9:16, 1:1)")
+    pd.add_argument("--style", default="", help="Optional art style hint for image mode")
+    pd.add_argument("--no-text", action="store_true", help="Instruct image mode to avoid text/watermarks in image")
+    pd.add_argument("--no-manifest", action="store_true", help="Skip updating storyboard_manifest.json for this image task")
     pd.add_argument("--detach", action="store_true", help="Run in background worker and return task_id immediately")
     pd.add_argument("--max-wait-sec", type=int, default=None, help="Max wait seconds (default: adaptive 240s Chat / 480s Task)")
     pd.add_argument("--idle-timeout-sec", type=int, default=None, help="Idle no-progress timeout seconds (default: adaptive 90s Chat / 150s Task)")
@@ -2862,12 +3356,15 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("--format", choices=["json", "text"], default="json")
     pw.set_defaults(func=cmd_wait)
 
-    # harvest (zero-quota recovery from recorded conversation_url)
-    phv = sub.add_parser("harvest", help="Zero-quota harvest reply from an existing Gemini conversation URL")
-    phv.add_argument("task_id", help="Task ID or 'last'")
-    phv.add_argument("--cwd", default="", help="Optional workspace hint when task_id is 'last'")
+    # harvest (zero-quota recovery from recorded conversation_url + 7-day pending media receipts)
+    phv = sub.add_parser("harvest", help="Zero-quota harvest reply/images from an existing Gemini conversation URL or list 7-day pending receipts")
+    phv.add_argument("task_id", nargs="?", default="", help="Task ID or 'last' (omit when using --list-pending / --clear-receipt)")
+    phv.add_argument("--cwd", default="", help="Optional workspace hint when task_id is 'last' or filtering --list-pending")
     phv.add_argument("--url", default="", help="Optional explicit conversation URL override")
     phv.add_argument("--wait-finish-sec", type=int, default=60, help="Max seconds to wait if Gemini is still finishing")
+    phv.add_argument("--list-pending", action="store_true", help="List 7-day pending media receipts awaiting zero-quota harvest")
+    phv.add_argument("--clear-receipt", default="", help="Clear a local pending media receipt by task_id or 'all'")
+    phv.add_argument("--no-manifest", action="store_true", help="Skip updating storyboard_manifest.json when harvesting images")
     phv.add_argument("--format", choices=["json", "text"], default="json")
     phv.set_defaults(func=cmd_harvest)
 
@@ -2878,7 +3375,7 @@ def build_parser() -> argparse.ArgumentParser:
     prs.add_argument("--task-file", default="", help="Optional follow-up UTF-8 prompt file")
     prs.add_argument("--cwd", default="", help="Target workspace directory")
     prs.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/workbuddy/cursor/cli)")
-    prs.add_argument("--mode", choices=["auto", "mcp", "bundle"], default="auto", help="Execution mode")
+    prs.add_argument("--mode", choices=["auto", "mcp", "bundle", "image"], default="auto", help="Execution mode")
     prs.add_argument("--account", default="auto", help="Optional account override (default: inherit source task)")
     prs.add_argument("--model", default="", help="Optional model override")
     prs.add_argument("--preset", choices=["inherit", "balanced", "chat_high", "task_neon", "chat_fast"], default="inherit")
@@ -2894,6 +3391,11 @@ def build_parser() -> argparse.ArgumentParser:
     prs.add_argument("--allow-write", action="append", default=[])
     prs.add_argument("--forbid-write", action="append", default=[])
     prs.add_argument("--verify", default="")
+    prs.add_argument("--output-dir", default="", help="Optional output directory override when resuming image task")
+    prs.add_argument("--filename", default="", help="Optional filename stem override when resuming image task")
+    prs.add_argument("--aspect", default="", help="Optional aspect ratio hint")
+    prs.add_argument("--style", default="", help="Optional style hint")
+    prs.add_argument("--no-text", action="store_true")
     prs.add_argument("--detach", action="store_true")
     prs.add_argument("--max-wait-sec", type=int, default=None)
     prs.add_argument("--idle-timeout-sec", type=int, default=None)
@@ -2901,6 +3403,34 @@ def build_parser() -> argparse.ArgumentParser:
     prs.add_argument("--wait-finish-sec", type=int, default=60)
     prs.add_argument("--format", choices=["json", "text"], default="json")
     prs.set_defaults(func=cmd_resume)
+
+    # image (shortcut for --mode image)
+    pimg = sub.add_parser("image", help="Generate images via Gemini Web Create image mode and save directly into workspace")
+    pimg.add_argument("--task", default="", help="Inline image prompt")
+    pimg.add_argument("--task-file", default="", help="Read image prompt from UTF-8 file")
+    pimg.add_argument("--cwd", default="", help="Target workspace directory")
+    pimg.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/workbuddy/cursor/cli)")
+    pimg.add_argument("--account", default="auto", help="Account ID/label or 'auto'")
+    pimg.add_argument("--model", default="", help="Optional comma-separated model candidates")
+    pimg.add_argument("--output-dir", default="", help="Output directory (relative to --cwd or absolute; default <cwd>/outputs/wincontrol_images)")
+    pimg.add_argument("--filename", default="", help="Output filename stem (auto-numbered if exists)")
+    pimg.add_argument("--aspect", default="", help="Aspect ratio hint (e.g. 16:9, 9:16, 1:1, 4:3)")
+    pimg.add_argument("--style", default="", help="Style hint")
+    pimg.add_argument("--no-text", action="store_true", help="Avoid text/watermarks inside generated image")
+    pimg.add_argument("--no-manifest", action="store_true", help="Skip updating storyboard_manifest.json")
+    pimg.add_argument("--attach", action="append", default=[], help="Reference image path (repeatable)")
+    pimg.add_argument("--attach-any", action="store_true", help="Allow attaching reference images outside workspace roots")
+    pimg.add_argument("--resume", default="", help="Resume an existing image conversation by task_id or 'last'")
+    pimg.add_argument("--detach", action="store_true", help="Run in background worker and return task_id immediately")
+    pimg.add_argument("--max-wait-sec", type=int, default=None)
+    pimg.add_argument("--idle-timeout-sec", type=int, default=None)
+    pimg.add_argument("--format", choices=["json", "text"], default="json")
+    pimg.set_defaults(func=cmd_image)
+
+    # guard-reset (reset MediaPacingGuard soft-failure circuit breaker)
+    pgr = sub.add_parser("guard-reset", help="Reset MediaPacingGuard soft-failure circuit breaker")
+    pgr.add_argument("--format", choices=["json", "text"], default="json")
+    pgr.set_defaults(func=cmd_guard_reset)
 
     # config (strictly read-only, secret-redacted)
     pcfg = sub.add_parser("config", help="Read-only, secret-redacted inspection of WinControl configuration")
