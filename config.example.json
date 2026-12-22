@@ -33,6 +33,7 @@
   "vision_model": "",
   "vision_api_key": "",
   "cloudflare_tunnel_token": "",
+  "tunnel_watchdog_enabled": true,
   "max_sync_timeout_sec": 45,
   "max_output_chars": 8000,
   "delegate": {

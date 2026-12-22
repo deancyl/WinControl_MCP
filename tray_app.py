@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.4.3 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.4.4 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ import cdp_driver
 import delegate_cli
 import skills_dialog
 import task_bus
+import tunnel_watchdog
 import ui_state
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -445,6 +446,44 @@ def _find_cloudflared_pids() -> list[int]:
     return [pid for pid, _ in found]
 
 
+def _kill_cloudflared_processes() -> list[int]:
+    """Terminate only WinControl_MCP's own cloudflared.exe processes and clear PID cache."""
+    global _CF_PROC_CACHE, _CF_LAST_SCAN_MONO
+    pids = _find_cloudflared_pids()
+    killed: list[int] = []
+    procs: list[psutil.Process] = []
+    for pid in pids:
+        try:
+            proc = psutil.Process(pid)
+            if proc.is_running() and proc.name().lower() == "cloudflared.exe":
+                proc.terminate()
+                procs.append(proc)
+                killed.append(pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    if procs:
+        _, alive = psutil.wait_procs(procs, timeout=2.5)
+        for proc in alive:
+            try:
+                proc.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+    _CF_PROC_CACHE = []
+    _CF_LAST_SCAN_MONO = 0.0
+    return killed
+
+
+def _append_tunnel_heal_log(message: str) -> None:
+    """Append a concise watchdog event line to .logs/server.log without touching cloudflared.log."""
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with (LOG_DIR / "server.log").open("a", encoding="utf-8", errors="ignore") as fp:
+            fp.write(f"{ts} [WARN] tunnel_watchdog: {message}\n")
+    except Exception:
+        pass
+
+
 def _probe_runtime(
     cfg: dict[str, Any],
     autostart_cached: bool,
@@ -587,7 +626,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.4.3")
+        self.root.title("WinControl MCP 控制台 v0.4.4")
         self.root.geometry("980x730")
         self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
@@ -631,6 +670,7 @@ class WinControlDesktopApp:
         self._user_stopped = False
         self._cf_healing = False
         self._last_cf_heal_ts = 0.0
+        self._tunnel_watchdog = tunnel_watchdog.TunnelWatchdog()
         self._delegate_snap: dict[str, Any] = {}
         self._delegate_probe: list[dict[str, Any]] = []
         self._delegate_hosts: list[dict[str, Any]] = []
@@ -703,7 +743,7 @@ class WinControlDesktopApp:
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.4.3 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + Skills 管理",
+            text="统一双工桌面引擎 v0.4.4 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + 隧道自愈",
             text_color="#94a3b8",
             font=ctk.CTkFont(size=12),
             anchor="w",
@@ -972,12 +1012,34 @@ class WinControlDesktopApp:
         ctk.CTkButton(b_btns, text="复制", width=46, command=lambda: self._copy(self.ent_bearer.get())).pack(side="left", padx=2)
         ctk.CTkButton(b_btns, text="轮换", width=46, fg_color="#475569", command=self._regen_bearer).pack(side="left", padx=2)
 
-        # CF Token (restart)
-        ctk.CTkLabel(scroll, text="CF Tunnel Token").grid(row=3, column=0, padx=10, pady=6, sticky="w")
-        self.ent_cf = ctk.CTkEntry(scroll, show="*")
-        self.ent_cf.grid(row=3, column=1, padx=6, pady=6, sticky="ew")
+        # CF Token (restart) + v0.4.4 Tunnel Watchdog Toggle (hot)
+        ctk.CTkLabel(scroll, text="CF Tunnel Token").grid(row=3, column=0, padx=10, pady=6, sticky="nw")
+        cf_col = ctk.CTkFrame(scroll, fg_color="transparent")
+        cf_col.grid(row=3, column=1, padx=6, pady=6, sticky="ew")
+        cf_col.grid_columnconfigure(0, weight=1)
+        self.ent_cf = ctk.CTkEntry(cf_col, show="*")
+        self.ent_cf.grid(row=0, column=0, sticky="ew")
         self.ent_cf.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=True))
-        ctk.CTkButton(scroll, text="显隐", width=96, fg_color="#334155", command=self._toggle_cf).grid(row=3, column=2, padx=(4, 10), pady=6)
+
+        tw_card = ctk.CTkFrame(cf_col, corner_radius=6, fg_color="#111827", border_width=1, border_color="#1e293b")
+        tw_card.grid(row=1, column=0, pady=(6, 0), sticky="ew")
+        self.var_tunnel_watchdog = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            tw_card,
+            text="隧道假死自动自愈（检测 Fake-IP 断连 / 公网 530 自动重启隧道 · 热生效）",
+            variable=self.var_tunnel_watchdog,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda: self._mark_dirty(restart=False),
+        ).pack(anchor="w", padx=10, pady=(7, 2))
+        ctk.CTkLabel(
+            tw_card,
+            text="开启后：除监控进程意外退出外，还会自动识别切换代理/网络后 cloudflared 进程活着但缓存旧 Fake-IP 或公网持续返回 530 的假死状态，按指数退避冷却（90s→600s）自动仅重启隧道进程，不影响本地 8767 服务。",
+            font=ctk.CTkFont(size=11),
+            text_color="#94a3b8",
+            wraplength=540,
+            justify="left",
+        ).pack(anchor="w", padx=10, pady=(0, 7))
+        ctk.CTkButton(scroll, text="显隐", width=96, fg_color="#334155", command=self._toggle_cf).grid(row=3, column=2, padx=(4, 10), pady=6, sticky="n")
 
         # Allowed roots visual list + Browse button (restart) + v0.4.1 Auto Temp-Pass Toggle (hot)
         ctk.CTkLabel(scroll, text="白名单工作区目录").grid(row=4, column=0, padx=10, pady=6, sticky="nw")
@@ -1281,6 +1343,7 @@ class WinControlDesktopApp:
 
         self.ent_cf.delete(0, "end")
         self.ent_cf.insert(0, str(cfg.get("cloudflare_tunnel_token", "")))
+        self.var_tunnel_watchdog.set(bool(cfg.get("tunnel_watchdog_enabled", True)))
 
         roots = cfg.get("allowed_roots", [str(cfg.get("default_root", r"D:\Google\Gemini_Web"))])
         self.txt_roots.delete("1.0", "end")
@@ -1354,6 +1417,7 @@ class WinControlDesktopApp:
         if tok:
             cfg["bearer_token"] = tok
         cfg["cloudflare_tunnel_token"] = self.ent_cf.get().strip()
+        cfg["tunnel_watchdog_enabled"] = bool(self.var_tunnel_watchdog.get())
 
         roots = [x.strip() for x in self.txt_roots.get("1.0", "end").splitlines() if x.strip()]
         if roots:
@@ -3414,6 +3478,23 @@ class WinControlDesktopApp:
                 for a in delegate_cli.get_accounts(cfg)
             ]
             self._delegate_hosts = delegate_cli.scan_connected_hosts(cfg)
+        # Evaluate tunnel watchdog (process exit + v0.4.4 zombie/Fake-IP/530 self-heal)
+        cf_token = str(cfg.get("cloudflare_tunnel_token", "")).strip()
+        tw_enabled = bool(cfg.get("tunnel_watchdog_enabled", True))
+        pub_url_cfg = str(cfg.get("public_url", "") or "").strip()
+        tw_decision = self._tunnel_watchdog.evaluate(
+            mcp_ok=bool(st["mcp_ok"]),
+            cf_ok=bool(st["cf_ok"]),
+            cf_token_configured=len(cf_token) > 10,
+            public_url=pub_url_cfg,
+            log_path=LOG_DIR / "cloudflared.log",
+            enabled=tw_enabled,
+            user_stopped=bool(self._user_stopped),
+            healing=bool(self._cf_healing),
+        )
+        st["cf_degraded"] = bool(tw_decision.degraded or self._cf_healing)
+        st["cf_degraded_label"] = tw_decision.degraded_label or ("假死自愈中..." if self._cf_healing else "")
+
         probes_now = list(self._delegate_probe)
         hosts_now = list(self._delegate_hosts)
         d_snap_copy = dict(self._delegate_snap)
@@ -3425,21 +3506,23 @@ class WinControlDesktopApp:
             ),
         )
 
-        # Rate-limited self-heal: if MCP is running and tunnel dropped unexpectedly, relaunch via start-all.ps1
-        cf_token = str(cfg.get("cloudflare_tunnel_token", "")).strip()
-        if (
-            st["mcp_ok"]
-            and not st["cf_ok"]
-            and len(cf_token) > 10
-            and not self._user_stopped
-            and not self._cf_healing
-            and (time.monotonic() - self._last_cf_heal_ts) >= 60.0
-        ):
+        # Rate-limited self-heal: handle both unexpected exit ("start_tunnel") and zombie/530 ("restart_tunnel")
+        if tw_decision.action in ("start_tunnel", "restart_tunnel") and not self._cf_healing:
             self._cf_healing = True
             self._last_cf_heal_ts = time.monotonic()
+            heal_action = tw_decision.action
+            heal_reason = tw_decision.reason
+            heal_summary = tw_decision.summary_cn
 
             def _heal_tunnel() -> None:
                 try:
+                    _append_tunnel_heal_log(f"action={heal_action} reason={heal_reason} — {heal_summary}")
+                    if heal_summary:
+                        self.root.after(0, lambda msg=heal_summary: self.lbl_sub.configure(text=msg, text_color="#fbbf24"))
+                    if heal_action == "restart_tunnel":
+                        killed = _kill_cloudflared_processes()
+                        _append_tunnel_heal_log(f"terminated stale cloudflared pids={killed}")
+                        time.sleep(1.0)
                     _run_ps("start-all.ps1", timeout=120)
                 finally:
                     self._cf_healing = False
@@ -3452,21 +3535,36 @@ class WinControlDesktopApp:
         n_exec = int(c_sum.get("executing", 0))
         n_live = n_exec + int(c_sum.get("active", 0))
         is_paused = bool(st.get("writes_paused", False))
-        tray_sig = (bool(st["mcp_ok"]), bool(st["cf_ok"]), str(st["profile"]), str(st.get("ui_mode", "off")), n_live, n_exec, is_paused)
+        cf_degraded = bool(st.get("cf_degraded", False))
+        cf_deg_lbl = str(st.get("cf_degraded_label", "") or "")
+        tray_sig = (
+            bool(st["mcp_ok"]),
+            bool(st["cf_ok"]) and not cf_degraded,
+            str(st["profile"]),
+            str(st.get("ui_mode", "off")),
+            n_live,
+            n_exec,
+            is_paused,
+            cf_deg_lbl,
+        )
         if self._tray is not None and self._tray_ready and tray_sig != self._last_tray_sig:
             self._last_tray_sig = tray_sig
             self._tray.icon = _make_tray_icon(
                 bool(st["mcp_ok"]),
-                bool(st["cf_ok"]),
+                bool(st["cf_ok"]) and not cf_degraded,
                 str(st["profile"]),
                 str(st.get("ui_mode", "off")),
                 is_paused,
             )
             c_txt = f" | 账号:{n_live}在线({n_exec}执行中)" if n_exec > 0 else f" | 账号:{n_live}在线"
             p_txt = " [已冻结写入]" if is_paused else ""
+            if cf_degraded:
+                cf_tip = cf_deg_lbl or "异常"
+            else:
+                cf_tip = "ON" if st["cf_ok"] else "OFF"
             self._tray.title = (
                 f"WinControl MCP [{PROFILES[st['profile']]} | Remote:{st.get('ui_mode', 'off').upper()}]{p_txt} | "
-                f"MCP:{'ON' if st['mcp_ok'] else 'OFF'} | 隧道:{'ON' if st['cf_ok'] else 'OFF'}{c_txt}"
+                f"MCP:{'ON' if st['mcp_ok'] else 'OFF'} | 隧道:{cf_tip}{c_txt}"
             )
             self._tray.update_menu()
 
@@ -3570,8 +3668,17 @@ class WinControlDesktopApp:
         mcp_txt = "MCP (8767): ● 在线" if st["mcp_ok"] else "MCP (8767): ● 离线"
         self._cfg_if_changed("lbl_mcp", self.lbl_mcp, text=mcp_txt, text_color="#22c55e" if st["mcp_ok"] else "#ef4444")
 
-        cf_txt = f"隧道: ● 已连接 (PID {','.join(map(str, st['cf_pids']))})" if st["cf_ok"] else "隧道: ● 未连接"
-        self._cfg_if_changed("lbl_cf", self.lbl_cf, text=cf_txt, text_color="#22c55e" if st["cf_ok"] else "#f59e0b")
+        if st.get("cf_degraded"):
+            deg_lbl = str(st.get("cf_degraded_label") or "异常自愈中")
+            cf_txt = f"隧道: ● {deg_lbl}"
+            cf_col_hex = "#f59e0b"
+        elif st["cf_ok"]:
+            cf_txt = f"隧道: ● 已连接 (PID {','.join(map(str, st['cf_pids']))})"
+            cf_col_hex = "#22c55e"
+        else:
+            cf_txt = "隧道: ● 未连接"
+            cf_col_hex = "#f59e0b"
+        self._cfg_if_changed("lbl_cf", self.lbl_cf, text=cf_txt, text_color=cf_col_hex)
 
         self._cfg_if_changed("btn_auto", self.btn_auto, text="开机自启: 已开启" if st["autostart"] else "开机自启: 未开启")
 

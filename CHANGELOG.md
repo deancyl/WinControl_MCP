@@ -4,6 +4,24 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.4.4] - 2026-12-21
+
+### 专治「隧道进程活着、外面却报 530」的假死自愈 (`tunnel_watchdog.py`, `tray_app.py`)
+- **为什么会有这个问题（大白话）**：以前电脑开着代理软件（TUN / Fake-IP 模式）启动隧道时，`cloudflared.exe` 会把 Cloudflare 边缘节点记成代理分配的虚拟 IP（`198.18.0.0/15`）。等你关掉代理或切换网络后，这两个旧 IP 已经失效，但 `cloudflared` 进程自己并不会退出，而是一直死磕旧 IP 反复握手失败，导致外部 Gemini Web 请求持续报 `530`。旧版托盘只看“进程在不在”，所以界面还亮绿灯「已连接」，不会自动救它。
+- **双保险识别假死（技术细节）**：新增纯 Python 状态机模块 `tunnel_watchdog.py`，不靠单一信号盲猜，而是双信号交叉验证：
+  - **信号 A（日志特征扫描）**：低开销只读 `.logs/cloudflared.log` 尾部 24 KB，并且**只统计最近一次 `Registered tunnel connection` 之后**的报错（历史旧日志自动忽略）；精准捕获 `there are no free edge addresses left to resolve to`（`>= 2` 次）与 `TLS handshake with edge error: EOF` / `Unable to establish connection with Cloudflare edge`（`>= 4` 次），同时标注是否命中 `198.18.0.0/15` Fake-IP 段；
+  - **信号 B（公网 `/health` 实测探针）**：默认每 90 秒探测一次 `public_url/health`（一旦日志疑似异常，15 秒内立即提前复核），精准识别 Cloudflare 隧道侧 `530 / 502 / 503 / 504` 错误；
+  - **零误杀触发策略**：日志异常 + 公网 `530` 双信号命中时立即触发自愈；若日志被轮转/静默，则需连续 2 次公网 `530` 才触发，避免网络瞬间抖动误杀。
+- **只重启隧道、不折腾本地服务 + 指数退避防风暴**：
+  - 触发自愈时通过 `_kill_cloudflared_processes()` 仅结束 `WinControl_MCP` 自身的 `cloudflared.exe` 进程，再由 `start-all.ps1` 重新拉起（强制重新解析真实 DNS），**全程不碰本地 `server.py`（8767 端口）或其他进程**；
+  - 连续自愈冷却按 `90s → 180s → 360s → 600s` 指数退避，防止断网时疯狂重启；一旦公网恢复 `200 OK` 或日志出现新连接注册，退避立刻清零；用户手动点击「停止全部」时严格静默。
+- **界面说真话 + 一键热生效开关**：
+  - 隧道假死或自愈中时，顶部状态栏和托盘图标/提示词实时变为橙色提示（如 `隧道: ● 异常(530·Fake-IP)` / `隧道: ● 假死自愈中...`），不再误报绿灯「已连接」；
+  - 「系统设置 → CF Tunnel Token」下方新增 **「隧道假死自动自愈」** 复选框（`tunnel_watchdog_enabled`，默认开启，热生效，无需重启服务）。
+  - 本次仅升级桌面引擎版本至 `v0.4.4`（`SKILL_VERSION` 保持 `0.4.3`），各端已安装的全局 Skill 无需重复重装。
+
+---
+
 ## [v0.4.3] - 2026-12-16
 
 ### 全端 Agent 生图与 Craft Flow 纯本地协同路由优化 (`delegate_cli.py`, `tray_app.py`)

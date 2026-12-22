@@ -20,7 +20,8 @@ CLI_BAT = Path(r"d:\Google\Workspace\WinControl_MCP\wincontrol.bat")
 
 class TestV043AgentImageRouting(unittest.TestCase):
     def test_version_bumped_to_043(self) -> None:
-        self.assertEqual(delegate_cli.APP_VERSION, "0.4.3")
+        app_tuple = tuple(int(x) for x in delegate_cli.APP_VERSION.split(".")[:3])
+        self.assertGreaterEqual(app_tuple, (0, 4, 3))
         self.assertEqual(delegate_cli.SKILL_VERSION, "0.4.3")
 
     def test_non_antigravity_skills_auto_trigger_on_image_and_flow_intents(self) -> None:
