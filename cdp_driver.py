@@ -1327,8 +1327,10 @@ def _list_ui_mode_buttons_js(selectors: list[str] | None = None) -> str:
 
 
 _MODEL_ALIAS_TOKENS: dict[str, tuple[str, ...]] = {
+    "helium": ("helium", "4 helium"),
     "neon": ("neon", "deeper analysis", "4 neon"),
     "deeper analysis": ("deeper analysis", "neon", "4 neon"),
+    "carbon": ("carbon", "4 carbon"),
     "hydrogen": ("hydrogen", "everyday help", "4 hydrogen"),
     "everyday help": ("everyday help", "hydrogen", "4 hydrogen"),
     "auto": ("auto", "adapts to your needs"),
@@ -1352,7 +1354,7 @@ def _match_model_candidate(option_text: str, cand: str) -> bool:
         return False
     if any(pat.search(tl) for pat in _THINKING_LEVEL_PATTERNS.values()):
         # Avoid accidentally matching Thinking level submenu items (Low/Medium/High) as models
-        if not any(tok in tl for tok in ("neon", "hydrogen", "auto", "gemini", "flash", "pro")):
+        if not any(tok in tl for tok in ("helium", "neon", "carbon", "hydrogen", "auto", "gemini", "flash", "pro")):
             return False
     if cl in tl:
         return True
@@ -1360,6 +1362,22 @@ def _match_model_candidate(option_text: str, cand: str) -> bool:
         if alias in tl:
             return True
     return False
+
+
+def detect_model_downgrade_to_auto(model_candidates: list[str] | None, resolved_model: str) -> str:
+    """Return a non-empty diagnostic code when an explicit strong model was requested but Gemini fell back to Auto."""
+    cands = [str(c or "").strip() for c in (model_candidates or []) if str(c or "").strip()]
+    res = str(resolved_model or "").strip()
+    if not cands or not res:
+        return ""
+    explicit_non_auto = [c for c in cands if c.lower() != "auto"]
+    if not explicit_non_auto or cands[0].lower() == "auto":
+        return ""
+    if any(_match_model_candidate(res, c) for c in explicit_non_auto):
+        return ""
+    if _match_model_candidate(res, "auto"):
+        return "explicit_model_unavailable_or_history_off"
+    return ""
 
 
 def _wait_for_mode_controls(
@@ -3038,6 +3056,8 @@ def run_gemini_web_turn(
             elif resolved_ui_mode == "task":
                 resolved_thinking_level = "task_native"
 
+        model_downgraded_reason = detect_model_downgrade_to_auto(model_candidates, resolved_model)
+
         if on_mode_resolved:
             try:
                 on_mode_resolved({
@@ -3045,6 +3065,7 @@ def run_gemini_web_turn(
                     "resolved_model": resolved_model,
                     "resolved_thinking_level": resolved_thinking_level,
                     "ui_mode_fallback_reason": ui_mode_fallback_reason,
+                    "model_downgraded_reason": model_downgraded_reason,
                 })
             except Exception:
                 pass

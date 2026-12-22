@@ -51,6 +51,8 @@
     "media_min_account_interval_sec": 25,
     "default_model_candidates": [
       "Neon",
+      "Helium",
+      "Carbon",
       "Hydrogen",
       "Auto"
     ],

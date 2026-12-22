@@ -23,11 +23,18 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.4.5"
+APP_VERSION = "0.4.6"
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
 SKILL_VERSION = "0.4.3"
 SKILL_MANAGED_BY = "wincontrol-mcp"
+DEFAULT_MODEL_CANDIDATES: list[str] = ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"]
+
+
+def _strong_model_candidates(model_cands: list[str] | None) -> list[str]:
+    """Return non-Auto strong model candidates preserving configured priority for self-heal escalation."""
+    strong = [str(c or "").strip() for c in (model_cands or []) if str(c or "").strip() and str(c or "").strip().lower() != "auto"]
+    return strong or ["Neon", "Helium", "Carbon", "Hydrogen"]
 
 SESSION_PRESETS: dict[str, dict[str, Any]] = {
     "balanced": {
@@ -301,7 +308,7 @@ def _run_turn_with_self_heal(
                 ws_url=str(cold_tab["webSocketDebuggerUrl"]),
                 ui_mode="task",
                 thinking_level="",
-                model_candidates=["Neon", "Hydrogen"],
+                model_candidates=_strong_model_candidates(model_cands),
                 timeout_sec=max(max_wait, 480.0),
                 idle_timeout_sec=max(idle_sec, 150.0),
             )
@@ -340,7 +347,7 @@ def _run_turn_with_self_heal(
             ws_url=str(cold_tab["webSocketDebuggerUrl"]),
             ui_mode="task",
             thinking_level="",
-            model_candidates=["Neon", "Hydrogen"],
+            model_candidates=_strong_model_candidates(model_cands),
             timeout_sec=max(max_wait, 480.0),
             idle_timeout_sec=max(idle_sec, 150.0),
         )
@@ -610,6 +617,62 @@ def select_account_and_mode(
     return chosen, "bundle_fallback", reason, fix_hint
 
 
+def can_failover_after_rate_limit(
+    *,
+    requested_account: str,
+    is_resume: bool,
+    already_failed_over: bool,
+    turn: dict[str, Any],
+    gateway_tool_calls: int = 0,
+) -> bool:
+    """Strict 5-gate guard: allow at most 1 cross-account failover ONLY when zero side effects occurred."""
+    if str(requested_account or "auto").strip().lower() not in ("", "auto"):
+        return False
+    if is_resume or already_failed_over:
+        return False
+    if str(turn.get("status") or "") != "rate_limited":
+        return False
+    if bool(turn.get("external_closed")) or bool(turn.get("images")):
+        return False
+    if int(gateway_tool_calls or 0) > 0:
+        return False
+    return True
+
+
+def select_failover_account(
+    cfg: dict[str, Any],
+    *,
+    failed_account_id: str,
+    exec_mode: str,
+    cooldowns: dict[str, Any],
+    tunnel_online: bool,
+) -> dict[str, Any] | None:
+    """Pick one healthy backup account (excluding failed_account_id) matching exec_mode readiness."""
+    accounts = get_accounts(cfg)
+    public_url = str(cfg.get("public_url", "") or "").strip()
+    failed_low = str(failed_account_id or "").strip().lower()
+
+    for a in accounts:
+        aid = str(a.get("id", "default") or "default")
+        if aid.strip().lower() == failed_low:
+            continue
+        if exec_mode == "image_gen":
+            if get_account_image_cooldown(cooldowns, aid) == 0:
+                return a
+            continue
+        g_rem, c_rem, t_rem = get_account_mode_cooldowns(cooldowns, aid)
+        eff_cd = min(c_rem, t_rem) if g_rem == 0 else g_rem
+        if eff_cd > 0:
+            continue
+        if exec_mode == "mcp_duplex":
+            rd = cdp_driver.probe_account_readiness(a, tunnel_online=tunnel_online, public_url=public_url)
+            if rd.get("mcp_ready"):
+                return a
+        else:
+            return a
+    return None
+
+
 def _print_result(data: dict[str, Any], fmt: str = "json") -> None:
     if fmt == "json":
         print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -758,7 +821,7 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
 
         nonce = uuid.uuid4().hex[:10]
         start_tag, end_tag = cdp_driver.result_delimiters(nonce)
-        model_cands = list(task.get("model_candidates") or dcfg.get("default_model_candidates") or ["Neon", "Hydrogen", "Auto"])
+        model_cands = list(task.get("model_candidates") or dcfg.get("default_model_candidates") or DEFAULT_MODEL_CANDIDATES)
         mention_app = ""
         image_out_dir: Path | None = None
         image_filename_stem = ""
@@ -1024,6 +1087,82 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             can_retry_send_not_submitted_fn=_can_retry_send_not_submitted,
         )
 
+        # v0.4.6 Bounded single-hop cross-account failover (strictly zero side effects + account=auto)
+        req_acc_name = str(task.get("account_id", "auto") or "auto")
+        gw_calls_for_failover = int(live_prog.get("mcp_calls", 0) or 0)
+        if exec_mode == "mcp_duplex" and turn.get("status") == "rate_limited" and gw_calls_for_failover == 0:
+            try:
+                _, polled_calls, started_flag = _poll_gateway_progress()
+                gw_calls_for_failover = max(gw_calls_for_failover, int(polled_calls or 0))
+                if started_flag:
+                    gw_calls_for_failover = max(gw_calls_for_failover, 1)
+            except Exception:
+                gw_calls_for_failover = 1
+
+        if can_failover_after_rate_limit(
+            requested_account=req_acc_name,
+            is_resume=is_resume_turn,
+            already_failed_over=False,
+            turn=turn,
+            gateway_tool_calls=gw_calls_for_failover,
+        ):
+            alt_acc = select_failover_account(
+                cfg,
+                failed_account_id=acc_id,
+                exec_mode=exec_mode,
+                cooldowns=gw.list_cooldowns(),
+                tunnel_online=tunnel_ok,
+            )
+            if alt_acc is not None:
+                prev_acc_id = acc_id
+                ok_alt_ch, alt_ch_msg = _ensure_account_chrome(gw, alt_acc, chrome_path=chrome_path, visible=False)
+                if ok_alt_ch:
+                    acc = alt_acc
+                    acc_id = str(acc.get("id", "default"))
+                    port = int(acc.get("cdp_port", 9222) or 9222)
+                    authuser = acc.get("authuser")
+                    bmode = str(acc.get("browser_mode", "managed_profile") or "managed_profile")
+                    if exec_mode == "mcp_duplex":
+                        mention_app = str(acc.get("app_mention", "WinControl") or "WinControl").lstrip("@")
+                    strategy = resolve_web_session_strategy(
+                        cfg,
+                        acc,
+                        task,
+                        exec_mode,
+                        cooldowns=gw.list_cooldowns(),
+                        explicit_max_wait=getattr(args, "max_wait_sec", None),
+                        explicit_idle_timeout=getattr(args, "idle_timeout_sec", None),
+                    )
+                    if exec_mode == "image_gen":
+                        gw.media_guard("start", account_id=acc_id)
+                    gw.update_task({"task_id": task_id, "resolved_account": acc_id})
+                    _emit_notice(f"账号 {prev_acc_id} 触发限流（已确认零副作用），自动切换备用账号 {acc_id} 接力执行。")
+                    _stderr_progress(f"account_failover task={task_id} from={prev_acc_id} to={acc_id} mode={exec_mode}")
+                    turn = _run_turn_with_self_heal(
+                        acc_id=acc_id,
+                        strategy=strategy,
+                        model_cands=model_cands,
+                        open_tab_fn=_open_tab,
+                        run_turn_fn=_run_one_turn,
+                        set_cooldown_fn=lambda k, sec, r: gw.set_cooldown(k, sec, r),
+                        notice_fn=_emit_notice,
+                        is_resume=is_resume_turn,
+                        cooldown_channel="image" if exec_mode == "image_gen" else "",
+                        can_retry_send_not_submitted_fn=_can_retry_send_not_submitted,
+                    )
+                    turn["account_failover_from"] = prev_acc_id
+                else:
+                    _emit_notice(f"备用账号 {alt_acc.get('id', '')} 浏览器未就绪，跳过切换：{alt_ch_msg}")
+
+        model_downgraded_reason = str(
+            turn.get("model_downgraded_reason")
+            or cdp_driver.detect_model_downgrade_to_auto(model_cands, str(turn.get("resolved_model") or ""))
+        )
+        if model_downgraded_reason:
+            _emit_notice(
+                "检测到当前账号未能选中指定模型并回退为 Auto，请确认该账号的 Google Gemini 历史记录（Activity）已开启。"
+            )
+
         upd_meta: dict[str, Any] = {"task_id": task_id}
         if turn.get("resolved_model"):
             upd_meta["resolved_model"] = turn["resolved_model"]
@@ -1035,6 +1174,8 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             upd_meta["ui_mode_fallback_reason"] = turn["ui_mode_fallback_reason"]
         if turn.get("mode_escalated_reason"):
             upd_meta["mode_escalated_reason"] = turn["mode_escalated_reason"]
+        if model_downgraded_reason:
+            upd_meta["model_downgraded_reason"] = model_downgraded_reason
         if turn.get("conversation_url"):
             upd_meta["conversation_url"] = turn["conversation_url"]
         if turn.get("diag_path"):

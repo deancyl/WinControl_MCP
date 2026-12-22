@@ -4,6 +4,22 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.4.6] - 2026-12-22
+
+### Helium/Carbon 全链路模型适配 + 防降智诊断 + 受控多账号单次 Failover (`cdp_driver.py`, `delegate_cli.py`, `tray_app.py`)
+- **补齐最新 `Helium` / `Carbon` 模型全链路支持**：
+  - 扩展 `cdp_driver.py` 的 `_MODEL_ALIAS_TOKENS` 与 `_match_model_candidate()` 防 Thinking-level 误过滤白名单，新增 `Helium`（`4 Helium`）与 `Carbon`（`4 Carbon`）精准匹配；
+  - 解除 `delegate_cli.py` 自愈升级路径对 `["Neon", "Hydrogen"]` 的硬编码，新增 `_strong_model_candidates()` 自动继承用户配置的强模型优先顺序；
+  - 新装/空配置默认模型回退顺序更新为 `Neon, Helium, Carbon, Hydrogen, Auto`（**绝不覆盖用户现有 `config.json` 自定义顺序**）。
+- **防降智只读诊断 & 防记忆串味提示（不破坏 `/wincontrol-resume`）**：
+  - 针对 Google 近期“关闭 Gemini History 会强制降智回 Auto”的策略变动，新增 `detect_model_downgrade_to_auto()`：当请求显式强模型（如 `Helium`/`Neon`/`Carbon`）却实际落回 `Auto` 时，自动向 CLI 与任务元数据透传非阻断诊断提示，提醒核查账号 Gemini Activity 历史记录开关；
+  - 在控制台「账号与接入」卡片新增精简防降智与关闭跨对话记忆（Personal Intelligence）提示；刻意保留网页会话不做自动删除，确保 `/wincontrol-resume` 续聊与连续参考图改图 100% 稳定。
+- **受控多账号单次 Failover（严守“零副作用”防双扣门禁）**：
+  - 新增 `can_failover_after_rate_limit()` 与 `select_failover_account()`：仅在自动选号（`account=auto`）、非续聊、当前账号中途命中 `rate_limited` **且确认零副作用（零网关工具调用、无已出图文件、未外部结案）** 时，自动最多切换 1 次健康备选账号接力完成任务；已提交写盘或已出图任务严格禁止 Failover，彻底杜绝双倍扣额或重复写入。
+- 本次仅升级桌面引擎版本至 `v0.4.6`（`SKILL_VERSION` 保持 `0.4.3`），各端已安装的全局 Skill 无需重装。
+
+---
+
 ## [v0.4.5] - 2026-12-22
 
 ### 根治「未认领公网连接」反复弹出 + 一键「重连隧道」按钮 + 顶部状态栏提示修复 (`server.py`, `tray_app.py`, `delegate_cli.py`)

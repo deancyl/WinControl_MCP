@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.4.5 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.4.6 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -626,7 +626,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.4.5")
+        self.root.title("WinControl MCP 控制台 v0.4.6")
         self.root.geometry("980x730")
         self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
@@ -742,7 +742,7 @@ class WinControlDesktopApp:
         title_txt_box = ctk.CTkFrame(title_box, fg_color="transparent")
         title_txt_box.pack(side="left")
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
-        self._default_subtitle = "统一双工桌面引擎 v0.4.5 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + 隧道自愈"
+        self._default_subtitle = "统一双工桌面引擎 v0.4.6 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + 隧道自愈"
         self._default_subtitle_color = "#94a3b8"
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
@@ -1187,7 +1187,7 @@ class WinControlDesktopApp:
         self.ent_max_out.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
 
         ctk.CTkLabel(del_box, text="模型回退顺序", font=ctk.CTkFont(size=11)).grid(row=1, column=0, padx=(10, 6), pady=4, sticky="w")
-        self.ent_model_cands = ctk.CTkEntry(del_box, placeholder_text="逗号分隔，默认: Neon, Hydrogen, Auto")
+        self.ent_model_cands = ctk.CTkEntry(del_box, placeholder_text="逗号分隔，默认: Neon, Helium, Carbon, Hydrogen, Auto")
         self.ent_model_cands.grid(row=1, column=1, columnspan=2, padx=(0, 10), pady=4, sticky="ew")
         self.ent_model_cands.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
 
@@ -1408,7 +1408,7 @@ class WinControlDesktopApp:
         self.ent_human_grace.insert(0, str(int(dcfg.get("human_grace_sec", 120) or 120)))
         self.ent_max_out.delete(0, "end")
         self.ent_max_out.insert(0, str(int(cfg.get("max_output_chars", 8000) or 8000)))
-        cands = dcfg.get("default_model_candidates") or ["Neon", "Hydrogen", "Auto"]
+        cands = dcfg.get("default_model_candidates") or ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"]
         _set_entry_preserve_placeholder(self.ent_model_cands, ", ".join(str(x) for x in cands if str(x).strip()))
         _set_entry_preserve_placeholder(self.ent_chrome_path, str(dcfg.get("chrome_path", "") or "").strip())
         _set_entry_preserve_placeholder(self.ent_img_out_dir, str(dcfg.get("image_output_dir", "") or "").strip())
@@ -2175,7 +2175,17 @@ class WinControlDesktopApp:
         ctk.CTkButton(a_hdr, text="+ 添加账号", width=88, height=24, fg_color="#1d4ed8", hover_color="#1e40af", command=lambda: self._open_account_editor(None)).pack(side="right", padx=4)
 
         self.delegate_acc_frame = ctk.CTkFrame(acc_card, fg_color="transparent", height=0)
-        self.delegate_acc_frame.pack(fill="x", padx=8, pady=(0, 6))
+        self.delegate_acc_frame.pack(fill="x", padx=8, pady=(0, 4))
+
+        ctk.CTkLabel(
+            acc_card,
+            text="提示：Google 要求开启 Gemini 历史记录（Activity）才能使用满血 Helium/Neon 模型；建议在网页端关闭「记忆 / Personal Intelligence」防多项目上下文串味。",
+            font=ctk.CTkFont(size=11),
+            text_color="#64748b",
+            anchor="w",
+            justify="left",
+            wraplength=820,
+        ).pack(fill="x", padx=12, pady=(0, 4))
 
         # Unclaimed remote MCP connections banner (dynamically packed ONLY when anonymous remote clients exist)
         self.unclaimed_frame = ctk.CTkFrame(acc_card, fg_color="transparent", height=0)
