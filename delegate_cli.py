@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.4.4"
+APP_VERSION = "0.4.5"
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
 SKILL_VERSION = "0.4.3"

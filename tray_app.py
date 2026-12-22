@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.4.4 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.4.5 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -626,7 +626,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.4.4")
+        self.root.title("WinControl MCP 控制台 v0.4.5")
         self.root.geometry("980x730")
         self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
@@ -670,6 +670,7 @@ class WinControlDesktopApp:
         self._user_stopped = False
         self._cf_healing = False
         self._last_cf_heal_ts = 0.0
+        self._subtitle_restore_after_id: str | None = None
         self._tunnel_watchdog = tunnel_watchdog.TunnelWatchdog()
         self._delegate_snap: dict[str, Any] = {}
         self._delegate_probe: list[dict[str, Any]] = []
@@ -741,10 +742,12 @@ class WinControlDesktopApp:
         title_txt_box = ctk.CTkFrame(title_box, fg_color="transparent")
         title_txt_box.pack(side="left")
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
+        self._default_subtitle = "统一双工桌面引擎 v0.4.5 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + 隧道自愈"
+        self._default_subtitle_color = "#94a3b8"
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
-            text="统一双工桌面引擎 v0.4.4 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + 隧道自愈",
-            text_color="#94a3b8",
+            text=self._default_subtitle,
+            text_color=self._default_subtitle_color,
             font=ctk.CTkFont(size=12),
             anchor="w",
             justify="left",
@@ -766,8 +769,22 @@ class WinControlDesktopApp:
         self.lbl_mcp = ctk.CTkLabel(bar, text="MCP (8767): 检测中...", font=ctk.CTkFont(size=13, weight="bold"))
         self.lbl_mcp.grid(row=0, column=0, padx=(14, 6), pady=10, sticky="w")
 
-        self.lbl_cf = ctk.CTkLabel(bar, text="隧道: 检测中...", font=ctk.CTkFont(size=13, weight="bold"))
-        self.lbl_cf.grid(row=0, column=1, padx=6, pady=10, sticky="w")
+        cf_strip = ctk.CTkFrame(bar, fg_color="transparent")
+        cf_strip.grid(row=0, column=1, padx=6, pady=8, sticky="w")
+        self.lbl_cf = ctk.CTkLabel(cf_strip, text="隧道: 检测中...", font=ctk.CTkFont(size=13, weight="bold"))
+        self.lbl_cf.pack(side="left", padx=(0, 8))
+        self.btn_reconnect_tunnel = ctk.CTkButton(
+            cf_strip,
+            text="重连隧道",
+            height=24,
+            width=68,
+            fg_color="#1e293b",
+            hover_color="#0284c7",
+            text_color="#cbd5e1",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            command=self._reconnect_tunnel_manual,
+        )
+        self.btn_reconnect_tunnel.pack(side="left")
 
         self.btn_clients_pill = ctk.CTkButton(
             bar,
@@ -1946,7 +1963,14 @@ class WinControlDesktopApp:
         self._bg_action(act)
 
     def _bg_action(self, action: str) -> None:
-        self.lbl_sub.configure(text=f"正在执行: {action}...")
+        action_labels = {
+            "start": "启动服务与隧道",
+            "stop": "停止全部服务",
+            "restart": "重启服务与隧道",
+            "enable_autostart": "开启开机自启",
+            "disable_autostart": "关闭开机自启",
+        }
+        self._set_subtitle_flash(f"正在{action_labels.get(action, action)}...", color="#38bdf8", auto_restore_sec=0)
 
         def worker() -> None:
             if action == "start":
@@ -1968,11 +1992,74 @@ class WinControlDesktopApp:
                 self._autostart_cached = _query_autostart()
             else:
                 rc, out = 1, "unknown action"
-            msg = out.splitlines()[-1] if out else f"{action} rc={rc}"
-            self.root.after(0, lambda: self.lbl_sub.configure(text=msg[:120]))
+            raw_last = out.splitlines()[-1].strip() if out else f"{action} rc={rc}"
+            if rc == 0:
+                ok_map = {
+                    "start": "本地服务与 Cloudflare 隧道已就绪",
+                    "stop": "已停止本地服务与隧道",
+                    "restart": "本地服务与 Cloudflare 隧道已重启就绪",
+                    "enable_autostart": "已开启 Windows 开机静默自启",
+                    "disable_autostart": "已关闭 Windows 开机自启",
+                }
+                msg = ok_map.get(action, raw_last)
+                color = "#22c55e"
+            else:
+                msg = f"{action_labels.get(action, action)}失败: {raw_last}"
+                color = "#fbbf24"
+            self.root.after(0, lambda m=msg, c=color: self._set_subtitle_flash(m, color=c, auto_restore_sec=6.0))
             self._refresh_once()
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _reconnect_tunnel_manual(self) -> None:
+        if self._cf_healing:
+            self._set_subtitle_flash("隧道正在重连中，请稍候...", color="#fbbf24", auto_restore_sec=4.0)
+            return
+        cfg = _read_cfg()
+        if len(str(cfg.get("cloudflare_tunnel_token", "")).strip()) <= 10:
+            self._set_subtitle_flash("尚未配置 CF Tunnel Token，请先在「系统设置」中填写", color="#fbbf24", auto_restore_sec=6.0)
+            return
+        self._user_stopped = False
+        self._cf_healing = True
+        self._last_cf_heal_ts = time.monotonic()
+        self._set_subtitle_flash("正在单独重连 Cloudflare 隧道（不影响本地 8767 服务）...", color="#38bdf8", auto_restore_sec=0)
+        try:
+            self.btn_reconnect_tunnel.configure(state="disabled", text="重连中...")
+        except Exception:
+            pass
+
+        def _worker() -> None:
+            ok = False
+            detail = ""
+            try:
+                _append_tunnel_heal_log("manual reconnect triggered from GUI")
+                killed = _kill_cloudflared_processes()
+                _append_tunnel_heal_log(f"manual reconnect terminated cloudflared pids={killed}")
+                self._tunnel_watchdog.reset_backoff()
+                time.sleep(0.8)
+                rc, out = _run_ps("start-all.ps1", timeout=120)
+                ok = rc == 0
+                if not ok:
+                    detail = out.splitlines()[-1].strip() if out else f"rc={rc}"
+            except Exception as exc:
+                detail = str(exc)
+            finally:
+                self._cf_healing = False
+
+                def _finish_ui() -> None:
+                    try:
+                        self.btn_reconnect_tunnel.configure(state="normal", text="重连隧道")
+                    except Exception:
+                        pass
+                    if ok:
+                        self._set_subtitle_flash("隧道已单独重连（本地 8767 服务未中断）", color="#22c55e", auto_restore_sec=6.0)
+                    else:
+                        self._set_subtitle_flash(f"隧道重连失败: {detail}", color="#fbbf24", auto_restore_sec=8.0)
+
+                self.root.after(0, _finish_ui)
+                self.root.after(200, lambda: threading.Thread(target=self._refresh_once, daemon=True).start())
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_tab_changed(self) -> None:
         tab = self.tabs.get()
@@ -1996,9 +2083,28 @@ class WinControlDesktopApp:
     # ------------------------------------------------------------------
     # v0.3.1 Unified Accounts, Local AI Switches & Activity Stream
     # ------------------------------------------------------------------
-    def _set_subtitle_flash(self, msg: str) -> None:
+    def _restore_default_subtitle(self) -> None:
+        self._subtitle_restore_after_id = None
         try:
-            self.lbl_sub.configure(text=str(msg)[:120])
+            self.lbl_sub.configure(text=self._default_subtitle, text_color=self._default_subtitle_color)
+        except Exception:
+            pass
+
+    def _set_subtitle_flash(self, msg: str, color: str | None = None, auto_restore_sec: float = 6.0) -> None:
+        try:
+            if self._subtitle_restore_after_id is not None:
+                try:
+                    self.root.after_cancel(self._subtitle_restore_after_id)
+                except Exception:
+                    pass
+                self._subtitle_restore_after_id = None
+            use_color = color or self._default_subtitle_color
+            self.lbl_sub.configure(text=str(msg)[:120], text_color=use_color)
+            if auto_restore_sec and auto_restore_sec > 0:
+                self._subtitle_restore_after_id = self.root.after(
+                    int(auto_restore_sec * 1000),
+                    self._restore_default_subtitle,
+                )
         except Exception:
             pass
 
@@ -2349,6 +2455,11 @@ class WinControlDesktopApp:
             cid = str(bucket.get("primary_client_id", "") or "")
             if cid:
                 client_ids = [cid]
+        gkey = str(bucket.get("group_key", "") or "").strip()
+        if gkey.startswith("default:") and gkey not in client_ids:
+            # Persist bucket-level default entry mapping so rotating Gemini sessions / Google egress IPs
+            # are automatically claimed under target_acc_label instead of reappearing as unclaimed.
+            client_ids = [gkey] + client_ids
         if not client_ids:
             return
 
@@ -3515,17 +3626,29 @@ class WinControlDesktopApp:
             heal_summary = tw_decision.summary_cn
 
             def _heal_tunnel() -> None:
+                healed_ok = False
                 try:
                     _append_tunnel_heal_log(f"action={heal_action} reason={heal_reason} — {heal_summary}")
                     if heal_summary:
-                        self.root.after(0, lambda msg=heal_summary: self.lbl_sub.configure(text=msg, text_color="#fbbf24"))
+                        self.root.after(0, lambda msg=heal_summary: self._set_subtitle_flash(msg, color="#fbbf24", auto_restore_sec=0))
                     if heal_action == "restart_tunnel":
                         killed = _kill_cloudflared_processes()
                         _append_tunnel_heal_log(f"terminated stale cloudflared pids={killed}")
                         time.sleep(1.0)
-                    _run_ps("start-all.ps1", timeout=120)
+                    rc, _ = _run_ps("start-all.ps1", timeout=120)
+                    healed_ok = rc == 0
                 finally:
                     self._cf_healing = False
+                    if healed_ok:
+                        self.root.after(
+                            0,
+                            lambda: self._set_subtitle_flash("隧道已自动重连恢复（本地 8767 服务未中断）", color="#22c55e", auto_restore_sec=6.0),
+                        )
+                    else:
+                        self.root.after(
+                            0,
+                            lambda: self._set_subtitle_flash("隧道自动重连未成功，稍后将按退避策略重试", color="#fbbf24", auto_restore_sec=8.0),
+                        )
                     self.root.after(200, lambda: threading.Thread(target=self._refresh_once, daemon=True).start())
 
             threading.Thread(target=_heal_tunnel, daemon=True).start()
@@ -3679,6 +3802,17 @@ class WinControlDesktopApp:
             cf_txt = "隧道: ● 未连接"
             cf_col_hex = "#f59e0b"
         self._cfg_if_changed("lbl_cf", self.lbl_cf, text=cf_txt, text_color=cf_col_hex)
+        if not self._cf_healing:
+            need_attn = bool(st.get("cf_degraded")) or (not bool(st["cf_ok"]))
+            self._cfg_if_changed(
+                "btn_reconnect_tunnel",
+                self.btn_reconnect_tunnel,
+                text="重连隧道",
+                state="normal",
+                fg_color="#b45309" if need_attn else "#1e293b",
+                hover_color="#d97706" if need_attn else "#0284c7",
+                text_color="#ffffff" if need_attn else "#cbd5e1",
+            )
 
         self._cfg_if_changed("btn_auto", self.btn_auto, text="开机自启: 已开启" if st["autostart"] else "开机自启: 未开启")
 

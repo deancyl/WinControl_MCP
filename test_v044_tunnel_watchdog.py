@@ -24,7 +24,8 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
 
 class TestV044TunnelWatchdog(unittest.TestCase):
     def test_version_and_config_example_defaults(self) -> None:
-        self.assertEqual(delegate_cli.APP_VERSION, "0.4.4")
+        ver_tuple = tuple(int(x) for x in delegate_cli.APP_VERSION.split("."))
+        self.assertGreaterEqual(ver_tuple, (0, 4, 4))
         cfg_ex = json.loads((Path(__file__).resolve().parent / "config.example.json").read_text(encoding="utf-8"))
         self.assertTrue(cfg_ex.get("tunnel_watchdog_enabled"))
 

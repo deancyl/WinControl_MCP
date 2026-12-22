@@ -4623,6 +4623,14 @@ def _save_client_alias(client_id: str, account: str, task: str = "") -> tuple[st
         if rec is not None and not rec.is_named:
             rec.account = acc
             rec.task_name = tsk
+        if client_id.startswith("default:"):
+            for other in _CLIENTS.values():
+                if not other.is_named and not other.is_local and not other.account:
+                    gkey, _ = _resolve_default_group_key(other.user_agent, other.client_info)
+                    if gkey == client_id:
+                        other.account = acc
+                        if tsk and not other.task_name:
+                            other.task_name = tsk
     _bump_clients_version()
     return acc, tsk
 
@@ -4726,6 +4734,11 @@ def _effective_account_for(rec: ClientSessionInfo) -> tuple[str, str, bool]:
         return al["account"], al.get("task", "") or rec.task_name, True
     if rec.account:
         return rec.account, rec.task_name, True
+    if not rec.is_local:
+        gkey, _ = _resolve_default_group_key(rec.user_agent, rec.client_info)
+        gal = aliases.get(gkey)
+        if gal and gal.get("account"):
+            return gal["account"], gal.get("task", "") or rec.task_name, True
     return "", rec.task_name, False
 
 

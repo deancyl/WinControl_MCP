@@ -4,6 +4,25 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.4.5] - 2026-12-22
+
+### 根治「未认领公网连接」反复弹出 + 一键「重连隧道」按钮 + 顶部状态栏提示修复 (`server.py`, `tray_app.py`, `delegate_cli.py`)
+- **点「归入账号」不再反复弹出（大白话 + 技术细节）**：
+  - **为什么以前点很多次还会再弹**：当 Gemini Web 绑定的是默认入口 URL（不带 `/mcp/<账号>` 后缀）时，每次新开会话或 Google 出口 IP 池轮换，`server.py` 都会生成新的临时 `client_id`（`sess:xxxx` / `net:x.x.x.*`）。旧版点「归入」只把当次那几个临时 ID 写进 `config.json` 的 `client_aliases`，没把默认入口桶 `default:gemini` 本身记住，所以一换会话或 IP 就又被打回“未认领”。
+  - **彻底根治**：
+    - `tray_app.py` 的 `_claim_unclaimed_client()` 在提交归入时自动附带 `default:*` 桶级键（如 `default:gemini`）一并持久化；
+    - `server.py` 的 `_effective_account_for()` 在精确 `client_id` 未命中时，自动回退匹配 `aliases.get(default_group_key)`（严格限定非本机连接，避免误套 `localhost`）；
+    - `_save_client_alias()` 写入 `default:*` 桶映射时，同步将内存中同桶未认领连接即时归入目标账号，后续无论如何换会话、换出口 IP 或重启服务都不再反复弹窗。
+- **顶部状态栏新增独立「重连隧道」快捷按钮**：
+  - 紧邻状态栏 `隧道: ● 已连接 (PID ...)` 右侧新增 **`重连隧道`** 按钮；正常时低调深灰显示，隧道断连或假死降级时自动高亮为橙色提醒；
+  - 点击触发 `_reconnect_tunnel_manual()`：防重入保护下仅结束本仓库的 `cloudflared.exe`、调用 `TunnelWatchdog.reset_backoff()` 清零退避冷却并重新拉起隧道，**全程不影响本地 `8767` 服务**。
+- **修复顶部副标题永久卡黄 & 暴露英文脚本日志的 UI Bug**：
+  - 修复 v0.4.4 隧道看门狗触发自愈后将 `lbl_sub` 改为告警黄 `#fbbf24` 却未还原、导致后续点「启动全部」把 `start-all.ps1` 原始英文行 `[OK] cloudflared tunnel already running` 顶着黄色一直挂在顶部的问题；
+  - 统一 `_set_subtitle_flash(msg, color, auto_restore_sec=6.0)`：每次提示均显式设置文字颜色并在 **6 秒后自动回退**为默认灰蓝 `#94a3b8` 与默认副标题；`_bg_action()` 与 `_heal_tunnel()` 全部转为中文友好提示。
+- 本次仅升级桌面引擎版本至 `v0.4.5`（`SKILL_VERSION` 保持 `0.4.3`），各端已安装的全局 Skill 无需重装。
+
+---
+
 ## [v0.4.4] - 2026-12-21
 
 ### 专治「隧道进程活着、外面却报 530」的假死自愈 (`tunnel_watchdog.py`, `tray_app.py`)
