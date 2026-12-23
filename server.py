@@ -6,6 +6,7 @@ import ast
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
+import copy
 import datetime
 import difflib
 import fnmatch
@@ -72,10 +73,79 @@ CHECKPOINT_STORE = checkpoints.CheckpointStore(CHECKPOINT_DIR)
 RUNTIME_DIR = BASE_DIR / ".runtime"
 
 
+_CFG_CACHE_LOCK = threading.Lock()
+_CFG_CACHE_KEY: tuple[str, int, int] = ("", -1, -1)
+_CFG_CACHE_DATA: dict[str, Any] = {}
+
+
 def _load_config() -> dict[str, Any]:
-    if not CONFIG_PATH.is_file():
-        raise RuntimeError(f"Missing config file: {CONFIG_PATH}")
-    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    """Thread-safe hot-cached config loader keyed by (CONFIG_PATH, st_mtime_ns, st_size)."""
+    global _CFG_CACHE_KEY, _CFG_CACHE_DATA
+    cp_str = str(CONFIG_PATH)
+    with _CFG_CACHE_LOCK:
+        if not CONFIG_PATH.is_file():
+            raise RuntimeError(f"Missing config file: {CONFIG_PATH}")
+        try:
+            st = CONFIG_PATH.stat()
+        except OSError as exc:
+            raise RuntimeError(f"Cannot stat config file: {CONFIG_PATH}") from exc
+        key = (cp_str, st.st_mtime_ns, st.st_size)
+        if key == _CFG_CACHE_KEY and _CFG_CACHE_DATA:
+            return copy.deepcopy(_CFG_CACHE_DATA)
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            _CFG_CACHE_KEY = key
+            _CFG_CACHE_DATA = copy.deepcopy(data)
+        return data
+
+
+def _update_config_atomic(mutator: Any, *, retries: int = 3) -> bool:
+    """Atomically mutate CONFIG_PATH under _CONFIG_WRITE_LOCK using sibling temp + os.replace."""
+    global _CFG_CACHE_KEY, _CFG_CACHE_DATA
+    with _CONFIG_WRITE_LOCK:
+        if not CONFIG_PATH.is_file():
+            data: dict[str, Any] = {}
+        else:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        should_write = bool(mutator(data))
+        if not should_write:
+            return False
+        raw = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        tmp = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        last_exc: Exception | None = None
+        try:
+            tmp.write_text(raw, encoding="utf-8")
+            for attempt in range(max(1, retries)):
+                try:
+                    os.replace(tmp, CONFIG_PATH)
+                    break
+                except PermissionError as exc:
+                    last_exc = exc
+                    if attempt + 1 < retries:
+                        time.sleep(0.05 * (attempt + 1))
+            else:
+                if last_exc is not None:
+                    raise last_exc
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        try:
+            st = CONFIG_PATH.stat()
+            new_key = (str(CONFIG_PATH), st.st_mtime_ns, st.st_size)
+        except OSError:
+            new_key = ("", -1, -1)
+        with _CFG_CACHE_LOCK:
+            _CFG_CACHE_KEY = new_key
+            _CFG_CACHE_DATA = copy.deepcopy(data)
+        _PROFILE_CACHE["mtime_ns"] = -1
+        _PROFILE_CACHE["size"] = -1
+        _ALIASES_CACHE["key"] = ("", -1, -1)
+        return True
 
 
 CFG = _load_config()
@@ -227,7 +297,8 @@ _READONLY_CHAIN_UNSAFE_RE = re.compile(r"[&|`><\r\n]|[$]\(")
 _AUDIT_LOCK = threading.Lock()
 _CONFIG_WRITE_LOCK = threading.Lock()
 _PROFILE_CACHE: dict[str, Any] = {
-    "mtime": 0.0,
+    "mtime_ns": -1,
+    "size": -1,
     "profile": str(CFG.get("security_profile", "L0" if CFG.get("read_only_mode", False) else "L3")).upper(),
     "l2_allowlist": [str(x).lower() for x in CFG.get("l2_allowlist", DEFAULT_L2_ALLOWLIST)],
     "ui_remote_mode": str(CFG.get("ui_remote_mode", "off")).strip().lower(),
@@ -243,9 +314,10 @@ _PROFILE_CACHE: dict[str, Any] = {
 def _get_security_state() -> tuple[str, list[str]]:
     """Hot-reload security_profile (with timed L3 lease auto-fallback), l2_allowlist, writes_paused & vision cfg."""
     try:
-        mt = CONFIG_PATH.stat().st_mtime
-        if mt != _PROFILE_CACHE["mtime"]:
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        st = CONFIG_PATH.stat()
+        mt_ns, fsize = st.st_mtime_ns, st.st_size
+        if mt_ns != _PROFILE_CACHE["mtime_ns"] or fsize != _PROFILE_CACHE.get("size", -1):
+            data = _load_config()
             prof = str(data.get("security_profile", "")).strip().upper()
             if prof not in {"L0", "L1", "L2", "L3"}:
                 prof = "L0" if data.get("read_only_mode", False) else "L3"
@@ -264,8 +336,9 @@ def _get_security_state() -> tuple[str, list[str]]:
             _PROFILE_CACHE["vision_base_url"] = vision_helper.validate_vision_base_url(data.get("vision_base_url", ""))
             _PROFILE_CACHE["vision_model"] = vision_helper.validate_vision_model(data.get("vision_model", ""))
             _PROFILE_CACHE["vision_api_key"] = vision_helper.validate_vision_api_key(data.get("vision_api_key", ""))
-            _PROFILE_CACHE["mtime"] = mt
-    except OSError:
+            _PROFILE_CACHE["mtime_ns"] = mt_ns
+            _PROFILE_CACHE["size"] = fsize
+    except (OSError, RuntimeError):
         pass
 
     prof = str(_PROFILE_CACHE["profile"])
@@ -276,12 +349,12 @@ def _get_security_state() -> tuple[str, list[str]]:
         # Lease expired: clear it once in config.json so UI/status stays accurate
         _PROFILE_CACHE["lease_until"] = 0.0
         try:
-            with _CONFIG_WRITE_LOCK:
-                data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            def _clear_l3(data: dict[str, Any]) -> bool:
                 if float(data.get("l3_lease_until", 0) or 0) > 0:
                     data["l3_lease_until"] = 0
-                    CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                    _PROFILE_CACHE["mtime"] = CONFIG_PATH.stat().st_mtime
+                    return True
+                return False
+            _update_config_atomic(_clear_l3)
         except Exception:
             pass
     return prof, list(_PROFILE_CACHE["l2_allowlist"])
@@ -383,15 +456,14 @@ def _resolve_workspace_note_dir(work_dir: Path) -> tuple[Path, str, str]:
 
 def _set_writes_paused(paused: bool) -> bool:
     val = bool(paused)
-    with _CONFIG_WRITE_LOCK:
-        _PROFILE_CACHE["writes_paused"] = val
-        try:
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8")) if CONFIG_PATH.is_file() else {}
+    try:
+        def _set_pause(data: dict[str, Any]) -> bool:
             data["writes_paused"] = val
-            CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            _PROFILE_CACHE["mtime"] = CONFIG_PATH.stat().st_mtime
-        except Exception:
-            pass
+            return True
+        if _update_config_atomic(_set_pause):
+            _PROFILE_CACHE["writes_paused"] = val
+    except Exception:
+        pass
     _audit("writes_paused", f"paused={val}")
     _bump_clients_version()
     return val
@@ -419,11 +491,13 @@ def _get_ui_remote_state() -> str:
         _PROFILE_CACHE["ui_remote_mode"] = "off"
         mode = "off"
         try:
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if float(data.get("ui_remote_lease_until", 0) or 0) > 0 or data.get("ui_remote_mode") == "control":
-                data["ui_remote_lease_until"] = 0
-                data["ui_remote_mode"] = "off"
-                CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            def _clear_ui_lease(data: dict[str, Any]) -> bool:
+                if float(data.get("ui_remote_lease_until", 0) or 0) > 0 or data.get("ui_remote_mode") == "control":
+                    data["ui_remote_lease_until"] = 0
+                    data["ui_remote_mode"] = "off"
+                    return True
+                return False
+            _update_config_atomic(_clear_ui_lease)
         except Exception:
             pass
     if prof == "L0" and mode == "control":
@@ -471,16 +545,16 @@ def _request_desktop_approval(tool: str, detail: str, timeout_sec: float = 30.0)
                 st = cur.get("status", "pending")
                 if st in ("allow_once", "allow_lease_15m", "allow_ui_lease_15m"):
                     if st == "allow_lease_15m":
-                        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-                        data["l3_lease_until"] = time.time() + 900
-                        CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                        _PROFILE_CACHE["mtime"] = 0.0
+                        def _grant_l3(data: dict[str, Any]) -> bool:
+                            data["l3_lease_until"] = time.time() + 900
+                            return True
+                        _update_config_atomic(_grant_l3)
                     elif st == "allow_ui_lease_15m":
-                        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-                        data["ui_remote_mode"] = "control"
-                        data["ui_remote_lease_until"] = time.time() + 900
-                        CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                        _PROFILE_CACHE["mtime"] = 0.0
+                        def _grant_ui(data: dict[str, Any]) -> bool:
+                            data["ui_remote_mode"] = "control"
+                            data["ui_remote_lease_until"] = time.time() + 900
+                            return True
+                        _update_config_atomic(_grant_ui)
                     _audit("approval_granted", f"id={req_id} decision={st}")
                     return True, st
                 if st == "deny":
@@ -515,122 +589,17 @@ def _human_size(n: int) -> str:
 
 
 def _is_under_root(target: Path, root: Path) -> bool:
-    return target == root or root in target.parents
+    return redaction._is_under_root(target, root)
 
 
 def _is_safe_temp_delegate_root(target: Path) -> bool:
-    """Return True if `target` is a concrete project directory eligible for a task-scoped temporary pass.
-
-    Explicitly blocks drive roots, Windows/system directories, user home root, and sensitive dot-dirs
-    so that global-mode delegation never exposes system or credential folders.
-    """
-    try:
-        p = target.resolve()
-    except Exception:
-        return False
-    if not p.is_dir():
-        return False
-    # Never allow filesystem/drive roots (e.g. C:\, D:\, /)
-    if p.parent == p:
-        return False
-    p_low = str(p).rstrip("\\/").lower()
-    home = Path.home().resolve()
-    if p == home:
-        return False
-    # Block system roots and everything under them
-    sys_blocked: list[Path] = []
-    for env_k in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
-        val = os.environ.get(env_k, "").strip()
-        if val:
-            try:
-                sys_blocked.append(Path(val).resolve())
-            except Exception:
-                pass
-    for sb in sys_blocked:
-        if _is_under_root(p, sb):
-            return False
-    # Block AppData roots directly (and sensitive credential/agent-config dot-dirs under home)
-    for env_k in ("APPDATA", "LOCALAPPDATA"):
-        val = os.environ.get(env_k, "").strip()
-        if val:
-            try:
-                if p == Path(val).resolve():
-                    return False
-            except Exception:
-                pass
-    sensitive_home_dirs = (
-        ".ssh",
-        ".aws",
-        ".gnupg",
-        ".kube",
-        ".docker",
-        ".gemini",
-        ".codex",
-        ".claude",
-        ".trae",
-        ".trae-cn",
-        ".workbuddy",
-    )
-    for sname in sensitive_home_dirs:
-        if _is_under_root(p, (home / sname).resolve()):
-            return False
-    if p_low in ("c:\\users", "c:\\windows", "c:\\program files", "c:\\program files (x86)"):
-        return False
-    return True
+    """Return True if `target` is a concrete project directory eligible for a task-scoped temporary pass."""
+    return redaction.is_safe_temp_delegate_root(target)
 
 
 def is_safe_output_dir(target: Path, *, app_dir: Path | None = None) -> bool:
-    """Validate an image output directory path (does NOT require target to exist yet).
-
-    Blocks drive roots, Windows/system folders, user home root, sensitive dot-dirs,
-    `.git` internals, and WinControl_MCP's own installation directory.
-    """
-    try:
-        p = target.resolve(strict=False)
-    except Exception:
-        return False
-    if p.parent == p:
-        return False
-    p_low = str(p).rstrip("\\/").lower()
-    home = Path.home().resolve()
-    if p == home:
-        return False
-    for part in p.parts:
-        if part.lower() == ".git":
-            return False
-    if app_dir is not None:
-        try:
-            app_r = app_dir.resolve()
-            if _is_under_root(p, app_r):
-                return False
-        except Exception:
-            pass
-    for env_k in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
-        val = os.environ.get(env_k, "").strip()
-        if val:
-            try:
-                if _is_under_root(p, Path(val).resolve()):
-                    return False
-            except Exception:
-                pass
-    for env_k in ("APPDATA", "LOCALAPPDATA"):
-        val = os.environ.get(env_k, "").strip()
-        if val:
-            try:
-                if p == Path(val).resolve():
-                    return False
-            except Exception:
-                pass
-    sensitive_home_dirs = (
-        ".ssh", ".aws", ".gnupg", ".kube", ".docker",
-        ".gemini", ".codex", ".claude", ".trae", ".trae-cn", ".workbuddy",
-    )
-    for sname in sensitive_home_dirs:
-        if _is_under_root(p, (home / sname).resolve()):
-            return False
-    if p_low in ("c:\\users", "c:\\windows", "c:\\program files", "c:\\program files (x86)"):
-        return False
-    return True
+    """Validate an image output directory path (does NOT require target to exist yet)."""
+    return redaction.is_safe_output_dir(target, app_dir=app_dir)
 
 
 def _is_auto_temp_pass_enabled() -> bool:
@@ -711,17 +680,19 @@ def _is_delegate_enabled() -> bool:
 
 
 def _set_delegate_enabled(enabled: bool) -> bool:
-    cfg_now = _load_config()
-    dcfg = cfg_now.setdefault("delegate", {})
-    if not isinstance(dcfg, dict):
-        dcfg = {}
-        cfg_now["delegate"] = dcfg
-    dcfg["enabled"] = bool(enabled)
-    tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg_now, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, CONFIG_PATH)
-    _audit("delegate_mode_toggle", f"enabled={bool(enabled)}")
-    return bool(enabled)
+    val = bool(enabled)
+
+    def _toggle(data: dict[str, Any]) -> bool:
+        dcfg = data.setdefault("delegate", {})
+        if not isinstance(dcfg, dict):
+            dcfg = {}
+            data["delegate"] = dcfg
+        dcfg["enabled"] = val
+        return True
+
+    _update_config_atomic(_toggle)
+    _audit("delegate_mode_toggle", f"enabled={val}")
+    return val
 
 
 def _check_task_write_fences(fp: Path) -> tuple[bool, str]:
@@ -4442,7 +4413,8 @@ MAX_RECENT_ACTIONS = 12
 MAX_INSPECT_BODY_BYTES = 4 * 1024 * 1024
 
 _CURRENT_CLIENT_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_CURRENT_CLIENT_ID", default="")
-_ALIASES_CACHE: dict[str, Any] = {"mtime": 0.0, "data": {}}
+_ALIASES_CACHE: dict[str, Any] = {"key": ("", -1, -1), "data": {}}
+_ALIASES_CACHE_LOCK = threading.Lock()
 
 _TOOL_META: dict[str, tuple[str, str, str]] = {
     "win_list": ("files", "文件读写", "浏览目录"),
@@ -4577,47 +4549,58 @@ def _describe_action(rpc_method: str, tool_name: str, arguments: Any) -> tuple[s
 
 
 def _load_client_aliases() -> dict[str, dict[str, str]]:
+    cp_str = str(CONFIG_PATH)
     try:
-        mt = CONFIG_PATH.stat().st_mtime
-        if mt != _ALIASES_CACHE["mtime"]:
-            cfg = _load_config()
-            raw = cfg.get("client_aliases") or {}
-            clean: dict[str, dict[str, str]] = {}
-            if isinstance(raw, dict):
-                for k, v in raw.items():
-                    if isinstance(v, dict):
-                        acc = _sanitize_client_label(str(v.get("account", "") or ""))
-                        tsk = _sanitize_client_label(str(v.get("task", "") or ""))
-                        if acc:
-                            clean[str(k)] = {"account": acc, "task": tsk}
-                    elif isinstance(v, str) and v.strip():
-                        acc = _sanitize_client_label(v)
-                        if acc:
-                            clean[str(k)] = {"account": acc, "task": ""}
+        st = CONFIG_PATH.stat()
+        key = (cp_str, st.st_mtime_ns, st.st_size)
+    except OSError:
+        with _ALIASES_CACHE_LOCK:
+            return {k: dict(v) for k, v in _ALIASES_CACHE["data"].items()}
+    with _ALIASES_CACHE_LOCK:
+        if key == _ALIASES_CACHE["key"]:
+            return {k: dict(v) for k, v in _ALIASES_CACHE["data"].items()}
+    try:
+        cfg = _load_config()
+        raw = cfg.get("client_aliases") or {}
+        clean: dict[str, dict[str, str]] = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    acc = _sanitize_client_label(str(v.get("account", "") or ""))
+                    tsk = _sanitize_client_label(str(v.get("task", "") or ""))
+                    if acc:
+                        clean[str(k)] = {"account": acc, "task": tsk}
+                elif isinstance(v, str) and v.strip():
+                    acc = _sanitize_client_label(v)
+                    if acc:
+                        clean[str(k)] = {"account": acc, "task": ""}
+        with _ALIASES_CACHE_LOCK:
             _ALIASES_CACHE["data"] = clean
-            _ALIASES_CACHE["mtime"] = mt
+            _ALIASES_CACHE["key"] = key
+            return {k: dict(v) for k, v in clean.items()}
     except Exception:
-        pass
-    return _ALIASES_CACHE["data"]
+        with _ALIASES_CACHE_LOCK:
+            return {k: dict(v) for k, v in _ALIASES_CACHE["data"].items()}
 
 
 def _save_client_alias(client_id: str, account: str, task: str = "") -> tuple[str, str]:
     acc = _sanitize_client_label(account)
     tsk = _sanitize_client_label(task)
-    cfg = _load_config()
-    aliases = cfg.get("client_aliases")
-    if not isinstance(aliases, dict):
-        aliases = {}
-    if acc:
-        aliases[client_id] = {"account": acc, "task": tsk}
-    else:
-        aliases.pop(client_id, None)
-    cfg["client_aliases"] = aliases
-    tmp_cfg = CONFIG_PATH.with_suffix(".json.tmp")
-    tmp_cfg.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp_cfg, CONFIG_PATH)
-    _ALIASES_CACHE["mtime"] = 0.0
-    _PROFILE_CACHE["mtime"] = 0.0
+
+    def _mutate_alias(cfg: dict[str, Any]) -> bool:
+        aliases = cfg.get("client_aliases")
+        if not isinstance(aliases, dict):
+            aliases = {}
+        if acc:
+            aliases[client_id] = {"account": acc, "task": tsk}
+        else:
+            aliases.pop(client_id, None)
+        cfg["client_aliases"] = aliases
+        return True
+
+    _update_config_atomic(_mutate_alias)
+    with _ALIASES_CACHE_LOCK:
+        _ALIASES_CACHE["key"] = ("", -1, -1)
     with _CLIENTS_LOCK:
         rec = _CLIENTS.get(client_id)
         if rec is not None and not rec.is_named:
@@ -5249,7 +5232,7 @@ def _build_clients_snapshot() -> dict[str, Any]:
         "clients": client_rows,
         "running_tasks": running_tasks,
         "writes_paused": _is_writes_paused(),
-        "checkpoint_count": len(CHECKPOINT_STORE.list_checkpoints(limit=80)),
+        "checkpoint_count": min(CHECKPOINT_STORE.count_checkpoints(), 80),
     }
 
 
@@ -5395,6 +5378,7 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             "/_internal/delegate/create",
             "/_internal/delegate/update",
             "/_internal/delegate/report",
+            "/_internal/delegate/media_guard",
             "/_internal/delegate/wait",
             "/_internal/delegate/cooldown",
             "/_internal/delegate/cancel",
@@ -5658,8 +5642,6 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
                         account_interval_sec=float(dcfg.get("media_min_account_interval_sec", 25) or 25),
                     )
                     resp = JSONResponse(out)
-                await resp(scope, receive, send)
-                return
                 await resp(scope, receive, send)
                 return
             if path == "/_internal/delegate/wait" and scope.get("method", "GET") == "POST":

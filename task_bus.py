@@ -60,12 +60,32 @@ ACTIVE_STATES: frozenset[str] = frozenset({
 })
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
+def _atomic_write_text(path: Path, raw: str, *, retries: int = 3) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
-    raw = json.dumps(data, ensure_ascii=False, indent=2)
-    tmp.write_text(raw, encoding="utf-8")
-    os.replace(tmp, path)
+    last_exc: Exception | None = None
+    try:
+        tmp.write_text(raw, encoding="utf-8")
+        for attempt in range(max(1, retries)):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                if attempt + 1 < retries:
+                    time.sleep(0.05 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path: Path, data: Any, *, retries: int = 3) -> None:
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2), retries=retries)
 
 
 def _match_write_glob(rel_posix: str, pattern: str) -> bool:
@@ -185,7 +205,7 @@ class TaskBus:
                 except Exception:
                     self._cooldowns = {}
 
-    def _save_tasks_locked(self) -> None:
+    def _save_tasks_locked(self, *, redact: bool = False) -> None:
         # Prune oldest terminal tasks beyond 100 entries
         if len(self._tasks) > 100:
             items = sorted(self._tasks.items(), key=lambda kv: float(kv[1].get("created_at", 0)))
@@ -197,8 +217,9 @@ class TaskBus:
                     continue
                 kept[tid] = t
             self._tasks = kept
-        red_tasks, _ = self.redactor.redact_json(self._tasks)
-        _atomic_write_json(self.tasks_file, red_tasks)
+        # Mutation methods redact incoming fields once on entry; avoid O(N) full-bus regex re-scan on heartbeats.
+        payload = self.redactor.redact_json(self._tasks)[0] if redact else self._tasks
+        _atomic_write_json(self.tasks_file, payload)
 
     def _save_cooldowns_locked(self) -> None:
         now = time.time()
@@ -237,12 +258,11 @@ class TaskBus:
     ) -> dict[str, Any]:
         now = time.time()
         tid = f"dl_{time.strftime('%Y%m%d_%H%M%S', time.localtime(now))}_{uuid.uuid4().hex[:6]}"
-        red_prompt, red_count = self.redactor.redact_text(prompt)
         task: dict[str, Any] = {
             "task_id": tid,
             "status": "queued",
             "host_agent": host_agent or "cli",
-            "prompt": red_prompt,
+            "prompt": prompt,
             "cwd": str(cwd),
             "requested_mode": requested_mode or "auto",
             "execution_mode": "pending",
@@ -304,8 +324,10 @@ class TaskBus:
             "diag_path": "",
             "error": "",
             "exit_code": 0,
-            "redacted_secrets": red_count,
+            "redacted_secrets": 0,
         }
+        task, red_count = self.redactor.redact_json(task)
+        task["redacted_secrets"] = red_count
         with self._lock:
             self._tasks[tid] = task
             self._save_tasks_locked()
@@ -454,10 +476,17 @@ class TaskBus:
         red_full, c2 = self.redactor.redact_text(raw_full)
         red_error, c3 = self.redactor.redact_text(error)
         red_next, c4 = self.redactor.redact_text(next_steps)
+        red_files, c5 = self.redactor.redact_json(list(files_changed or []))
+        red_cmds, c6 = self.redactor.redact_json(list(commands_run or []))
+        red_images, c7 = self.redactor.redact_json(list(images)) if images is not None else (None, 0)
+
+        with self._lock:
+            if task_id not in self._tasks:
+                return None
 
         report_lines = 0
         if red_full:
-            report_file.write_text(red_full, encoding="utf-8")
+            _atomic_write_text(report_file, red_full)
             report_lines = red_full.count("\n") + 1
 
         if exit_code is None:
@@ -476,8 +505,8 @@ class TaskBus:
                 return None
             t["status"] = norm_status
             t["summary"] = red_summary
-            t["files_changed"] = list(files_changed or [])
-            t["commands_run"] = list(commands_run or [])
+            t["files_changed"] = red_files
+            t["commands_run"] = red_cmds
             t["next_steps"] = red_next
             t["report_path"] = str(report_file) if red_full else t.get("report_path", "")
             if report_lines:
@@ -487,8 +516,8 @@ class TaskBus:
                 t["error_code"] = str(error_code)
             elif norm_status == "completed":
                 t["error_code"] = ""
-            if images is not None:
-                t["images"] = list(images)
+            if red_images is not None:
+                t["images"] = red_images
             if manifest_path:
                 t["manifest_path"] = str(manifest_path)
             if image_tool_activated is not None:
@@ -497,7 +526,7 @@ class TaskBus:
             t["human_event"] = None
             t["finished_at"] = now
             t["updated_at"] = now
-            t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + c1 + c2 + c3 + c4
+            t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + c1 + c2 + c3 + c4 + c5 + c6 + c7
             self._save_tasks_locked()
             self._cond.notify_all()
             return dict(t)

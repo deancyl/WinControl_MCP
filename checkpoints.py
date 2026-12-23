@@ -113,17 +113,31 @@ class CheckpointStore:
         self.max_total_bytes = max(1024 * 1024, int(max_total_bytes))
         self.max_file_bytes = max(64 * 1024, int(max_file_bytes))
         self._lock = threading.RLock()
+        self._index_cache_sig: tuple[int, int] = (-1, -1)
+        self._index_cache: list[dict[str, Any]] = []
 
     def _ensure_dirs(self) -> None:
         self.blobs_dir.mkdir(parents=True, exist_ok=True)
 
     def _load_index_locked(self) -> list[dict[str, Any]]:
         if not self.index_path.is_file():
+            self._index_cache_sig = (-1, -1)
+            self._index_cache = []
             return []
+        try:
+            st = self.index_path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return []
+        if sig == self._index_cache_sig:
+            return [dict(item) for item in self._index_cache]
         try:
             data = json.loads(self.index_path.read_text(encoding="utf-8"))
             if isinstance(data, list):
-                return [item for item in data if isinstance(item, dict) and item.get("id")]
+                cleaned = [item for item in data if isinstance(item, dict) and item.get("id")]
+                self._index_cache = cleaned
+                self._index_cache_sig = sig
+                return [dict(item) for item in cleaned]
         except Exception:
             # Self-heal corrupt index without blocking edits
             try:
@@ -131,12 +145,25 @@ class CheckpointStore:
                 os.replace(self.index_path, corrupt)
             except OSError:
                 pass
+        self._index_cache_sig = (-1, -1)
+        self._index_cache = []
         return []
 
     def _save_index_locked(self, entries: list[dict[str, Any]]) -> None:
         self._ensure_dirs()
         payload = (json.dumps(entries, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         _atomic_write_bytes(self.index_path, payload, retries=3)
+        self._index_cache = [dict(item) for item in entries]
+        try:
+            st = self.index_path.stat()
+            self._index_cache_sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._index_cache_sig = (-1, -1)
+
+    def count_checkpoints(self) -> int:
+        with self._lock:
+            self._load_index_locked()
+            return len(self._index_cache)
 
     def _prune_locked(self, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # entries are ordered oldest -> newest

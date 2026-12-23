@@ -308,6 +308,17 @@ def bring_chrome_window_to_front(title_hint: str = "Gemini") -> bool:
 # ---------------------------------------------------------------------------
 # Pure-Python RFC 6455 WebSocket Client (Loopback CDP Only, Zero Dependencies)
 # ---------------------------------------------------------------------------
+def _xor_ws_mask(payload: bytes, mask: bytes) -> bytes:
+    """Fast stdlib XOR masking for RFC 6455 frames using big-integer arithmetic."""
+    n = len(payload)
+    if n == 0:
+        return b""
+    full_mask = (mask * ((n // 4) + 1))[:n]
+    return (
+        int.from_bytes(payload, "big") ^ int.from_bytes(full_mask, "big")
+    ).to_bytes(n, "big")
+
+
 class MiniWSClient:
     """Minimal synchronous RFC 6455 client for local Chrome CDP WebSockets."""
 
@@ -372,14 +383,12 @@ class MiniWSClient:
             header.append(0x80 | 127)
             header.extend(struct.pack("!Q", length))
         header.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self._sock.sendall(bytes(header) + masked)
+        self._sock.sendall(bytes(header) + _xor_ws_mask(payload, mask))
 
     def _send_pong(self, payload: bytes) -> None:
         mask = os.urandom(4)
         header = bytearray([0x8A, 0x80 | len(payload)]) + mask
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self._sock.sendall(bytes(header) + masked)
+        self._sock.sendall(bytes(header) + _xor_ws_mask(payload, mask))
 
     def recv_text(self, timeout: float = 10.0) -> str:
         self._sock.settimeout(timeout)
@@ -397,7 +406,7 @@ class MiniWSClient:
             mask_key = self._recv_exact(4) if masked else b""
             payload = self._recv_exact(length) if length else b""
             if masked and payload:
-                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+                payload = _xor_ws_mask(payload, mask_key)
 
             if opcode == 0x8:  # CLOSE
                 raise ConnectionError("CDP WebSocket closed by peer")
@@ -415,6 +424,9 @@ class MiniWSClient:
             self._sock.close()
         except Exception:
             pass
+
+
+_MAX_CDP_EVENTS = 2000
 
 
 class CdpClient:
@@ -449,6 +461,8 @@ class CdpClient:
                 return data.get("result", {})
             if "method" in data:
                 self.events.append(data)
+                if len(self.events) > _MAX_CDP_EVENTS:
+                    del self.events[: len(self.events) - _MAX_CDP_EVENTS]
 
     def eval_js(self, expr: str, *, await_promise: bool = True, timeout: float = 10.0) -> Any:
         res = self.send(
@@ -2787,10 +2801,10 @@ def _probe_shadow_tab_for_images(
             q_url = urllib.parse.quote(conversation_url, safe=":/?&=%")
             req = urllib.request.Request(f"http://127.0.0.1:{cdp_port}/json/new?{q_url}", method="PUT")
             try:
-                with urllib.request.urlopen(req, timeout=8) as resp:
+                with _NO_PROXY_OPENER.open(req, timeout=8) as resp:
                     tab = json.loads(resp.read().decode("utf-8"))
             except Exception:
-                with urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/new?{q_url}", timeout=8) as resp:
+                with _NO_PROXY_OPENER.open(f"http://127.0.0.1:{cdp_port}/json/new?{q_url}", timeout=8) as resp:
                     tab = json.loads(resp.read().decode("utf-8"))
             target_id = str(tab.get("id") or "")
             ws_url = str(tab.get("webSocketDebuggerUrl") or "")
@@ -2846,7 +2860,7 @@ def _probe_shadow_tab_for_images(
             pass
         if target_id and cdp_port > 0:
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{cdp_port}/json/close/{target_id}", timeout=4)
+                _NO_PROXY_OPENER.open(f"http://127.0.0.1:{cdp_port}/json/close/{target_id}", timeout=4).close()
             except Exception:
                 pass
 

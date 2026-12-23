@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,17 +25,27 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
+def _atomic_write_json(path: Path, data: Any, *, retries: int = 3) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     raw = json.dumps(data, ensure_ascii=False, indent=2)
+    last_exc: Exception | None = None
     try:
         tmp.write_text(raw, encoding="utf-8")
-        os.replace(tmp, path)
+        for attempt in range(max(1, retries)):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                if attempt + 1 < retries:
+                    time.sleep(0.05 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
     finally:
         if tmp.exists():
             try:
-                tmp.unlink()
+                tmp.unlink(missing_ok=True)
             except Exception:
                 pass
 

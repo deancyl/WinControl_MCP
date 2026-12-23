@@ -8,6 +8,7 @@ Mode 2B: Explicit Bundle Fallback with mandatory downgrade disclosure).
 from __future__ import annotations
 
 import argparse
+import copy
 import difflib
 import json
 import os
@@ -15,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -23,10 +25,10 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.4.7"
+APP_VERSION = "0.4.8"
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
-SKILL_VERSION = "0.4.7"
+SKILL_VERSION = "0.4.8"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 DEFAULT_MODEL_CANDIDATES: list[str] = ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"]
 
@@ -382,10 +384,31 @@ import task_bus
 import worktree_iso
 
 
+_CFG_WRITE_LOCK = threading.Lock()
+_CFG_CACHE_LOCK = threading.Lock()
+_CFG_CACHE_KEY: tuple[str, int, int] = ("", -1, -1)
+_CFG_CACHE_DATA: dict[str, Any] = {}
+
+
 def load_config() -> dict[str, Any]:
-    if not CONFIG_PATH.is_file():
+    global _CFG_CACHE_KEY, _CFG_CACHE_DATA
+    cp_str = str(CONFIG_PATH)
+    with _CFG_CACHE_LOCK:
+        if not CONFIG_PATH.is_file():
+            return {}
+        try:
+            st = CONFIG_PATH.stat()
+        except OSError:
+            return {}
+        key = (cp_str, st.st_mtime_ns, st.st_size)
+        if key == _CFG_CACHE_KEY and _CFG_CACHE_DATA:
+            return copy.deepcopy(_CFG_CACHE_DATA)
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            _CFG_CACHE_KEY = key
+            _CFG_CACHE_DATA = copy.deepcopy(data)
+            return data
         return {}
-    return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 
 
 def get_accounts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1401,88 +1424,13 @@ def _is_path_within_roots(target: Path, roots: list[str]) -> bool:
 
 
 def is_safe_temp_delegate_root(target: Path) -> bool:
-    """Mirror of server._is_safe_temp_delegate_root: concrete project dir eligible for task-scoped temp pass."""
-    try:
-        p = target.resolve()
-    except Exception:
-        return False
-    if not p.is_dir() or p.parent == p:
-        return False
-    home = Path.home().resolve()
-    if p == home:
-        return False
-    for env_k in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
-        val = os.environ.get(env_k, "").strip()
-        if val:
-            try:
-                sb = Path(val).resolve()
-                if p == sb or sb in p.parents:
-                    return False
-            except Exception:
-                pass
-    for env_k in ("APPDATA", "LOCALAPPDATA"):
-        val = os.environ.get(env_k, "").strip()
-        if val:
-            try:
-                if p == Path(val).resolve():
-                    return False
-            except Exception:
-                pass
-    for sname in (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".gemini", ".codex", ".claude", ".trae", ".trae-cn", ".workbuddy"):
-        sb = (home / sname).resolve()
-        if p == sb or sb in p.parents:
-            return False
-    if str(p).rstrip("\\/").lower() in ("c:\\users", "c:\\windows", "c:\\program files", "c:\\program files (x86)"):
-        return False
-    return True
+    """Delegate to shared redaction.is_safe_temp_delegate_root: concrete project dir eligible for task-scoped temp pass."""
+    return redaction.is_safe_temp_delegate_root(target)
 
 
 def is_safe_output_dir(target: Path, *, app_dir: Path | None = None) -> bool:
-    """Validate image output directory (allows not-yet-existing subdirs; blocks system/home/sensitive/.git/app_dir)."""
-    try:
-        p = target.resolve(strict=False)
-    except Exception:
-        return False
-    if p.parent == p:
-        return False
-    p_low = str(p).rstrip("\\/").lower()
-    home = Path.home().resolve()
-    if p == home:
-        return False
-    for part in p.parts:
-        if part.lower() == ".git":
-            return False
-    if app_dir is not None:
-        try:
-            ar = app_dir.resolve()
-            if p == ar or ar in p.parents:
-                return False
-        except Exception:
-            pass
-    for env_k in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
-        val = os.environ.get(env_k, "").strip()
-        if val:
-            try:
-                sp = Path(val).resolve()
-                if p == sp or sp in p.parents:
-                    return False
-            except Exception:
-                pass
-    for env_k in ("APPDATA", "LOCALAPPDATA"):
-        val = os.environ.get(env_k, "").strip()
-        if val:
-            try:
-                if p == Path(val).resolve():
-                    return False
-            except Exception:
-                pass
-    for sname in (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".gemini", ".codex", ".claude", ".trae", ".trae-cn", ".workbuddy"):
-        sp = (home / sname).resolve()
-        if p == sp or sp in p.parents:
-            return False
-    if p_low in ("c:\\users", "c:\\windows", "c:\\program files", "c:\\program files (x86)"):
-        return False
-    return True
+    """Delegate to shared redaction.is_safe_output_dir (blocks system/home/sensitive/.git/app_dir)."""
+    return redaction.is_safe_output_dir(target, app_dir=app_dir)
 
 
 def _build_image_generation_prompt(raw_prompt: str, *, aspect: str = "", style: str = "", no_text: bool = False) -> str:
@@ -2428,7 +2376,7 @@ def _render_codex_openai_yaml() -> str:
     return (
         "interface:\n"
         '  display_name: "WinControl 省额委派与生图"\n'
-        '  short_description: "通过 WinControl CLI 网关委派 Gemini Web 任务、零积分生图/分镜并自动生成 Craft Flow 清单（禁 Computer Use）"\n'
+        '  short_description: "通过 WinControl 网关委派 Gemini 任务、生图分镜与 Craft Flow 清单（禁 CUA）"\n'
         f'  default_prompt: "使用 ${SKILL_NAME} 检查本机 WinControl 网关连通性与生图/Craft Flow 协同能力并汇报状态。"\n'
         "policy:\n"
         "  allow_implicit_invocation: true\n"
@@ -3001,12 +2949,41 @@ def _cleanup_legacy_global_rules(agent: str) -> list[str]:
     return cleaned
 
 
-def _save_config_atomic(cfg: dict[str, Any]) -> None:
+def _save_config_atomic(cfg: dict[str, Any], *, retries: int = 3) -> None:
+    global _CFG_CACHE_KEY, _CFG_CACHE_DATA
     if not CONFIG_PATH.parent.exists():
         return
-    tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, CONFIG_PATH)
+    raw = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    with _CFG_WRITE_LOCK:
+        tmp = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        last_exc: Exception | None = None
+        try:
+            tmp.write_text(raw, encoding="utf-8")
+            for attempt in range(max(1, retries)):
+                try:
+                    os.replace(tmp, CONFIG_PATH)
+                    break
+                except PermissionError as exc:
+                    last_exc = exc
+                    if attempt + 1 < retries:
+                        time.sleep(0.05 * (attempt + 1))
+            else:
+                if last_exc is not None:
+                    raise last_exc
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        try:
+            st = CONFIG_PATH.stat()
+            new_key = (str(CONFIG_PATH), st.st_mtime_ns, st.st_size)
+        except OSError:
+            new_key = ("", -1, -1)
+        with _CFG_CACHE_LOCK:
+            _CFG_CACHE_KEY = new_key
+            _CFG_CACHE_DATA = copy.deepcopy(cfg)
 
 
 def _record_connected_host(agent: str, target_dir: Path, rule_path: Path, scope: str = "project") -> None:

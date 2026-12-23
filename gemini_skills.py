@@ -18,6 +18,7 @@ Provides:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -66,9 +67,16 @@ def default_user_presets_dir() -> Path:
 
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -514,14 +522,27 @@ def delete_user_preset(name: str, *, user_dir: Path | None = None) -> bool:
 # 3. Account Skills Cache (Read by ui_state.py & tray_app.py with 0 CDP lag)
 # ---------------------------------------------------------------------------
 
+_SKILLS_CACHE_MEM: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
 def load_skills_cache(cache_path: Path | None = None) -> dict[str, Any]:
     cp = cache_path or CACHE_PATH
+    cp_key = str(cp)
     with _CACHE_LOCK:
         if not cp.is_file():
+            _SKILLS_CACHE_MEM.pop(cp_key, None)
             return {}
         try:
+            st = cp.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+            cached = _SKILLS_CACHE_MEM.get(cp_key)
+            if cached is not None and cached[0] == sig:
+                return copy.deepcopy(cached[1])
             data = json.loads(cp.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            if isinstance(data, dict):
+                _SKILLS_CACHE_MEM[cp_key] = (sig, copy.deepcopy(data))
+                return data
+            return {}
         except Exception:
             return {}
 
@@ -546,8 +567,13 @@ def save_account_skills_cache(account_id: str, snapshot: dict[str, Any], cache_p
                     data = loaded
             except Exception:
                 data = {}
-        data[aid] = snapshot
+        data[aid] = copy.deepcopy(snapshot)
         _atomic_write_json(cp, data)
+        try:
+            st = cp.stat()
+            _SKILLS_CACHE_MEM[str(cp)] = ((st.st_mtime_ns, st.st_size), copy.deepcopy(data))
+        except OSError:
+            _SKILLS_CACHE_MEM.pop(str(cp), None)
 
 
 # ---------------------------------------------------------------------------

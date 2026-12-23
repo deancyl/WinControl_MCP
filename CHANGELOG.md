@@ -4,6 +4,32 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.4.8] - 2026-12-23
+
+### 全面性能调优、原子写与并发加固、架构去重及路由补漏 (`server.py`, `tray_app.py`, `delegate_cli.py`, `cdp_driver.py`, `task_bus.py`, `redaction.py`, `checkpoints.py`, `gemini_skills.py`, `media_store.py`)
+- **更快、更省 CPU 与内存（大白话）**：
+  - 以前长对话收发大模型数据和图的时候，WebSocket 逐字节加密算得慢、后台事件列表只进不出；配置/技能/检查点索引每次查询都要反复读盘；托盘还每隔几秒扫一遍全系统进程。这次全部加上了智能缓存、队列上限和高速运算，日常使用更流畅、内存和磁盘读写明显下降。
+- **技术细节（性能）**：
+  - `cdp_driver.py`：将 RFC 6455 逐字节生成器 XOR 掩码替换为基于大整数的 `_xor_ws_mask()`（实测 `512KB: 3.02ms`、`4096KB: 16.85ms`）；为 `CdpClient.events` 增设 `_MAX_CDP_EVENTS = 2000` 有界裁剪，防止长会话内存持续增长。
+  - `server.py` / `tray_app.py` / `delegate_cli.py` / `checkpoints.py` / `gemini_skills.py`：统一为热缓存引入 `(st_mtime_ns, st_size)` 双签名键（规避 Windows 粗粒度文件系统时钟 `~15.6ms` 同 tick 覆写不失效问题），并以 `copy.deepcopy` / 内层 dict 副本彻底隔离外部修改；`/clients` 快照计数改用 `CHECKPOINT_STORE.count_checkpoints()`，跳过冗余列表构造。
+  - `task_bus.py`：改为在任务创建与 `report_task_done()` 入口一次性脱敏（覆盖 `files_changed`、`commands_run`、`images`），移除每次心跳保存时的 `O(N)` 全表正则重扫。
+  - `tray_app.py`：为 `cloudflared.exe` 增加 5s 负缓存（并在杀进程、手动重连和看门狗自愈完成后通过 `_invalidate_cloudflared_cache()` 立即失效）；`explorer.exe` 巡检改为先校验缓存 PID 存活，异常时才回退全表扫描。
+- **更稳、不怕并发写坏配置或留下垃圾文件（大白话）**：
+  - 以前托盘、服务和 CLI 偶尔同时写 `config.json` 或报告文件时，个别地方直接覆盖原文件，可能碰上文件锁或半截写入，还会把内存缓存和磁盘状态搞不一致；任务不存在时也可能提前写出孤儿报告文件。这次把所有主链路写盘都收口成了“先写独立临时文件 → 带重试原子替换 → 自动清理”。
+- **技术细节（并发安全与原子写）**：
+  - `server.py`：新增 `_update_config_atomic()` 并收口 `_set_delegate_enabled()` 与 `_save_client_alias()` 等全部 `CONFIG_PATH` 写入口；移除死键 `_PROFILE_CACHE["mtime"]` 写入与 `_request_desktop_approval()` 中的冗余失效代码；`_set_writes_paused()` 仅在原子落盘成功后更新内存缓存；`_load_client_aliases()` 升级为带锁 `(CONFIG_PATH, st_mtime_ns, st_size)` 缓存。
+  - `tray_app.py` / `delegate_cli.py` / `media_store.py` / `gemini_skills.py` / `task_bus.py`：统一引入 `_CFG_WRITE_LOCK` / `_CFG_CACHE_LOCK` 串行化读写，临时文件名包含 `os.getpid()` + `threading.get_ident()`，配合 `PermissionError` 退避重试与 `finally` 清理。
+  - `task_bus.py`：抽取 `_atomic_write_text()`，在 `report_task_done()` 中改为先加锁校验 `task_id in self._tasks` 再原子写入报告文件，杜绝生成孤儿 `.md`。
+- **架构去重与隐藏 Bug 修复（大白话 + 技术细节）**：
+  - `redaction.py`：抽取 `is_safe_temp_delegate_root()` 与 `is_safe_output_dir()` 作为唯一真源，消除 `server.py` 与 `delegate_cli.py` 中近 150 行重复的安全目录校验逻辑。
+  - `server.py`：补齐 `/_internal/delegate/media_guard` 鉴权路由白名单（保持本机直连 Bearer 鉴权 + 反代 `403` 拒绝）；清理 `app()` 内重复不可达的 `await resp(...)` 分支。
+  - `cdp_driver.py`：`_probe_shadow_tab_for_images()` 访问 `127.0.0.1` CDP 接口改用 `_NO_PROXY_OPENER`，避免系统代理干扰本地影子标签页收图。
+  - `delegate_cli.py`：精简 Codex `agents/openai.yaml` 的 `short_description`，同步升级 `APP_VERSION` 与 `SKILL_VERSION` 至 `0.4.8`。
+- **新增回归测试与验证**：
+  - 新增 `test_v048_optimizations.py`（15 项测试），覆盖媒体守卫路由鉴权、配置缓存隔离与原子更新、`_set_delegate_enabled` / `_save_client_alias`、并发写与负缓存失效、孤儿报告防护等边界；全量 `19/19` 测试套件通过。
+
+---
+
 ## [v0.4.7] - 2026-12-23
 
 ### 修复 `wincontrol-resume` 续聊技能 `{cli_str}` 占位符未替换 Bug（跨五端同步生效） (`delegate_cli.py`, `tray_app.py`)

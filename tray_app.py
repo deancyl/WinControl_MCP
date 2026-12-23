@@ -1,8 +1,9 @@
-"""WinControl_MCP v0.4.7 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.4.8 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
 import contextlib
+import copy
 import ctypes
 import ctypes.wintypes as _wintypes
 import datetime
@@ -336,43 +337,76 @@ class SmoothTabContainer(ctk.CTkFrame):
             self._command()
 
 
+_CFG_WRITE_LOCK = threading.Lock()
 _CFG_CACHE_LOCK = threading.Lock()
 _CFG_CACHE_MTIME_NS: int = -1
+_CFG_CACHE_SIZE: int = -1
 _CFG_CACHE_DATA: dict[str, Any] = {}
 _CF_PROC_CACHE: list[tuple[int, float]] = []
 _CF_LAST_SCAN_MONO: float = 0.0
 
 
+def _invalidate_cloudflared_cache() -> None:
+    global _CF_PROC_CACHE, _CF_LAST_SCAN_MONO
+    _CF_PROC_CACHE = []
+    _CF_LAST_SCAN_MONO = 0.0
+
+
 def _read_cfg() -> dict[str, Any]:
-    global _CFG_CACHE_MTIME_NS, _CFG_CACHE_DATA
-    if not CONFIG_PATH.is_file():
-        return {}
-    try:
-        mt_ns = CONFIG_PATH.stat().st_mtime_ns
-    except OSError:
-        return {}
+    global _CFG_CACHE_MTIME_NS, _CFG_CACHE_SIZE, _CFG_CACHE_DATA
     with _CFG_CACHE_LOCK:
-        if mt_ns == _CFG_CACHE_MTIME_NS and _CFG_CACHE_DATA:
-            return dict(_CFG_CACHE_DATA)
-    data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    if isinstance(data, dict):
+        if not CONFIG_PATH.is_file():
+            return {}
+        try:
+            st = CONFIG_PATH.stat()
+            mt_ns, fsize = st.st_mtime_ns, st.st_size
+        except OSError:
+            return {}
+        if mt_ns == _CFG_CACHE_MTIME_NS and fsize == _CFG_CACHE_SIZE and _CFG_CACHE_DATA:
+            return copy.deepcopy(_CFG_CACHE_DATA)
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            _CFG_CACHE_MTIME_NS = mt_ns
+            _CFG_CACHE_SIZE = fsize
+            _CFG_CACHE_DATA = copy.deepcopy(data)
+            return data
+        return {}
+
+
+def _write_cfg(cfg: dict[str, Any], *, retries: int = 3) -> None:
+    global _CFG_CACHE_MTIME_NS, _CFG_CACHE_SIZE, _CFG_CACHE_DATA
+    raw = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
+    with _CFG_WRITE_LOCK:
+        tmp = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        last_exc: Exception | None = None
+        try:
+            tmp.write_text(raw, encoding="utf-8")
+            for attempt in range(max(1, retries)):
+                try:
+                    os.replace(tmp, CONFIG_PATH)
+                    break
+                except PermissionError as exc:
+                    last_exc = exc
+                    if attempt + 1 < retries:
+                        time.sleep(0.05 * (attempt + 1))
+            else:
+                if last_exc is not None:
+                    raise last_exc
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        try:
+            st = CONFIG_PATH.stat()
+            mt_ns, fsize = st.st_mtime_ns, st.st_size
+        except OSError:
+            mt_ns, fsize = -1, -1
         with _CFG_CACHE_LOCK:
             _CFG_CACHE_MTIME_NS = mt_ns
-            _CFG_CACHE_DATA = dict(data)
-        return data
-    return {}
-
-
-def _write_cfg(cfg: dict[str, Any]) -> None:
-    global _CFG_CACHE_MTIME_NS, _CFG_CACHE_DATA
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    try:
-        mt_ns = CONFIG_PATH.stat().st_mtime_ns
-    except OSError:
-        mt_ns = -1
-    with _CFG_CACHE_LOCK:
-        _CFG_CACHE_MTIME_NS = mt_ns
-        _CFG_CACHE_DATA = dict(cfg)
+            _CFG_CACHE_SIZE = fsize
+            _CFG_CACHE_DATA = copy.deepcopy(cfg)
 
 
 def _get_profile(cfg: dict[str, Any]) -> str:
@@ -430,6 +464,8 @@ def _find_cloudflared_pids() -> list[int]:
                 break
         if all_ok and alive:
             return alive
+    elif not _CF_PROC_CACHE and _CF_LAST_SCAN_MONO > 0.0 and (now_mono - _CF_LAST_SCAN_MONO) < 5.0:
+        return []
 
     found: list[tuple[int, float]] = []
     base_low = str(BASE_DIR).lower()
@@ -468,8 +504,7 @@ def _kill_cloudflared_processes() -> list[int]:
                 proc.kill()
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
-    _CF_PROC_CACHE = []
-    _CF_LAST_SCAN_MONO = 0.0
+    _invalidate_cloudflared_cache()
     return killed
 
 
@@ -626,7 +661,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.4.7")
+        self.root.title("WinControl MCP 控制台 v0.4.8")
         self.root.geometry("980x730")
         self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
@@ -742,7 +777,7 @@ class WinControlDesktopApp:
         title_txt_box = ctk.CTkFrame(title_box, fg_color="transparent")
         title_txt_box.pack(side="left")
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
-        self._default_subtitle = "统一双工桌面引擎 v0.4.7 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + 隧道自愈"
+        self._default_subtitle = "统一双工桌面引擎 v0.4.8 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + 隧道自愈"
         self._default_subtitle_color = "#94a3b8"
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
@@ -2038,6 +2073,7 @@ class WinControlDesktopApp:
                 self._tunnel_watchdog.reset_backoff()
                 time.sleep(0.8)
                 rc, out = _run_ps("start-all.ps1", timeout=120)
+                _invalidate_cloudflared_cache()
                 ok = rc == 0
                 if not ok:
                     detail = out.splitlines()[-1].strip() if out else f"rc={rc}"
@@ -3646,6 +3682,7 @@ class WinControlDesktopApp:
                         _append_tunnel_heal_log(f"terminated stale cloudflared pids={killed}")
                         time.sleep(1.0)
                     rc, _ = _run_ps("start-all.ps1", timeout=120)
+                    _invalidate_cloudflared_cache()
                     healed_ok = rc == 0
                 finally:
                     self._cf_healing = False
@@ -3907,12 +3944,23 @@ class WinControlDesktopApp:
 
                 if now - last_exp_check >= 15.0:
                     last_exp_check = now
-                    cur_exp = {p.pid for p in psutil.process_iter(["name"]) if (p.info.get("name") or "").lower() == "explorer.exe"}
-                    if cur_exp and self._explorer_pids and cur_exp != self._explorer_pids:
-                        self._explorer_pids = cur_exp
-                        self._recreate_tray()
-                    elif cur_exp:
-                        self._explorer_pids = cur_exp
+                    all_exp_alive = bool(self._explorer_pids)
+                    for epid in self._explorer_pids:
+                        try:
+                            ep = psutil.Process(epid)
+                            if not ep.is_running() or ep.name().lower() != "explorer.exe":
+                                all_exp_alive = False
+                                break
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            all_exp_alive = False
+                            break
+                    if not all_exp_alive:
+                        cur_exp = {p.pid for p in psutil.process_iter(["name"]) if (p.info.get("name") or "").lower() == "explorer.exe"}
+                        if cur_exp and self._explorer_pids and cur_exp != self._explorer_pids:
+                            self._explorer_pids = cur_exp
+                            self._recreate_tray()
+                        elif cur_exp:
+                            self._explorer_pids = cur_exp
             except Exception:
                 pass
             self._stop_event.wait(0.5)

@@ -269,3 +269,100 @@ class SecretRedactor:
                 new_dict[k] = red_v
             return new_dict, total
         return obj, 0
+
+
+# ---------------------------------------------------------------------------
+# Shared Safe Directory Guards (Single Source of Truth for server & CLI)
+# ---------------------------------------------------------------------------
+
+_SYSTEM_BLOCKED_ENV_KEYS: tuple[str, ...] = (
+    "SystemRoot",
+    "WINDIR",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramData",
+)
+_APPDATA_ENV_KEYS: tuple[str, ...] = ("APPDATA", "LOCALAPPDATA")
+_SENSITIVE_HOME_DIRS: tuple[str, ...] = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".gemini",
+    ".codex",
+    ".claude",
+    ".trae",
+    ".trae-cn",
+    ".workbuddy",
+)
+_BLOCKED_EXACT_DIRS_LOWER: frozenset[str] = frozenset({
+    "c:\\users",
+    "c:\\windows",
+    "c:\\program files",
+    "c:\\program files (x86)",
+})
+
+
+def _is_under_root(target: Path, root: Path) -> bool:
+    return target == root or root in target.parents
+
+
+def _is_blocked_system_or_sensitive_dir(p: Path, *, app_dir: Path | None = None) -> bool:
+    if p.parent == p:
+        return True
+    home = Path.home().resolve()
+    if p == home:
+        return True
+    if app_dir is not None:
+        try:
+            if _is_under_root(p, app_dir.resolve()):
+                return True
+        except Exception:
+            pass
+    for env_k in _SYSTEM_BLOCKED_ENV_KEYS:
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            try:
+                if _is_under_root(p, Path(val).resolve()):
+                    return True
+            except Exception:
+                pass
+    for env_k in _APPDATA_ENV_KEYS:
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            try:
+                if p == Path(val).resolve():
+                    return True
+            except Exception:
+                pass
+    for sname in _SENSITIVE_HOME_DIRS:
+        if _is_under_root(p, (home / sname).resolve()):
+            return True
+    if str(p).rstrip("\\/").lower() in _BLOCKED_EXACT_DIRS_LOWER:
+        return True
+    return False
+
+
+def is_safe_temp_delegate_root(target: Path) -> bool:
+    """Return True if `target` is an existing project dir eligible for a task-scoped temp pass."""
+    try:
+        p = target.resolve()
+    except Exception:
+        return False
+    if not p.is_dir():
+        return False
+    return not _is_blocked_system_or_sensitive_dir(p)
+
+
+def is_safe_output_dir(target: Path, *, app_dir: Path | None = None) -> bool:
+    """Validate an image output directory path (allows not-yet-existing subdirs)."""
+    try:
+        p = target.resolve(strict=False)
+    except Exception:
+        return False
+    for part in p.parts:
+        if part.lower() == ".git":
+            return False
+    return not _is_blocked_system_or_sensitive_dir(p, app_dir=app_dir)
+
