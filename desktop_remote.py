@@ -737,7 +737,7 @@ def _find_uia_control(
                         rid = tuple(int(v) for v in (ctrl.GetRuntimeId() or ()))
                         if rid == runtime_id:
                             return ctrl
-                    except Exception:
+                    except (AttributeError, OSError, TypeError, ValueError):
                         pass
                 name = (ctrl.Name or "").strip().lower()
                 aid = (ctrl.AutomationId or "").strip().lower()

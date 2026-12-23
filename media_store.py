@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -46,8 +47,8 @@ def _load_json_safe(path: Path) -> tuple[dict[str, Any] | None, str]:
         backup = path.with_name(f"{path.name}.{int(time.time())}.corrupted")
         try:
             shutil.copy2(path, backup)
-        except Exception:
-            pass
+        except Exception as bk_exc:
+            sys.stderr.write(f"[media_store] WARN: failed to back up corrupted {path.name}: {bk_exc}\n")
         return None, f"corrupted_json_backed_up:{backup.name}:{exc}"
 
 

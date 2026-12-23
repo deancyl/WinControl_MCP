@@ -4,6 +4,34 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.4.10] - 2026-12-24
+
+### 巨型函数模块拆分、静默异常收敛与 Web Skills 智能轮询试点 (`server.py`, `tray_app.py`, `delegate_cli.py`, `cdp_driver.py`, `gemini_skills.py`, `bundle_fallback.py`, `task_bus.py`, `desktop_remote.py`, `media_store.py`)
+- **把 4 个动辄六七百行的“大杂烩”函数拆清楚，顺手堵住一个切换备用账号的暗坑（大白话）**：
+  - 以前网关入口、托盘渲染、委派执行和浏览器交互这 4 处核心逻辑都挤在一个几百行的大函数里，改一个小地方容易牵一发动全身；而且委派任务限流切换备用账号时，内部回调有可能还惦记着旧账号的参数。这次按职责拆成了清爽的小模块，并把跨账号切换的状态收进统一“随身记事本”，既好维护，又保证切换备用账号时百分百用新账号干活。对外操作习惯、接口和界面完全不变。
+- **技术细节（Top 4 函数拆分）**：
+  - `server.py:app`（`609` → **`24` 行**）：拆出 `_INTERNAL_PATHS`、`_read_json_body`、`_handle_transfer_request`、`_handle_internal_clients_or_cp`、`_handle_internal_delegate_ensure_chrome`、`_handle_internal_delegate`、`_build_clients_etag_response`、`_handle_internal_request`、`_authenticate_public_request`、`_handle_mcp_tracked_request`；保持 `server.app` ASGI 入口与鉴权行为不变。
+  - `tray_app.py:_render_unified_views`（`393` → **`35` 行**）：按 UI 区块拆出 `_update_human_banner`、`_update_status_pills`、`_render_activity_stream`、`_render_accounts_section`、`_render_unclaimed_banner`、`_render_local_agents_section`、`_render_project_hosts_section`，完整保留 `_cfg_if_changed` 与签名防重绘机制。
+  - `delegate_cli.py:_execute_worker_task`（`688` → **`222` 行**）：引入可变状态 dataclass `_WorkerRuntime`（修复跨账号 failover 闭包可能读取陈旧 `acc`/`port`/`mention_app` 的结构性隐患），拆出 `_prepare_worker_worktree`、`_build_worker_prompt_and_attaches`、`_make_worker_callbacks`、`_maybe_failover_worker_account`、`_handle_rate_limited_turn`、`_finalize_image_gen_turn`、`_finalize_non_image_turn`。
+  - `cdp_driver.py:run_gemini_web_turn`（`778` → **`489` 行**）：新增 `_make_turn_result` 收敛重复返回字典，并拆出 `_wait_for_editor_ready`、`_verify_resume_guards`、`_configure_turn_mode_and_image_tool`、`_wait_external_web_enrichment`、`_try_complete_media_turn`；保持函数签名与全部 Watchdog 语义不变。
+- **不再“闷声吃报错”：关键失败现在都有明确日志和提示（大白话）**：
+  - 以前有些关键步骤（比如弹窗审批读写、写文件失败自动回滚、保存配置或工作区快照失败）出错后会悄悄吞掉，出问题只能靠猜。现在清理了 **33 处**这种有排查价值的静默吞错点，出错会往现有轮转日志或 stderr 打一条清楚的告警；同时如果打包模式中途写盘回滚失败，会明确告诉你哪份备份没恢复成功，不再误报“已回滚”。其余合理的收尾清理逻辑保持安静不刷屏。
+- **技术细节（`except ...: pass` 分类收敛）**：
+  - 根级非测试 `*.py` 的 `except ...: pass` 总数由 **`134` → `101`**（-33）。
+  - `server.py`（13 处）：`_request_desktop_approval`、`win_edit` 回滚、`win_fs`/`win_git` 快照创建、租约清理等补 `logger.warning` / `logger.debug`。
+  - `tray_app.py`：新增 `_log_warn(tag, exc)` 复用轮转中的 `.logs/tray.log`（不新增日志文件），收敛审批决策、`writes_paused` 回退与 `delegate` 快照刷新异常；健康探针收窄为 `(OSError, ValueError)`。
+  - `bundle_fallback.py`：回滚 `restore_checkpoint` 失败时显式返回 `rolled_back: False` 与失败检查点 ID/原因。
+  - `task_bus.py`、`delegate_cli.py`、`cdp_driver.py`、`media_store.py`、`desktop_remote.py`：关键异常补单行 `stderr` 告警或窄化异常元组。
+- **Web Skills 自动化告别“傻等”，顺手修了个重载后点偏按钮的小毛病（大白话 + 技术细节）**：
+  - `gemini_skills.py`：新增统一 `_poll_until(predicate, timeout, interval, max_interval, sleep_fn, ignore_exceptions)`（指数退避），迁移 9 处确定性 DOM/下载轮询（重载卸载哨兵、上传 file input、Save 按钮启用、手动编辑器加载/保存、详情页就绪、`.zip` 下载完成且无 `.crdownload`、上传完成状态与删除卡片消失）；保留云端 blob 传播与后端同步等待窗口。
+  - 顺手修复 `manual_fallback` 在 `_reload_and_wait_skills_list()` 重载页面后复用旧 `c_pt` 坐标的问题，改为重载后重新查询 `Create` 按钮坐标；`meta.json` 解析异常补 `stderr` 警告。
+  - *注：发布时本机 Chrome CDP `:9223` 未在线，真机 Web Skills 全链路（刷新/导出/新建/删除）待浏览器启动登录后补验。*
+- **版本与验证**：
+  - 升级 `APP_VERSION`、`SKILL_VERSION` 与托盘控制台标题/副标题至 `0.4.10`，同步刷新全局 Skills（`antigravity` / `codex` / `trae`）。
+  - 新增 `test_v0410_refactor_p2.py`（5 项测试：Top 4 函数行数上限守卫、`server.app` 鉴权契约、`delegate_cli` 跨账号 failover 回调实测、Tier 1 异常可见性与 `_poll_until` 语义）；**`21 / 21` 离线回归测试套件全部通过**（`py_compile` 全过）。
+
+---
+
 ## [v0.4.9] - 2026-12-24
 
 ### 稳定性根治、任务库瘦身、日志全面轮转与公共原子写去重 (`fs_atomic.py`, `task_bus.py`, `ui_state.py`, `server.py`, `tray_app.py`, `delegate_cli.py`, `gemini_skills.py`, `checkpoints.py`, `media_store.py`, `cdp_driver.py`, `log_compactor.py`, `local_mcp_bridge.py`)

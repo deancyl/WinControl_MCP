@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -199,8 +200,8 @@ class TaskBus:
             if compacted:
                 try:
                     self._save_tasks_locked()
-                except OSError:
-                    pass
+                except OSError as exc:
+                    sys.stderr.write(f"[task_bus] WARN: failed to persist compacted tasks.json: {exc}\n")
             if self.cooldowns_file.exists():
                 try:
                     data = json.loads(self.cooldowns_file.read_text(encoding="utf-8"))

@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -69,6 +70,33 @@ def default_user_presets_dir() -> Path:
 
 def _atomic_write_json(path: Path, data: Any, *, retries: int = 3) -> None:
     fs_atomic.atomic_write_json(path, data, indent=2, trailing_newline=True, retries=retries, dot_prefix=False)
+
+
+def _poll_until(
+    predicate: Callable[[], Any],
+    *,
+    timeout: float,
+    interval: float = 0.15,
+    max_interval: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    ignore_exceptions: bool = False,
+) -> Any:
+    """Poll `predicate()` until it returns a truthy value or `timeout` seconds elapse."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    cur_wait = max(0.02, float(interval))
+    while True:
+        try:
+            res = predicate()
+            if res:
+                return res
+        except Exception:
+            if not ignore_exceptions:
+                raise
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        sleep_fn(min(cur_wait, rem))
+        cur_wait = min(cur_wait * 1.25, max(cur_wait, float(max_interval)))
 
 
 # ---------------------------------------------------------------------------
@@ -408,8 +436,8 @@ def _scan_preset_root(root: Path, scope: str) -> list[dict[str, Any]]:
                 raw_m = json.loads(meta_fp.read_text(encoding="utf-8"))
                 if isinstance(raw_m, dict):
                     meta = raw_m
-            except Exception:
-                pass
+            except Exception as exc:
+                sys.stderr.write(f"[gemini_skills] WARN: invalid meta.json in {child.name}: {exc}\n")
         items.append(
             {
                 "preset_id": f"{scope}:{pkg.name}",
@@ -612,15 +640,13 @@ def _open_skills_tab(
             pass
         cdp.send("Page.reload", {"ignoreCache": True})
         # Wait briefly for old document to tear down so we never read stale pre-reload DOM
-        tear_end = time.time() + 4.0
-        while time.time() < tear_end:
-            try:
-                still_old = cdp.eval_js("!!window.__wc_reload_sentinel", timeout=3.0)
-                if not still_old:
-                    break
-            except Exception:
-                break
-            time.sleep(0.15)
+        _poll_until(
+            lambda: not cdp.eval_js("!!window.__wc_reload_sentinel", timeout=3.0),
+            timeout=4.0,
+            interval=0.15,
+            max_interval=0.35,
+            ignore_exceptions=True,
+        )
 
     deadline = time.time() + 25.0
     create_seen_at: float | None = None
@@ -660,14 +686,13 @@ def _reload_and_wait_skills_list(cdp: Any, timeout: float = 18.0) -> bool:
     except Exception:
         pass
     cdp.send("Page.reload", {"ignoreCache": True})
-    tear_end = time.time() + 4.0
-    while time.time() < tear_end:
-        try:
-            if not cdp.eval_js("!!window.__wc_reload_sentinel", timeout=3.0):
-                break
-        except Exception:
-            break
-        time.sleep(0.15)
+    _poll_until(
+        lambda: not cdp.eval_js("!!window.__wc_reload_sentinel", timeout=3.0),
+        timeout=4.0,
+        interval=0.15,
+        max_interval=0.35,
+        ignore_exceptions=True,
+    )
     return _wait_for_skills_list(cdp, timeout=timeout)
 
 
@@ -804,14 +829,17 @@ def _click_overlay_menuitem(cdp: Any, text_exact_lower: str) -> bool:
 def _inject_files_into_upload_modal(cdp: Any, file_paths: list[Path]) -> tuple[bool, str]:
     """Run Gemini Web's verified 2-step `<skill-folder-upload-modal>` upload sequence."""
     # Wait for modal & hidden <input type="file" name="Filedata">
-    deadline = time.time() + 10.0
-    found_input = False
-    while time.time() < deadline:
-        ok = cdp.eval_js("!!document.querySelector('input[type=\"file\"][name=\"Filedata\"], mat-dialog-container input[type=\"file\"]')", timeout=8.0)
-        if ok:
-            found_input = True
-            break
-        time.sleep(0.3)
+    found_input = bool(
+        _poll_until(
+            lambda: cdp.eval_js(
+                "!!document.querySelector('input[type=\"file\"][name=\"Filedata\"], mat-dialog-container input[type=\"file\"]')",
+                timeout=8.0,
+            ),
+            timeout=10.0,
+            interval=0.15,
+            max_interval=0.4,
+        )
+    )
     if not found_input:
         return False, "Upload modal file input not found."
 
@@ -897,8 +925,8 @@ def _inject_files_into_upload_modal(cdp: Any, file_paths: list[Path]) -> tuple[b
 
 def _click_editor_save(cdp: Any, timeout: float = 20.0) -> tuple[bool, str]:
     """Click `<skill-editor-container>`'s Save/Create button (`aria-label="Save skill"`)."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+
+    def _find_enabled() -> dict[str, Any] | None:
         pt = cdp.eval_js(
             r"""
             (() => {
@@ -911,20 +939,23 @@ def _click_editor_save(cdp: Any, timeout: float = 20.0) -> tuple[bool, str]:
             """,
             timeout=8.0,
         )
-        if isinstance(pt, dict) and not pt.get("disabled"):
-            cdp.mouse_click(pt["x"], pt["y"])
-            return True, str(pt.get("text", "Save"))
-        time.sleep(0.4)
+        return pt if isinstance(pt, dict) and not pt.get("disabled") else None
+
+    pt = _poll_until(_find_enabled, timeout=timeout, interval=0.2, max_interval=0.5)
+    if isinstance(pt, dict):
+        cdp.mouse_click(pt["x"], pt["y"])
+        return True, str(pt.get("text", "Save"))
     return False, "Save skill button did not become enabled in time."
 
 
 def _fill_manual_editor(cdp: Any, pkg: SkillPackage, *, is_create: bool) -> tuple[bool, str]:
     """Fallback manual editor fill for single-file SKILL.md (Create manually / Edit manually)."""
-    deadline = time.time() + 12.0
-    while time.time() < deadline:
-        if cdp.eval_js("!!document.querySelector('input[aria-label=\"Skill name\"]')", timeout=8.0):
-            break
-        time.sleep(0.3)
+    _poll_until(
+        lambda: cdp.eval_js("!!document.querySelector('input[aria-label=\"Skill name\"]')", timeout=8.0),
+        timeout=12.0,
+        interval=0.15,
+        max_interval=0.4,
+    )
 
     # Set fields via Angular-compatible native setters + input events
     payload = json.dumps(
@@ -967,8 +998,7 @@ def _fill_manual_editor(cdp: Any, pkg: SkillPackage, *, is_create: bool) -> tupl
         return False, save_msg
 
     # Edit manually saves in-place without leaving editor; wait for Save to disable or list to reappear
-    wait_end = time.time() + 15.0
-    while time.time() < wait_end:
+    def _save_settled() -> bool:
         st = cdp.eval_js(
             r"""
             (() => {
@@ -981,9 +1011,9 @@ def _fill_manual_editor(cdp: Any, pkg: SkillPackage, *, is_create: bool) -> tupl
             """,
             timeout=8.0,
         )
-        if isinstance(st, dict) and (not st.get("inEditor") or st.get("saveDisabled")):
-            break
-        time.sleep(0.4)
+        return isinstance(st, dict) and (not st.get("inEditor") or bool(st.get("saveDisabled")))
+
+    _poll_until(_save_settled, timeout=15.0, interval=0.2, max_interval=0.5)
 
     # Explicitly click Back to Skills if still in editor
     back_pt = cdp.eval_js(
@@ -1055,12 +1085,13 @@ def inspect_account_skill(
                 cdp.press_key("Escape")
                 return {"ok": False, "error": f"Skill '{skill_name}' does not support 'Edit manually' (may be a built-in gallery skill)."}
 
-            deadline = time.time() + 12.0
-            while time.time() < deadline:
-                if cdp.eval_js("!!document.querySelector('[aria-label=\"Skill instructions\"]')", timeout=8.0):
-                    break
-                time.sleep(0.3)
-            time.sleep(0.4)
+            _poll_until(
+                lambda: cdp.eval_js("!!document.querySelector('[aria-label=\"Skill instructions\"]')", timeout=8.0),
+                timeout=12.0,
+                interval=0.15,
+                max_interval=0.4,
+            )
+            time.sleep(0.4)  # Brief DOM settle for attached filename chips
 
             data = cdp.eval_js(
                 r"""
@@ -1151,15 +1182,12 @@ def export_account_skill_zip(
                         return {"ok": False, "error": f"Download action unavailable for '{skill_name}'."}
 
                     # Wait for .zip to finish (no .crdownload)
-                    dl_end = time.time() + 15.0
-                    found_zip: Path | None = None
-                    while time.time() < dl_end:
+                    def _find_finished_zip() -> Path | None:
                         zips = [p for p in tmp_dir.glob("*.zip") if p.stat().st_size > 0]
                         partials = list(tmp_dir.glob("*.crdownload"))
-                        if zips and not partials:
-                            found_zip = zips[0]
-                            break
-                        time.sleep(0.3)
+                        return zips[0] if (zips and not partials) else None
+
+                    found_zip = _poll_until(_find_finished_zip, timeout=15.0, interval=0.15, max_interval=0.4)
 
                     if not found_zip:
                         if time.time() < deadline:
@@ -1311,18 +1339,17 @@ def install_skill_to_account(
                     ok_up, up_msg = _inject_files_into_upload_modal(cdp, upload_files)
                     if ok_up:
                         # Create -> Upload opens <skill-editor-container> for final Save skill click
-                        ed_deadline = time.time() + 18.0
-                        in_editor = False
-                        while time.time() < ed_deadline:
+                        def _upload_done_state() -> str | None:
                             if cdp.eval_js("!!document.querySelector('skill-editor-container')", timeout=8.0):
-                                in_editor = True
-                                break
+                                return "editor"
                             if cdp.eval_js(
                                 f"Array.from(document.querySelectorAll('customize-card')).some(c => (c.innerText||'').trim().split('\\n')[0].trim().toLowerCase()==={json.dumps(eff_pkg.name.lower())})",
                                 timeout=8.0,
                             ):
-                                break
-                            time.sleep(0.4)
+                                return "card"
+                            return None
+
+                        in_editor = _poll_until(_upload_done_state, timeout=18.0, interval=0.2, max_interval=0.5) == "editor"
                         if in_editor:
                             ok_sv, sv_msg = _click_editor_save(cdp, timeout=15.0)
                             if not ok_sv:
@@ -1332,7 +1359,21 @@ def install_skill_to_account(
                         if not eff_pkg.extra_files:
                             _emit(f"Upload 受阻，尝试手动创建兜底「{eff_pkg.name}」...")
                             _reload_and_wait_skills_list(cdp, timeout=12.0)
-                            cdp.mouse_click(c_pt["x"], c_pt["y"])
+                            # Re-query Create button coordinates after reload (do not reuse stale c_pt)
+                            c_pt_reload = cdp.eval_js(
+                                r"""
+                                (() => {
+                                  const b = Array.from(document.querySelectorAll('customize-page button')).find(x => (x.innerText||'').trim().toLowerCase()==='create');
+                                  if (!b) return null;
+                                  const r = b.getBoundingClientRect();
+                                  return { x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) };
+                                })()
+                                """,
+                                timeout=10.0,
+                            )
+                            if not isinstance(c_pt_reload, dict):
+                                return {"ok": False, "error": f"Upload failed ({up_msg}); Create button missing after reload."}
+                            cdp.mouse_click(c_pt_reload["x"], c_pt_reload["y"])
                             time.sleep(0.6)
                             if _click_overlay_menuitem(cdp, "create manually"):
                                 ok_m, m_msg = _fill_manual_editor(cdp, eff_pkg, is_create=True)
@@ -1468,18 +1509,16 @@ def remove_account_skill(
             )
             if isinstance(conf_pt, dict):
                 cdp.mouse_click(conf_pt["x"], conf_pt["y"])
-                vanish_end = time.time() + 5.0
-                while time.time() < vanish_end:
-                    try:
-                        gone = cdp.eval_js(
-                            f"!Array.from(document.querySelectorAll('customize-card')).some(c => (c.innerText||'').trim().split('\\n')[0].trim().toLowerCase()==={json.dumps(skill_name.lower())})",
-                            timeout=5.0,
-                        )
-                        if gone:
-                            break
-                    except Exception:
-                        pass
-                    time.sleep(0.4)
+                _poll_until(
+                    lambda: cdp.eval_js(
+                        f"!Array.from(document.querySelectorAll('customize-card')).some(c => (c.innerText||'').trim().split('\\n')[0].trim().toLowerCase()==={json.dumps(skill_name.lower())})",
+                        timeout=5.0,
+                    ),
+                    timeout=5.0,
+                    interval=0.2,
+                    max_interval=0.5,
+                    ignore_exceptions=True,
+                )
 
             _reload_and_wait_skills_list(cdp, timeout=15.0)
             after = _scrape_skills_list(cdp)

@@ -297,8 +297,8 @@ def _get_security_state() -> tuple[str, list[str]]:
             }
             with _PROFILE_CACHE_LOCK:
                 _PROFILE_CACHE.update(updates)
-    except (OSError, RuntimeError):
-        pass
+    except (OSError, RuntimeError) as exc:
+        logger.debug("Security profile cache refresh skipped: %s", exc)
 
     clear_l3 = False
     with _PROFILE_CACHE_LOCK:
@@ -319,8 +319,8 @@ def _get_security_state() -> tuple[str, list[str]]:
                     return True
                 return False
             _update_config_atomic(_clear_l3)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to clear expired L3 lease: %s", exc)
     return prof, allow_copy
 
 
@@ -410,8 +410,8 @@ def _resolve_workspace_note_dir(work_dir: Path) -> tuple[Path, str, str]:
         )
         if r_br.returncode == 0 and r_br.stdout.strip():
             branch = r_br.stdout.strip()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("git branch detection fallback for notes: %s", exc)
     key_src = (git_common or str(work_dir.resolve())).lower()
     repo_hash = hashlib.sha256(key_src.encode("utf-8", errors="ignore")).hexdigest()[:12]
     branch_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", branch).strip("_")[:48] or "default"
@@ -428,8 +428,8 @@ def _set_writes_paused(paused: bool) -> bool:
         if _update_config_atomic(_set_pause):
             with _PROFILE_CACHE_LOCK:
                 _PROFILE_CACHE["writes_paused"] = val
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to persist writes_paused=%s: %s", val, exc)
     _audit("writes_paused", f"paused={val}")
     _bump_clients_version()
     return val
@@ -469,8 +469,8 @@ def _get_ui_remote_state() -> str:
                     return True
                 return False
             _update_config_atomic(_clear_ui_lease)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to clear expired UI remote lease: %s", exc)
     if prof == "L0" and mode == "control":
         return "observe"
     return mode if mode in {"off", "observe", "control"} else "off"
@@ -511,6 +511,7 @@ def _request_desktop_approval(tool: str, detail: str, timeout_sec: float = 30.0)
     _audit("approval_requested", f"id={req_id} tool={tool} detail={detail[:120]}")
 
     deadline = time.time() + timeout_sec
+    poll_err_logged = False
     try:
         while time.time() < deadline:
             try:
@@ -533,8 +534,12 @@ def _request_desktop_approval(tool: str, detail: str, timeout_sec: float = 30.0)
                 if st == "deny":
                     _audit("approval_denied", f"id={req_id}")
                     return False, "Denied by desktop user"
-            except Exception:
-                pass
+            except FileNotFoundError:
+                break
+            except Exception as exc:
+                if not poll_err_logged:
+                    poll_err_logged = True
+                    logger.warning("Approval poll read error for %s: %s", req_id, exc)
             time.sleep(0.25)
         _audit("approval_timeout", f"id={req_id}")
         return False, "Approval timed out (30s) with no desktop confirmation"
@@ -636,8 +641,8 @@ def _effective_allowed_roots() -> list[Path]:
             wp = Path(wp_str).resolve()
             if wp.exists() and wp not in roots:
                 roots.append(wp)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Active worktree root lookup failed: %s", exc)
     if _is_auto_temp_pass_enabled():
         try:
             entries = (
@@ -651,8 +656,8 @@ def _effective_allowed_roots() -> list[Path]:
                 cp = Path(cwd_str).resolve()
                 if _is_safe_temp_delegate_root(cp) and cp not in roots:
                     roots.append(cp)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Temp-pass root lookup failed: %s", exc)
     return roots
 
 
@@ -663,8 +668,8 @@ def _is_delegate_enabled() -> bool:
         dcfg = cfg_now.get("delegate")
         if isinstance(dcfg, dict):
             return bool(dcfg.get("enabled", False))
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Failed reading delegate.enabled: %s", exc)
     return False
 
 
@@ -701,8 +706,8 @@ def _check_task_write_fences(fp: Path) -> tuple[bool, str]:
             )
             if not ok:
                 return False, msg
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Task write fence evaluation error: %s", exc)
     return True, ""
 
 
@@ -2417,11 +2422,15 @@ def win_edit(
                         logger.warning("Checkpoint finalize failed for %s: %s", cp_id, exc)
         except Exception as w_exc:
             # Roll back already-written files in this batch on partial write failure
+            rb_failed: list[str] = []
             for _, rb_cp in written_cps:
                 try:
                     CHECKPOINT_STORE.restore_checkpoint(rb_cp, _safe_path, force=True)
-                except Exception:
-                    pass
+                except Exception as rb_exc:
+                    rb_failed.append(rb_cp)
+                    logger.warning("Rollback restore failed for checkpoint %s: %s", rb_cp, rb_exc)
+            if rb_failed:
+                return f"Error during batch write (partial rollback failed for {', '.join(rb_failed)}): {w_exc}"
             return f"Error during batch write (rolled back partial writes): {w_exc}"
 
         _audit("win_edit", f"files={len(planned)} target={target_desc}")
@@ -3405,8 +3414,8 @@ def win_fs(
                 )
                 if cp_id:
                     cp_tag = f" checkpoint_id={cp_id}"
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to create delete checkpoint for %s: %s", _rel_display(fp), exc)
             fp.unlink()
         else:
             import stat
@@ -3905,8 +3914,8 @@ def win_git(
                             )
                             if cp_id:
                                 cp_notes.append(f"{rp}:{cp_id}")
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.warning("Failed to create git restore checkpoint for %s: %s", rp, exc)
             args = ["restore"] + (["--staged"] if staged else []) + ["--", *target_rels]
             rc, out = _run_git_cmd(repo_dir, args)
             cp_str = f" checkpoints=[{', '.join(cp_notes)}]" if cp_notes else ""
@@ -4284,8 +4293,8 @@ def win_context_snapshot(
                         creationflags=CREATE_NO_WINDOW,
                     )
                     git_info["diff_stat"] = _scrub_secrets(r_df.stdout.strip())[:500]
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("win_context_snapshot git probe skipped: %s", exc)
             out["git"] = git_info
 
         # 3. External workspace notes (budget <= 1800 chars)
@@ -5334,612 +5343,598 @@ def _response_indicates_error(resp_bytes: bytes) -> bool:
     return False
 
 
+_INTERNAL_PATHS: frozenset[str] = frozenset({
+    "/_internal/clients",
+    "/_internal/clients/clear",
+    "/_internal/clients/alias",
+    "/_internal/clients/remove",
+    "/_internal/checkpoints",
+    "/_internal/checkpoints/diff",
+    "/_internal/checkpoints/restore",
+    "/_internal/security/pause",
+    "/_internal/delegate/tasks",
+    "/_internal/delegate/task",
+    "/_internal/delegate/create",
+    "/_internal/delegate/update",
+    "/_internal/delegate/report",
+    "/_internal/delegate/media_guard",
+    "/_internal/delegate/wait",
+    "/_internal/delegate/cooldown",
+    "/_internal/delegate/cancel",
+    "/_internal/delegate/toggle",
+    "/_internal/delegate/ensure_chrome",
+})
+
+
+async def _read_json_body(receive: Any, max_bytes: int = 65536) -> dict[str, Any]:
+    buf = bytearray()
+    while len(buf) < max_bytes:
+        msg = await receive()
+        if msg.get("type") != "http.request":
+            break
+        buf.extend(msg.get("body", b""))
+        if not msg.get("more_body", False):
+            break
+    try:
+        data = json.loads(bytes(buf).decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _handle_transfer_request(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8"))
+    tok = (qs.get("token") or [""])[0]
+    try:
+        rel_p = _verify_transfer_token(tok)
+        fp = _safe_path(rel_p)
+        if not fp.is_file():
+            resp = JSONResponse({"error": "File not found"}, status_code=404)
+            await resp(scope, receive, send)
+            return
+        resp = FileResponse(str(fp), filename=fp.name)
+        await resp(scope, receive, send)
+    except Exception as exc:
+        logger.warning("Transfer rejected (%s): %s", type(exc).__name__, exc)
+        resp = JSONResponse({"error": str(exc)}, status_code=403)
+        await resp(scope, receive, send)
+
+
+async def _handle_internal_clients_or_cp(
+    scope: dict[str, Any], receive: Any, path: str, method: str
+) -> Response | None:
+    if path == "/_internal/clients/clear" and method == "POST":
+        return JSONResponse({"ok": True, "removed": _clear_offline_clients()})
+    if path == "/_internal/clients/alias" and method == "POST":
+        body = await _read_json_body(receive)
+        cid = str(body.get("client_id", "") or "").strip()
+        cids = body.get("client_ids")
+        account = str(body.get("account", "") or "")
+        task_name = str(body.get("task", "") or "")
+        targets = [str(x).strip() for x in cids if str(x).strip()] if isinstance(cids, list) else ([cid] if cid else [])
+        if not targets:
+            return JSONResponse({"ok": False, "error": "client_id required"}, status_code=400)
+        saved_acc, saved_task = "", ""
+        for t_cid in targets:
+            saved_acc, saved_task = _save_client_alias(t_cid, account, task_name)
+        return JSONResponse({"ok": True, "account": saved_acc, "task": saved_task, "updated": len(targets)})
+    if path == "/_internal/clients/remove" and method == "POST":
+        body = await _read_json_body(receive)
+        local_only = bool(body.get("local_only", False))
+        cids = body.get("client_ids")
+        cid = str(body.get("client_id", "") or "").strip()
+        targets = [str(x).strip() for x in cids if str(x).strip()] if isinstance(cids, list) else ([cid] if cid else [])
+        return JSONResponse({"ok": True, "removed": _remove_clients(targets, local_only=local_only)})
+    if path == "/_internal/checkpoints":
+        return JSONResponse({"ok": True, "checkpoints": CHECKPOINT_STORE.list_checkpoints(limit=40)})
+    if path == "/_internal/checkpoints/diff" and method == "POST":
+        body = await _read_json_body(receive)
+        cp_id = str(body.get("id", "") or "").strip()
+        try:
+            res = CHECKPOINT_STORE.diff_checkpoint(cp_id, _safe_path)
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
+        return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+    if path == "/_internal/checkpoints/restore" and method == "POST":
+        body = await _read_json_body(receive)
+        cp_id = str(body.get("id", "") or "").strip()
+        force_flag = bool(body.get("force", False))
+        try:
+            res = CHECKPOINT_STORE.restore_checkpoint(cp_id, _safe_path, force=force_flag)
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
+        if res.get("ok"):
+            _audit("local_checkpoint_restore", f"cp={cp_id} path={res.get('display_path', '')} force={force_flag}")
+        return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+    if path == "/_internal/security/pause" and method == "POST":
+        body = await _read_json_body(receive)
+        paused = _set_writes_paused(bool(body.get("paused", False)))
+        return JSONResponse({"ok": True, "writes_paused": paused})
+    return None
+
+
+async def _handle_internal_delegate_ensure_chrome(receive: Any) -> Response:
+    body = await _read_json_body(receive)
+    req_acc = str(body.get("account_id", "") or "").strip()
+    visible = bool(body.get("visible", False))
+    open_url = str(body.get("open_url", "") or "").strip()
+    # Security boundary: only resolve account & chrome_path from local config.json, never from request body.
+    cfg_now = _load_config()
+    dcfg = cfg_now.get("delegate") if isinstance(cfg_now.get("delegate"), dict) else {}
+    raw_accs = dcfg.get("accounts") if isinstance(dcfg.get("accounts"), list) else []
+    acc_obj: dict[str, Any] | None = None
+    if req_acc:
+        for a in raw_accs:
+            if isinstance(a, dict) and (str(a.get("id", "")) == req_acc or str(a.get("label", "")) == req_acc):
+                acc_obj = a
+                break
+    elif raw_accs and isinstance(raw_accs[0], dict):
+        acc_obj = raw_accs[0]
+    if not acc_obj:
+        return JSONResponse(
+            {"ok": False, "error": "account_not_found", "message": f"未在本地配置中找到账号: {req_acc or '(default)'}"},
+            status_code=404,
+        )
+    chrome_path = str(dcfg.get("chrome_path", "") or "")
+    try:
+        import asyncio as _asyncio
+        import cdp_driver as _cdp_drv
+        ok_ch, ch_msg = await _asyncio.to_thread(
+            _cdp_drv.launch_account_chrome,
+            acc_obj,
+            chrome_path=chrome_path,
+            open_url=open_url,
+            visible=visible,
+        )
+    except Exception as exc:
+        ok_ch, ch_msg = False, f"网关拉起托管 Chrome 异常: {exc}"
+    _audit("delegate_ensure_chrome", f"account={acc_obj.get('id', '')} ok={ok_ch} msg={ch_msg[:120]}")
+    return JSONResponse(
+        {
+            "ok": bool(ok_ch),
+            "message": ch_msg,
+            "account_id": str(acc_obj.get("id", "")),
+            "cdp_port": int(acc_obj.get("cdp_port", 9222) or 9222),
+            "via": "gateway",
+        },
+        status_code=200,
+    )
+
+
+async def _handle_internal_delegate(
+    scope: dict[str, Any], receive: Any, path: str, method: str
+) -> Response | None:
+    if path == "/_internal/delegate/tasks":
+        return JSONResponse({
+            "ok": True,
+            "enabled": _is_delegate_enabled(),
+            "last_verified": TASK_BUS.get_last_verified_success(),
+            "tasks": TASK_BUS.list_tasks(limit=40),
+            "human_events": TASK_BUS.get_active_human_events(),
+            "cooldowns": TASK_BUS.list_cooldowns(),
+        })
+    if path == "/_internal/delegate/toggle" and method == "POST":
+        body = await _read_json_body(receive)
+        return JSONResponse({"ok": True, "enabled": _set_delegate_enabled(bool(body.get("enabled", False)))})
+    if path == "/_internal/delegate/task":
+        qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
+        tid = (qs.get("id", [""])[0] or "").strip()
+        t = TASK_BUS.get_task(tid) if tid else None
+        if not t:
+            return JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)
+        return JSONResponse({"ok": True, "task": t, "report": TASK_BUS.build_compact_report(t)})
+    if path == "/_internal/delegate/create" and method == "POST":
+        if not _is_delegate_enabled():
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "delegate_disabled",
+                    "message": "省额委派模式当前已关闭。请在 WinControl 控制台顶部或首页开启「省额委派」总开关后重试。",
+                },
+                status_code=403,
+            )
+        body = await _read_json_body(receive)
+        t = TASK_BUS.create_task(
+            prompt=str(body.get("prompt", "") or ""),
+            cwd=str(body.get("cwd", str(DEFAULT_ROOT)) or str(DEFAULT_ROOT)),
+            host_agent=str(body.get("host_agent", "cli") or "cli"),
+            requested_mode=str(body.get("requested_mode", "auto") or "auto"),
+            account_id=str(body.get("account_id", "auto") or "auto"),
+            model_candidates=body.get("model_candidates") if isinstance(body.get("model_candidates"), list) else [],
+            session_preset=str(body.get("session_preset", "inherit") or "inherit"),
+            ui_mode=str(body.get("ui_mode", "inherit") or "inherit"),
+            thinking_level=str(body.get("thinking_level", "inherit") or "inherit"),
+            allow_write=body.get("allow_write") if isinstance(body.get("allow_write"), list) else [],
+            forbid_write=body.get("forbid_write") if isinstance(body.get("forbid_write"), list) else [],
+            isolate=bool(body.get("isolate", False)),
+            base_ref=str(body.get("base_ref", "HEAD") or "HEAD"),
+            export_patch_only=bool(body.get("export_patch_only", False)),
+            attach_files=body.get("attach_files") if isinstance(body.get("attach_files"), list) else [],
+            verify_cmd=str(body.get("verify_cmd", "") or ""),
+            output_dir=str(body.get("output_dir", "") or ""),
+            filename=str(body.get("filename", "") or ""),
+            aspect=str(body.get("aspect", "") or ""),
+            style=str(body.get("style", "") or ""),
+            no_text=bool(body.get("no_text", False)),
+            no_manifest=bool(body.get("no_manifest", False)),
+            worker_pid=body.get("worker_pid"),
+        )
+        return JSONResponse({"ok": True, "task": t})
+    if path == "/_internal/delegate/update" and method == "POST":
+        body = await _read_json_body(receive)
+        tid = str(body.get("task_id", "") or "").strip()
+        if not tid:
+            return JSONResponse({"ok": False, "error": "task_id required"}, status_code=400)
+        if body.get("downgrade_reason"):
+            t = TASK_BUS.mark_downgraded(
+                tid,
+                str(body["downgrade_reason"]),
+                custom_message=str(body.get("downgrade_message", "") or ""),
+                custom_fix_hint=str(body.get("fix_hint", "") or ""),
+            )
+        elif isinstance(body.get("awaiting_human"), dict):
+            ah = body["awaiting_human"]
+            t = TASK_BUS.set_awaiting_human(
+                tid,
+                kind=str(ah.get("kind", "approval")),
+                message=str(ah.get("message", "")),
+                window_hint=str(ah.get("window_hint", "")),
+                page_url=str(ah.get("page_url", "")),
+                account_id=str(ah.get("account_id", "")),
+                grace_sec=int(ah.get("grace_sec", 120) or 120),
+            )
+        elif body.get("clear_awaiting_human"):
+            t = TASK_BUS.clear_awaiting_human(tid)
+        elif body.get("heartbeat"):
+            TASK_BUS.heartbeat(tid)
+            t = TASK_BUS.get_task(tid)
+        else:
+            fields = {k: v for k, v in body.items() if k != "task_id"}
+            t = TASK_BUS.update_task(tid, **fields)
+        return JSONResponse({"ok": bool(t), "task": t}, status_code=200 if t else 404)
+    if path == "/_internal/delegate/report" and method == "POST":
+        body = await _read_json_body(receive)
+        tid = str(body.get("task_id", "") or "").strip()
+        t = TASK_BUS.report_task_done(
+            tid,
+            status=str(body.get("status", "completed") or "completed"),
+            summary=str(body.get("summary", "") or ""),
+            files_changed=body.get("files_changed") if isinstance(body.get("files_changed"), list) else [],
+            commands_run=body.get("commands_run") if isinstance(body.get("commands_run"), list) else [],
+            next_steps=str(body.get("next_steps", "") or ""),
+            full_markdown=str(body.get("full_markdown", "") or ""),
+            error=str(body.get("error", "") or ""),
+            error_code=str(body.get("error_code", "") or ""),
+            exit_code=body.get("exit_code"),
+            images=body.get("images") if isinstance(body.get("images"), list) else None,
+            manifest_path=str(body.get("manifest_path", "") or ""),
+            image_tool_activated=body.get("image_tool_activated") if isinstance(body.get("image_tool_activated"), bool) else None,
+        )
+        if not t:
+            return JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)
+        return JSONResponse({"ok": True, "task": t, "report": TASK_BUS.build_compact_report(t)})
+    if path == "/_internal/delegate/media_guard":
+        if method == "POST":
+            body = await _read_json_body(receive)
+            action = str(body.get("action", "state") or "state").strip().lower()
+            if action == "reset":
+                out = TASK_BUS.reset_media_guard()
+            elif action == "start":
+                TASK_BUS.record_media_start(str(body.get("account_id", "") or ""))
+                out = {"ok": True}
+            elif action == "success":
+                TASK_BUS.record_media_success(str(body.get("account_id", "") or ""))
+                out = {"ok": True}
+            elif action == "soft_failure":
+                out = TASK_BUS.record_media_soft_failure(
+                    str(body.get("reason", "soft_refusal") or "soft_refusal"),
+                    threshold=int(body.get("threshold", 2) or 2),
+                    breaker_sec=float(body.get("breaker_sec", 300) or 300),
+                )
+            else:
+                dcfg = _load_config().get("delegate", {})
+                out = TASK_BUS.get_media_guard_state(
+                    account_id=str(body.get("account_id", "") or ""),
+                    global_stagger_sec=float(dcfg.get("media_min_global_stagger_sec", 12) or 12),
+                    account_interval_sec=float(dcfg.get("media_min_account_interval_sec", 25) or 25),
+                )
+            return JSONResponse(out)
+        qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
+        acc_q = (qs.get("account_id", [""])[0] or "").strip()
+        dcfg = _load_config().get("delegate", {})
+        out = TASK_BUS.get_media_guard_state(
+            account_id=acc_q,
+            global_stagger_sec=float(dcfg.get("media_min_global_stagger_sec", 12) or 12),
+            account_interval_sec=float(dcfg.get("media_min_account_interval_sec", 25) or 25),
+        )
+        return JSONResponse(out)
+    if path == "/_internal/delegate/wait" and method == "POST":
+        body = await _read_json_body(receive)
+        tid = str(body.get("task_id", "") or "").strip()
+        timeout_sec = max(0.5, min(float(body.get("timeout_sec", 25.0) or 25.0), 30.0))
+        import asyncio
+        loop = asyncio.get_running_loop()
+        t = await loop.run_in_executor(None, lambda: TASK_BUS.wait_for_task(tid, timeout_sec=timeout_sec))
+        if not t:
+            return JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)
+        return JSONResponse({
+            "ok": True,
+            "terminal": t.get("status") in task_bus.TERMINAL_STATES,
+            "task": t,
+            "report": TASK_BUS.build_compact_report(t),
+        })
+    if path == "/_internal/delegate/cooldown" and method == "POST":
+        body = await _read_json_body(receive)
+        key = str(body.get("key", "") or "").strip()
+        if key and body.get("retry_after_sec"):
+            entry = TASK_BUS.set_cooldown(key, float(body["retry_after_sec"]), str(body.get("reason", "rate_limited")))
+            return JSONResponse({"ok": True, "entry": entry})
+        return JSONResponse({"ok": True, "cooldowns": TASK_BUS.list_cooldowns()})
+    if path == "/_internal/delegate/cancel" and method == "POST":
+        body = await _read_json_body(receive)
+        tid = str(body.get("task_id", "") or "").strip()
+        t = TASK_BUS.report_task_done(tid, status="cancelled", error="任务已被用户取消", exit_code=1)
+        return JSONResponse({"ok": bool(t), "task": t}, status_code=200 if t else 404)
+    if path == "/_internal/delegate/ensure_chrome" and method == "POST":
+        return await _handle_internal_delegate_ensure_chrome(receive)
+    return None
+
+
+def _build_clients_etag_response(headers: dict[bytes, bytes]) -> Response:
+    snap = _build_clients_snapshot()
+    status_sig = [[a["group_key"], a["status"]] for a in snap["accounts"]]
+    etag_payload = json.dumps(
+        {
+            "v": snap.get("version", _CLIENTS_VERSION),
+            "s": status_sig,
+            "wp": bool(snap.get("writes_paused", False)),
+            "cc": int(snap.get("checkpoint_count", 0) or 0),
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    etag = f'W/"{hashlib.blake2b(etag_payload, digest_size=8).hexdigest()}"'
+    inm = headers.get(b"if-none-match", b"").decode("latin-1", errors="ignore").strip()
+    if inm and inm == etag:
+        return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-store"})
+    return JSONResponse(snap, headers={"ETag": etag, "Cache-Control": "no-store"})
+
+
+async def _handle_internal_request(scope: dict[str, Any], receive: Any, send: Any, path: str) -> None:
+    headers = dict(scope.get("headers", []))
+    if not _is_strict_local_request(scope, headers):
+        await JSONResponse({"error": "Forbidden"}, status_code=403)(scope, receive, send)
+        return
+    if BEARER_TOKEN:
+        auth_val = headers.get(b"authorization", b"").decode("latin-1")
+        if not hmac.compare_digest(auth_val, f"Bearer {BEARER_TOKEN}"):
+            await JSONResponse({"error": "Unauthorized"}, status_code=401)(scope, receive, send)
+            return
+    method = scope.get("method", "GET")
+    resp = await _handle_internal_clients_or_cp(scope, receive, path, method)
+    if resp is None:
+        resp = await _handle_internal_delegate(scope, receive, path, method)
+    if resp is None:
+        resp = _build_clients_etag_response(headers)
+    await resp(scope, receive, send)
+
+
+def _authenticate_public_request(
+    scope: dict[str, Any], headers: dict[bytes, bytes], ip: str, path: str
+) -> tuple[dict[str, Any], str, str, Response | None]:
+    explicit_account = ""
+    explicit_task = ""
+    if BEARER_TOKEN:
+        now = time.time()
+        with _RATE_LOCK:
+            _prune_rate_tables_locked(now)
+            ban_until = _AUTH_BANS.get(ip, 0.0)
+            if ban_until > now:
+                logger.warning("Rate-limited %s from banned ip=%s", _redact_log_text(path), ip)
+                return scope, "", "", JSONResponse({"error": "Too Many Requests"}, status_code=429)
+
+        authed = False
+        if path.startswith("/s/"):
+            rest = path[3:]
+            parts = rest.split("/", 1)
+            if len(parts) == 2 and hmac.compare_digest(parts[0], BEARER_TOKEN):
+                authed = True
+                tail = parts[1]
+                if tail.startswith("a/"):
+                    a_parts = tail[2:].split("/", 1)
+                    if len(a_parts) == 2 and a_parts[0]:
+                        explicit_account = _sanitize_client_label(urllib.parse.unquote(a_parts[0]))
+                        tail = a_parts[1]
+                        if tail.startswith("t/"):
+                            t_parts = tail[2:].split("/", 1)
+                            if len(t_parts) == 2 and t_parts[0]:
+                                explicit_task = _sanitize_client_label(urllib.parse.unquote(t_parts[0]))
+                                tail = t_parts[1]
+                elif tail.startswith("c/"):
+                    c_parts = tail[2:].split("/", 1)
+                    if len(c_parts) == 2 and c_parts[0]:
+                        explicit_account = _sanitize_client_label(urllib.parse.unquote(c_parts[0]))
+                        tail = c_parts[1]
+                new_path = "/" + tail
+                scope = dict(scope)
+                scope["path"] = new_path
+                scope["raw_path"] = new_path.encode("utf-8")
+
+        if not authed:
+            auth_val = headers.get(b"authorization", b"").decode("latin-1")
+            if hmac.compare_digest(auth_val, f"Bearer {BEARER_TOKEN}"):
+                authed = True
+
+        if not authed:
+            with _RATE_LOCK:
+                hist = [t for t in _AUTH_FAILS.get(ip, []) if now - t < 60.0]
+                hist.append(now)
+                _AUTH_FAILS[ip] = hist
+                if len(hist) >= 10:
+                    _AUTH_BANS[ip] = now + 600.0
+                    _audit("auth_rate_limit", f"banned ip={ip} for 600s")
+                    logger.warning("Auth rate-limit banned ip=%s for 600s", ip)
+            logger.warning("Unauthorized %s %s from ip=%s", scope.get("method", "?"), _redact_log_text(path), ip)
+            return scope, "", "", JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+    if scope.get("query_string"):
+        qs = urllib.parse.parse_qs(scope["query_string"].decode("utf-8", errors="ignore"))
+        if not explicit_account:
+            q_acc = (qs.get("account") or qs.get("client") or [""])[0]
+            if q_acc:
+                explicit_account = _sanitize_client_label(q_acc)
+        if not explicit_task:
+            q_tsk = (qs.get("task") or [""])[0]
+            if q_tsk:
+                explicit_task = _sanitize_client_label(q_tsk)
+    return scope, explicit_account, explicit_task, None
+
+
+async def _handle_mcp_tracked_request(
+    scope: dict[str, Any],
+    receive: Any,
+    send: Any,
+    headers: dict[bytes, bytes],
+    ip: str,
+    explicit_account: str,
+    explicit_task: str,
+) -> None:
+    method = str(scope.get("method", "GET")).upper()
+    ua = headers.get(b"user-agent", b"").decode("latin-1", errors="ignore")
+    mcp_sid = headers.get(b"mcp-session-id", b"").decode("latin-1", errors="ignore").strip()
+    client_id, default_label, is_named, ip_grp, acc_name, tsk_name, is_local = _resolve_client_identity(
+        explicit_account, explicit_task, mcp_sid, ip, ua
+    )
+
+    rpc_method = ""
+    client_info = ""
+    tool_name = ""
+    tool_summary = ""
+    svc_key, svc_label, act_zh = _describe_action(method, "", None)
+    forward_receive = receive
+
+    if method == "POST":
+        cl_raw = headers.get(b"content-length", b"").decode("latin-1", errors="ignore").strip()
+        can_inspect = not (cl_raw.isdigit() and int(cl_raw) > MAX_INSPECT_BODY_BYTES)
+        if can_inspect:
+            chunks: list[bytes] = []
+            total_len = 0
+            overflowed = False
+            while True:
+                msg = await receive()
+                if msg.get("type") != "http.request":
+                    break
+                chunk = msg.get("body", b"")
+                if chunk:
+                    chunks.append(chunk)
+                    total_len += len(chunk)
+                    if total_len > MAX_INSPECT_BODY_BYTES:
+                        overflowed = True
+                        break
+                if not msg.get("more_body", False):
+                    break
+            buffered = b"".join(chunks)
+            if not overflowed:
+                rpc_method, client_info, tool_name, tool_summary, svc_key, svc_label, act_zh = _extract_rpc_meta(buffered)
+
+            sent_buf = False
+
+            async def _replay_receive() -> dict[str, Any]:
+                nonlocal sent_buf
+                if not sent_buf:
+                    sent_buf = True
+                    return {"type": "http.request", "body": buffered, "more_body": overflowed}
+                return await receive()
+
+            forward_receive = _replay_receive
+
+    is_sse = method == "GET"
+    started_at = time.time()
+    call_id = _client_track_begin(
+        client_id=client_id,
+        default_label=default_label,
+        is_named=is_named,
+        account=acc_name,
+        task_name=tsk_name,
+        is_local=is_local,
+        ip_grp=ip_grp,
+        ip=ip,
+        user_agent=ua,
+        rpc_method=rpc_method or method,
+        client_info=client_info,
+        tool_name=tool_name,
+        tool_summary=tool_summary,
+        service_key=svc_key,
+        service_label=svc_label,
+        action_zh=act_zh,
+        is_sse=is_sse,
+    )
+
+    status_code = 200
+    resp_sample = bytearray()
+
+    async def _tracking_send(message: dict[str, Any]) -> None:
+        nonlocal status_code
+        mtype = message.get("type")
+        if mtype == "http.response.start":
+            status_code = int(message.get("status", 200))
+        elif mtype == "http.response.body" and tool_name and len(resp_sample) < 4096:
+            chunk = message.get("body", b"")
+            if chunk:
+                resp_sample.extend(chunk[: 4096 - len(resp_sample)])
+        await send(message)
+
+    ctx_tok = _CURRENT_CLIENT_ID.set(client_id)
+    sid_tok = _CURRENT_SESSION_ID.set(mcp_sid or client_id)
+    if tool_name:
+        _get_session_ro_lock(touch=True)
+    ok = True
+    try:
+        await _mcp_app(scope, forward_receive, _tracking_send)
+        ok = 200 <= status_code < 400
+        if ok and tool_name and resp_sample and _response_indicates_error(bytes(resp_sample)):
+            ok = False
+    except Exception:
+        ok = False
+        raise
+    finally:
+        _CURRENT_SESSION_ID.reset(sid_tok)
+        _CURRENT_CLIENT_ID.reset(ctx_tok)
+        _client_track_end(
+            client_id=client_id,
+            call_id=call_id,
+            rpc_method=rpc_method or method,
+            tool_name=tool_name,
+            tool_summary=tool_summary,
+            service_key=svc_key,
+            service_label=svc_label,
+            action_zh=act_zh,
+            started_at=started_at,
+            ok=ok,
+            is_sse=is_sse,
+        )
+
+
 async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
     if scope["type"] == "http":
         path = scope.get("path", "")
         if path == "/health":
-            resp = JSONResponse({"status": "ok", "service": "WinControl_MCP"})
-            await resp(scope, receive, send)
+            await JSONResponse({"status": "ok", "service": "WinControl_MCP"})(scope, receive, send)
             return
-
         if path == "/transfer":
-            qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8"))
-            tok = (qs.get("token") or [""])[0]
-            try:
-                rel_p = _verify_transfer_token(tok)
-                fp = _safe_path(rel_p)
-                if not fp.is_file():
-                    resp = JSONResponse({"error": "File not found"}, status_code=404)
-                    await resp(scope, receive, send)
-                    return
-                resp = FileResponse(str(fp), filename=fp.name)
-                await resp(scope, receive, send)
-            except Exception as exc:
-                logger.warning("Transfer rejected (%s): %s", type(exc).__name__, exc)
-                resp = JSONResponse({"error": str(exc)}, status_code=403)
-                await resp(scope, receive, send)
+            await _handle_transfer_request(scope, receive, send)
             return
-
-        if path in (
-            "/_internal/clients",
-            "/_internal/clients/clear",
-            "/_internal/clients/alias",
-            "/_internal/clients/remove",
-            "/_internal/checkpoints",
-            "/_internal/checkpoints/diff",
-            "/_internal/checkpoints/restore",
-            "/_internal/security/pause",
-            "/_internal/delegate/tasks",
-            "/_internal/delegate/task",
-            "/_internal/delegate/create",
-            "/_internal/delegate/update",
-            "/_internal/delegate/report",
-            "/_internal/delegate/media_guard",
-            "/_internal/delegate/wait",
-            "/_internal/delegate/cooldown",
-            "/_internal/delegate/cancel",
-            "/_internal/delegate/toggle",
-            "/_internal/delegate/ensure_chrome",
-        ):
-            headers = dict(scope.get("headers", []))
-            if not _is_strict_local_request(scope, headers):
-                resp = JSONResponse({"error": "Forbidden"}, status_code=403)
-                await resp(scope, receive, send)
-                return
-            if BEARER_TOKEN:
-                auth_val = headers.get(b"authorization", b"").decode("latin-1")
-                if not hmac.compare_digest(auth_val, f"Bearer {BEARER_TOKEN}"):
-                    resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
-                    await resp(scope, receive, send)
-                    return
-
-            async def _read_json_body() -> dict[str, Any]:
-                buf = bytearray()
-                while len(buf) < 65536:
-                    msg = await receive()
-                    if msg.get("type") != "http.request":
-                        break
-                    buf.extend(msg.get("body", b""))
-                    if not msg.get("more_body", False):
-                        break
-                try:
-                    data = json.loads(bytes(buf).decode("utf-8"))
-                    return data if isinstance(data, dict) else {}
-                except Exception:
-                    return {}
-
-            if path == "/_internal/clients/clear" and scope.get("method", "GET") == "POST":
-                removed = _clear_offline_clients()
-                resp = JSONResponse({"ok": True, "removed": removed})
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/clients/alias" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                cid = str(body.get("client_id", "") or "").strip()
-                cids = body.get("client_ids")
-                account = str(body.get("account", "") or "")
-                task_name = str(body.get("task", "") or "")
-                targets = [str(x).strip() for x in cids if str(x).strip()] if isinstance(cids, list) else ([cid] if cid else [])
-                if not targets:
-                    resp = JSONResponse({"ok": False, "error": "client_id required"}, status_code=400)
-                    await resp(scope, receive, send)
-                    return
-                saved_acc, saved_task = "", ""
-                for t_cid in targets:
-                    saved_acc, saved_task = _save_client_alias(t_cid, account, task_name)
-                resp = JSONResponse({"ok": True, "account": saved_acc, "task": saved_task, "updated": len(targets)})
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/clients/remove" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                local_only = bool(body.get("local_only", False))
-                cids = body.get("client_ids")
-                cid = str(body.get("client_id", "") or "").strip()
-                targets = [str(x).strip() for x in cids if str(x).strip()] if isinstance(cids, list) else ([cid] if cid else [])
-                removed = _remove_clients(targets, local_only=local_only)
-                resp = JSONResponse({"ok": True, "removed": removed})
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/checkpoints":
-                rows = CHECKPOINT_STORE.list_checkpoints(limit=40)
-                resp = JSONResponse({"ok": True, "checkpoints": rows})
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/checkpoints/diff" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                cp_id = str(body.get("id", "") or "").strip()
-                try:
-                    res = CHECKPOINT_STORE.diff_checkpoint(cp_id, _safe_path)
-                except Exception as exc:
-                    res = {"ok": False, "error": str(exc)}
-                resp = JSONResponse(res, status_code=200 if res.get("ok") else 400)
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/checkpoints/restore" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                cp_id = str(body.get("id", "") or "").strip()
-                force_flag = bool(body.get("force", False))
-                try:
-                    res = CHECKPOINT_STORE.restore_checkpoint(cp_id, _safe_path, force=force_flag)
-                except Exception as exc:
-                    res = {"ok": False, "error": str(exc)}
-                if res.get("ok"):
-                    _audit("local_checkpoint_restore", f"cp={cp_id} path={res.get('display_path', '')} force={force_flag}")
-                resp = JSONResponse(res, status_code=200 if res.get("ok") else 400)
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/security/pause" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                paused = _set_writes_paused(bool(body.get("paused", False)))
-                resp = JSONResponse({"ok": True, "writes_paused": paused})
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/delegate/tasks":
-                resp = JSONResponse({
-                    "ok": True,
-                    "enabled": _is_delegate_enabled(),
-                    "last_verified": TASK_BUS.get_last_verified_success(),
-                    "tasks": TASK_BUS.list_tasks(limit=40),
-                    "human_events": TASK_BUS.get_active_human_events(),
-                    "cooldowns": TASK_BUS.list_cooldowns(),
-                })
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/delegate/toggle" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                new_en = _set_delegate_enabled(bool(body.get("enabled", False)))
-                resp = JSONResponse({"ok": True, "enabled": new_en})
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/delegate/task":
-                qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
-                tid = (qs.get("id", [""])[0] or "").strip()
-                t = TASK_BUS.get_task(tid) if tid else None
-                if not t:
-                    resp = JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)
-                else:
-                    resp = JSONResponse({"ok": True, "task": t, "report": TASK_BUS.build_compact_report(t)})
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/delegate/create" and scope.get("method", "GET") == "POST":
-                if not _is_delegate_enabled():
-                    resp = JSONResponse(
-                        {
-                            "ok": False,
-                            "error": "delegate_disabled",
-                            "message": "省额委派模式当前已关闭。请在 WinControl 控制台顶部或首页开启「省额委派」总开关后重试。",
-                        },
-                        status_code=403,
-                    )
-                    await resp(scope, receive, send)
-                    return
-                body = await _read_json_body()
-                t = TASK_BUS.create_task(
-                    prompt=str(body.get("prompt", "") or ""),
-                    cwd=str(body.get("cwd", str(DEFAULT_ROOT)) or str(DEFAULT_ROOT)),
-                    host_agent=str(body.get("host_agent", "cli") or "cli"),
-                    requested_mode=str(body.get("requested_mode", "auto") or "auto"),
-                    account_id=str(body.get("account_id", "auto") or "auto"),
-                    model_candidates=body.get("model_candidates") if isinstance(body.get("model_candidates"), list) else [],
-                    session_preset=str(body.get("session_preset", "inherit") or "inherit"),
-                    ui_mode=str(body.get("ui_mode", "inherit") or "inherit"),
-                    thinking_level=str(body.get("thinking_level", "inherit") or "inherit"),
-                    allow_write=body.get("allow_write") if isinstance(body.get("allow_write"), list) else [],
-                    forbid_write=body.get("forbid_write") if isinstance(body.get("forbid_write"), list) else [],
-                    isolate=bool(body.get("isolate", False)),
-                    base_ref=str(body.get("base_ref", "HEAD") or "HEAD"),
-                    export_patch_only=bool(body.get("export_patch_only", False)),
-                    attach_files=body.get("attach_files") if isinstance(body.get("attach_files"), list) else [],
-                    verify_cmd=str(body.get("verify_cmd", "") or ""),
-                    output_dir=str(body.get("output_dir", "") or ""),
-                    filename=str(body.get("filename", "") or ""),
-                    aspect=str(body.get("aspect", "") or ""),
-                    style=str(body.get("style", "") or ""),
-                    no_text=bool(body.get("no_text", False)),
-                    no_manifest=bool(body.get("no_manifest", False)),
-                    worker_pid=body.get("worker_pid"),
-                )
-                resp = JSONResponse({"ok": True, "task": t})
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/delegate/update" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                tid = str(body.get("task_id", "") or "").strip()
-                if not tid:
-                    resp = JSONResponse({"ok": False, "error": "task_id required"}, status_code=400)
-                    await resp(scope, receive, send)
-                    return
-                if body.get("downgrade_reason"):
-                    t = TASK_BUS.mark_downgraded(
-                        tid,
-                        str(body["downgrade_reason"]),
-                        custom_message=str(body.get("downgrade_message", "") or ""),
-                        custom_fix_hint=str(body.get("fix_hint", "") or ""),
-                    )
-                elif isinstance(body.get("awaiting_human"), dict):
-                    ah = body["awaiting_human"]
-                    t = TASK_BUS.set_awaiting_human(
-                        tid,
-                        kind=str(ah.get("kind", "approval")),
-                        message=str(ah.get("message", "")),
-                        window_hint=str(ah.get("window_hint", "")),
-                        page_url=str(ah.get("page_url", "")),
-                        account_id=str(ah.get("account_id", "")),
-                        grace_sec=int(ah.get("grace_sec", 120) or 120),
-                    )
-                elif body.get("clear_awaiting_human"):
-                    t = TASK_BUS.clear_awaiting_human(tid)
-                elif body.get("heartbeat"):
-                    TASK_BUS.heartbeat(tid)
-                    t = TASK_BUS.get_task(tid)
-                else:
-                    fields = {k: v for k, v in body.items() if k != "task_id"}
-                    t = TASK_BUS.update_task(tid, **fields)
-                resp = JSONResponse({"ok": bool(t), "task": t}, status_code=200 if t else 404)
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/delegate/report" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                tid = str(body.get("task_id", "") or "").strip()
-                t = TASK_BUS.report_task_done(
-                    tid,
-                    status=str(body.get("status", "completed") or "completed"),
-                    summary=str(body.get("summary", "") or ""),
-                    files_changed=body.get("files_changed") if isinstance(body.get("files_changed"), list) else [],
-                    commands_run=body.get("commands_run") if isinstance(body.get("commands_run"), list) else [],
-                    next_steps=str(body.get("next_steps", "") or ""),
-                    full_markdown=str(body.get("full_markdown", "") or ""),
-                    error=str(body.get("error", "") or ""),
-                    error_code=str(body.get("error_code", "") or ""),
-                    exit_code=body.get("exit_code"),
-                    images=body.get("images") if isinstance(body.get("images"), list) else None,
-                    manifest_path=str(body.get("manifest_path", "") or ""),
-                    image_tool_activated=body.get("image_tool_activated") if isinstance(body.get("image_tool_activated"), bool) else None,
-                )
-                if not t:
-                    resp = JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)
-                else:
-                    resp = JSONResponse({"ok": True, "task": t, "report": TASK_BUS.build_compact_report(t)})
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/delegate/media_guard":
-                if scope.get("method", "GET") == "POST":
-                    body = await _read_json_body()
-                    action = str(body.get("action", "state") or "state").strip().lower()
-                    if action == "reset":
-                        out = TASK_BUS.reset_media_guard()
-                    elif action == "start":
-                        TASK_BUS.record_media_start(str(body.get("account_id", "") or ""))
-                        out = {"ok": True}
-                    elif action == "success":
-                        TASK_BUS.record_media_success(str(body.get("account_id", "") or ""))
-                        out = {"ok": True}
-                    elif action == "soft_failure":
-                        out = TASK_BUS.record_media_soft_failure(
-                            str(body.get("reason", "soft_refusal") or "soft_refusal"),
-                            threshold=int(body.get("threshold", 2) or 2),
-                            breaker_sec=float(body.get("breaker_sec", 300) or 300),
-                        )
-                    else:
-                        dcfg = _load_config().get("delegate", {})
-                        out = TASK_BUS.get_media_guard_state(
-                            account_id=str(body.get("account_id", "") or ""),
-                            global_stagger_sec=float(dcfg.get("media_min_global_stagger_sec", 12) or 12),
-                            account_interval_sec=float(dcfg.get("media_min_account_interval_sec", 25) or 25),
-                        )
-                    resp = JSONResponse(out)
-                else:
-                    qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
-                    acc_q = (qs.get("account_id", [""])[0] or "").strip()
-                    dcfg = _load_config().get("delegate", {})
-                    out = TASK_BUS.get_media_guard_state(
-                        account_id=acc_q,
-                        global_stagger_sec=float(dcfg.get("media_min_global_stagger_sec", 12) or 12),
-                        account_interval_sec=float(dcfg.get("media_min_account_interval_sec", 25) or 25),
-                    )
-                    resp = JSONResponse(out)
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/delegate/wait" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                tid = str(body.get("task_id", "") or "").strip()
-                timeout_sec = max(0.5, min(float(body.get("timeout_sec", 25.0) or 25.0), 30.0))
-                import asyncio
-                loop = asyncio.get_running_loop()
-                t = await loop.run_in_executor(None, lambda: TASK_BUS.wait_for_task(tid, timeout_sec=timeout_sec))
-                if not t:
-                    resp = JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)
-                else:
-                    resp = JSONResponse({
-                        "ok": True,
-                        "terminal": t.get("status") in task_bus.TERMINAL_STATES,
-                        "task": t,
-                        "report": TASK_BUS.build_compact_report(t),
-                    })
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/delegate/cooldown" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                key = str(body.get("key", "") or "").strip()
-                if key and body.get("retry_after_sec"):
-                    entry = TASK_BUS.set_cooldown(key, float(body["retry_after_sec"]), str(body.get("reason", "rate_limited")))
-                    resp = JSONResponse({"ok": True, "entry": entry})
-                else:
-                    resp = JSONResponse({"ok": True, "cooldowns": TASK_BUS.list_cooldowns()})
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/delegate/cancel" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                tid = str(body.get("task_id", "") or "").strip()
-                t = TASK_BUS.report_task_done(tid, status="cancelled", error="任务已被用户取消", exit_code=1)
-                resp = JSONResponse({"ok": bool(t), "task": t}, status_code=200 if t else 404)
-                await resp(scope, receive, send)
-                return
-            if path == "/_internal/delegate/ensure_chrome" and scope.get("method", "GET") == "POST":
-                body = await _read_json_body()
-                req_acc = str(body.get("account_id", "") or "").strip()
-                visible = bool(body.get("visible", False))
-                open_url = str(body.get("open_url", "") or "").strip()
-                # Security boundary: only resolve account & chrome_path from local config.json, never from request body.
-                cfg_now = _load_config()
-                dcfg = cfg_now.get("delegate") if isinstance(cfg_now.get("delegate"), dict) else {}
-                raw_accs = dcfg.get("accounts") if isinstance(dcfg.get("accounts"), list) else []
-                acc_obj: dict[str, Any] | None = None
-                if req_acc:
-                    for a in raw_accs:
-                        if isinstance(a, dict) and (str(a.get("id", "")) == req_acc or str(a.get("label", "")) == req_acc):
-                            acc_obj = a
-                            break
-                elif raw_accs and isinstance(raw_accs[0], dict):
-                    acc_obj = raw_accs[0]
-                if not acc_obj:
-                    resp = JSONResponse(
-                        {"ok": False, "error": "account_not_found", "message": f"未在本地配置中找到账号: {req_acc or '(default)'}"},
-                        status_code=404,
-                    )
-                    await resp(scope, receive, send)
-                    return
-                chrome_path = str(dcfg.get("chrome_path", "") or "")
-                try:
-                    import asyncio as _asyncio
-                    import cdp_driver as _cdp_drv
-                    ok_ch, ch_msg = await _asyncio.to_thread(
-                        _cdp_drv.launch_account_chrome,
-                        acc_obj,
-                        chrome_path=chrome_path,
-                        open_url=open_url,
-                        visible=visible,
-                    )
-                except Exception as exc:
-                    ok_ch, ch_msg = False, f"网关拉起托管 Chrome 异常: {exc}"
-                _audit("delegate_ensure_chrome", f"account={acc_obj.get('id', '')} ok={ok_ch} msg={ch_msg[:120]}")
-                resp = JSONResponse(
-                    {
-                        "ok": bool(ok_ch),
-                        "message": ch_msg,
-                        "account_id": str(acc_obj.get("id", "")),
-                        "cdp_port": int(acc_obj.get("cdp_port", 9222) or 9222),
-                        "via": "gateway",
-                    },
-                    status_code=200,
-                )
-                await resp(scope, receive, send)
-                return
-            snap = _build_clients_snapshot()
-            status_sig = [[a["group_key"], a["status"]] for a in snap["accounts"]]
-            etag_payload = json.dumps(
-                {
-                    "v": snap.get("version", _CLIENTS_VERSION),
-                    "s": status_sig,
-                    "wp": bool(snap.get("writes_paused", False)),
-                    "cc": int(snap.get("checkpoint_count", 0) or 0),
-                },
-                separators=(",", ":"),
-            ).encode("utf-8")
-            etag = f'W/"{hashlib.blake2b(etag_payload, digest_size=8).hexdigest()}"'
-            inm = headers.get(b"if-none-match", b"").decode("latin-1", errors="ignore").strip()
-            if inm and inm == etag:
-                resp = Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-store"})
-            else:
-                resp = JSONResponse(snap, headers={"ETag": etag, "Cache-Control": "no-store"})
-            await resp(scope, receive, send)
+        if path in _INTERNAL_PATHS:
+            await _handle_internal_request(scope, receive, send, path)
             return
 
         headers = dict(scope.get("headers", []))
         ip = _client_ip(scope, headers)
-        explicit_account = ""
-        explicit_task = ""
-
-        if BEARER_TOKEN:
-            now = time.time()
-
-            with _RATE_LOCK:
-                _prune_rate_tables_locked(now)
-                ban_until = _AUTH_BANS.get(ip, 0.0)
-                if ban_until > now:
-                    logger.warning("Rate-limited %s from banned ip=%s", _redact_log_text(path), ip)
-                    resp = JSONResponse({"error": "Too Many Requests"}, status_code=429)
-                    await resp(scope, receive, send)
-                    return
-
-            authed = False
-            if path.startswith("/s/"):
-                rest = path[3:]
-                parts = rest.split("/", 1)
-                if len(parts) == 2 and hmac.compare_digest(parts[0], BEARER_TOKEN):
-                    authed = True
-                    tail = parts[1]
-                    if tail.startswith("a/"):
-                        a_parts = tail[2:].split("/", 1)
-                        if len(a_parts) == 2 and a_parts[0]:
-                            explicit_account = _sanitize_client_label(urllib.parse.unquote(a_parts[0]))
-                            tail = a_parts[1]
-                            if tail.startswith("t/"):
-                                t_parts = tail[2:].split("/", 1)
-                                if len(t_parts) == 2 and t_parts[0]:
-                                    explicit_task = _sanitize_client_label(urllib.parse.unquote(t_parts[0]))
-                                    tail = t_parts[1]
-                    elif tail.startswith("c/"):
-                        c_parts = tail[2:].split("/", 1)
-                        if len(c_parts) == 2 and c_parts[0]:
-                            explicit_account = _sanitize_client_label(urllib.parse.unquote(c_parts[0]))
-                            tail = c_parts[1]
-                    new_path = "/" + tail
-                    scope = dict(scope)
-                    scope["path"] = new_path
-                    scope["raw_path"] = new_path.encode("utf-8")
-
-            if not authed:
-                auth_val = headers.get(b"authorization", b"").decode("latin-1")
-                expected = f"Bearer {BEARER_TOKEN}"
-                if hmac.compare_digest(auth_val, expected):
-                    authed = True
-
-            if not authed:
-                with _RATE_LOCK:
-                    hist = [t for t in _AUTH_FAILS.get(ip, []) if now - t < 60.0]
-                    hist.append(now)
-                    _AUTH_FAILS[ip] = hist
-                    if len(hist) >= 10:
-                        _AUTH_BANS[ip] = now + 600.0
-                        _audit("auth_rate_limit", f"banned ip={ip} for 600s")
-                        logger.warning("Auth rate-limit banned ip=%s for 600s", ip)
-                logger.warning("Unauthorized %s %s from ip=%s", scope.get("method", "?"), _redact_log_text(path), ip)
-                resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
-                await resp(scope, receive, send)
-                return
-
-        if scope.get("query_string"):
-            qs = urllib.parse.parse_qs(scope["query_string"].decode("utf-8", errors="ignore"))
-            if not explicit_account:
-                q_acc = (qs.get("account") or qs.get("client") or [""])[0]
-                if q_acc:
-                    explicit_account = _sanitize_client_label(q_acc)
-            if not explicit_task:
-                q_tsk = (qs.get("task") or [""])[0]
-                if q_tsk:
-                    explicit_task = _sanitize_client_label(q_tsk)
-
-        effective_path = scope.get("path", "")
-        if effective_path == "/mcp":
-            method = str(scope.get("method", "GET")).upper()
-            ua = headers.get(b"user-agent", b"").decode("latin-1", errors="ignore")
-            mcp_sid = headers.get(b"mcp-session-id", b"").decode("latin-1", errors="ignore").strip()
-            client_id, default_label, is_named, ip_grp, acc_name, tsk_name, is_local = _resolve_client_identity(
-                explicit_account, explicit_task, mcp_sid, ip, ua
-            )
-
-            rpc_method = ""
-            client_info = ""
-            tool_name = ""
-            tool_summary = ""
-            svc_key, svc_label, act_zh = _describe_action(method, "", None)
-            forward_receive = receive
-
-            if method == "POST":
-                cl_raw = headers.get(b"content-length", b"").decode("latin-1", errors="ignore").strip()
-                can_inspect = True
-                if cl_raw.isdigit() and int(cl_raw) > MAX_INSPECT_BODY_BYTES:
-                    can_inspect = False
-                if can_inspect:
-                    chunks: list[bytes] = []
-                    total_len = 0
-                    overflowed = False
-                    while True:
-                        msg = await receive()
-                        if msg.get("type") != "http.request":
-                            break
-                        chunk = msg.get("body", b"")
-                        if chunk:
-                            chunks.append(chunk)
-                            total_len += len(chunk)
-                            if total_len > MAX_INSPECT_BODY_BYTES:
-                                overflowed = True
-                                break
-                        if not msg.get("more_body", False):
-                            break
-                    buffered = b"".join(chunks)
-                    if not overflowed:
-                        rpc_method, client_info, tool_name, tool_summary, svc_key, svc_label, act_zh = _extract_rpc_meta(buffered)
-
-                    sent_buf = False
-
-                    async def _replay_receive() -> dict[str, Any]:
-                        nonlocal sent_buf
-                        if not sent_buf:
-                            sent_buf = True
-                            return {"type": "http.request", "body": buffered, "more_body": overflowed}
-                        return await receive()
-
-                    forward_receive = _replay_receive
-
-            is_sse = method == "GET"
-            started_at = time.time()
-            call_id = _client_track_begin(
-                client_id=client_id,
-                default_label=default_label,
-                is_named=is_named,
-                account=acc_name,
-                task_name=tsk_name,
-                is_local=is_local,
-                ip_grp=ip_grp,
-                ip=ip,
-                user_agent=ua,
-                rpc_method=rpc_method or method,
-                client_info=client_info,
-                tool_name=tool_name,
-                tool_summary=tool_summary,
-                service_key=svc_key,
-                service_label=svc_label,
-                action_zh=act_zh,
-                is_sse=is_sse,
-            )
-
-            status_code = 200
-            resp_sample = bytearray()
-
-            async def _tracking_send(message: dict[str, Any]) -> None:
-                nonlocal status_code
-                mtype = message.get("type")
-                if mtype == "http.response.start":
-                    status_code = int(message.get("status", 200))
-                elif mtype == "http.response.body" and tool_name and len(resp_sample) < 4096:
-                    chunk = message.get("body", b"")
-                    if chunk:
-                        remain = 4096 - len(resp_sample)
-                        resp_sample.extend(chunk[:remain])
-                await send(message)
-
-            ctx_tok = _CURRENT_CLIENT_ID.set(client_id)
-            sid_tok = _CURRENT_SESSION_ID.set(mcp_sid or client_id)
-            if tool_name:
-                _get_session_ro_lock(touch=True)
-            ok = True
-            try:
-                await _mcp_app(scope, forward_receive, _tracking_send)
-                ok = 200 <= status_code < 400
-                if ok and tool_name and resp_sample:
-                    if _response_indicates_error(bytes(resp_sample)):
-                        ok = False
-            except Exception:
-                ok = False
-                raise
-            finally:
-                _CURRENT_SESSION_ID.reset(sid_tok)
-                _CURRENT_CLIENT_ID.reset(ctx_tok)
-                _client_track_end(
-                    client_id=client_id,
-                    call_id=call_id,
-                    rpc_method=rpc_method or method,
-                    tool_name=tool_name,
-                    tool_summary=tool_summary,
-                    service_key=svc_key,
-                    service_label=svc_label,
-                    action_zh=act_zh,
-                    started_at=started_at,
-                    ok=ok,
-                    is_sse=is_sse,
-                )
+        scope, explicit_account, explicit_task, auth_err = _authenticate_public_request(scope, headers, ip, path)
+        if auth_err is not None:
+            await auth_err(scope, receive, send)
+            return
+        if scope.get("path", "") == "/mcp":
+            await _handle_mcp_tracked_request(scope, receive, send, headers, ip, explicit_account, explicit_task)
             return
 
     await _mcp_app(scope, receive, send)

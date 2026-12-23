@@ -911,8 +911,9 @@ def load_selectors() -> dict[str, list[str]]:
                 for k, v in raw.items():
                     if k in merged and isinstance(v, list) and all(isinstance(s, str) for s in v):
                         merged[k] = list(v)
-        except Exception:
-            pass
+        except Exception as exc:
+            import sys as _sys
+            _sys.stderr.write(f"[cdp_driver] WARN(load_selectors): {exc}\n")
     return merged
 
 
@@ -2819,8 +2820,9 @@ def _probe_shadow_tab_for_images(
         shadow_cdp.send("Runtime.enable", timeout=5.0)
         try:
             shadow_cdp.send("Network.enable", timeout=5.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            import sys as _sys
+            _sys.stderr.write(f"[cdp_driver] WARN(shadow_network_enable): {exc}\n")
         deadline = time.time() + 18.0
         while time.time() < deadline:
             st = shadow_cdp.eval_js(probe_js, await_promise=False, timeout=6.0) or {}
@@ -2860,6 +2862,413 @@ def _probe_shadow_tab_for_images(
                 _NO_PROXY_OPENER.open(f"http://127.0.0.1:{cdp_port}/json/close/{target_id}", timeout=4).close()
             except Exception:
                 pass
+
+
+def _make_turn_result(
+    *,
+    status: str,
+    exit_code: int,
+    reply: str,
+    mode_meta: dict[str, str],
+    conversation_url: str = "",
+    error: str = "",
+    error_code: str = "",
+    raw_reply: str | None = None,
+    diag_path: str = "",
+    **extra: Any,
+) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "status": status,
+        "exit_code": exit_code,
+        "reply": reply,
+        "resolved_model": mode_meta.get("resolved_model", ""),
+        "resolved_ui_mode": mode_meta.get("resolved_ui_mode", ""),
+        "resolved_thinking_level": mode_meta.get("resolved_thinking_level", ""),
+        "ui_mode_fallback_reason": mode_meta.get("ui_mode_fallback_reason", ""),
+    }
+    if error:
+        res["error"] = error
+    if error_code:
+        res["error_code"] = error_code
+    if raw_reply is not None:
+        res["raw_reply"] = raw_reply
+    if conversation_url:
+        res["conversation_url"] = conversation_url
+    if diag_path:
+        res["diag_path"] = diag_path
+    res.update(extra)
+    return res
+
+
+def _wait_for_editor_ready(
+    cdp: Any,
+    probe_js: str,
+    *,
+    task_id: str,
+    diag_dir: Path | None,
+    on_awaiting_human: Callable[[str, str, str], None] | None,
+    sleep_fn: Callable[[float], None],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Wait for 2 consecutive responsive probes with an active input editor."""
+    ready_hits = 0
+    probe: dict[str, Any] = {}
+    init_deadline = time.time() + 60.0
+    while time.time() < init_deadline:
+        probe = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or {}
+        if probe.get("needsLogin") or probe.get("hasCaptcha"):
+            kind = "captcha" if probe.get("hasCaptcha") else "login"
+            if on_awaiting_human:
+                on_awaiting_human(kind, "Gemini Web 需要登录或完成人机验证", str(probe.get("url", "")))
+            diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage=f"init_{kind}", diag_dir=diag_dir)
+            return None, {
+                "status": "needs_human",
+                "exit_code": 4,
+                "error": f"Gemini Web 需要人工处理 ({kind})",
+                "reply": "",
+                "resolved_model": "",
+                "diag_path": diag_p,
+            }
+        if probe.get("hasInput") and probe.get("readyState") in ("interactive", "complete"):
+            ready_hits += 1
+            if ready_hits >= 2:
+                return probe, None
+        else:
+            ready_hits = 0
+        sleep_fn(0.4)
+    diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage="init_timeout", diag_dir=diag_dir)
+    return None, {
+        "status": "failed",
+        "exit_code": 1,
+        "error": "等待 Gemini Web 输入框就绪超时 (60s)",
+        "reply": "",
+        "resolved_model": "",
+        "diag_path": diag_p,
+    }
+
+
+def _verify_resume_guards(
+    cdp: Any,
+    probe: dict[str, Any],
+    probe_js: str,
+    *,
+    task_id: str,
+    expected_conversation_id: str,
+    diag_dir: Path | None,
+    sleep_fn: Callable[[float], None],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    exp_cid = (expected_conversation_id or "").strip()
+    if exp_cid:
+        cur_cid = str(probe.get("conversationId") or extract_conversation_id(str(probe.get("url", ""))) or "")
+        if cur_cid != exp_cid:
+            route_deadline = time.time() + 10.0
+            while time.time() < route_deadline and cur_cid != exp_cid:
+                sleep_fn(0.4)
+                probe = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or probe
+                cur_cid = str(probe.get("conversationId") or extract_conversation_id(str(probe.get("url", ""))) or "")
+        if cur_cid != exp_cid:
+            diag_p = capture_dom_diagnostics(
+                cdp,
+                task_id=task_id,
+                stage="resume_conversation_mismatch",
+                diag_dir=diag_dir,
+                extra={"expected_conversation_id": exp_cid, "actual_conversation_id": cur_cid},
+            )
+            return probe, {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "resume_conversation_mismatch",
+                "error": f"续聊目标会话校验失败：期望 {exp_cid}，当前页为 {cur_cid or '新会话/未知页'}（已中止，绝不静默新开对话）。",
+                "reply": "",
+                "resolved_model": "",
+                "diag_path": diag_p,
+            }
+
+    if probe.get("isGenerating"):
+        busy_deadline = time.time() + 15.0
+        while time.time() < busy_deadline and probe.get("isGenerating"):
+            sleep_fn(0.5)
+            probe = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or probe
+        if probe.get("isGenerating"):
+            diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage="resume_conversation_busy", diag_dir=diag_dir)
+            return probe, {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "conversation_busy",
+                "error": "原会话当前仍在生成中（Stop 按钮活跃），请稍后再执行续聊或先用 harvest 拾取结果。",
+                "reply": "",
+                "resolved_model": "",
+                "diag_path": diag_p,
+            }
+    return probe, None
+
+
+def _configure_turn_mode_and_image_tool(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    probe: dict[str, Any],
+    probe_js: str,
+    *,
+    ui_mode: str,
+    thinking_level: str,
+    model_candidates: list[str] | None,
+    resume_existing: bool,
+    media_mode: bool,
+    on_mode_resolved: Callable[[dict[str, str]], None] | None,
+    sleep_fn: Callable[[float], None],
+) -> tuple[dict[str, Any], dict[str, str], bool, str]:
+    requested_ui_mode = (ui_mode or "chat").strip().lower()
+    if requested_ui_mode not in ("chat", "task"):
+        requested_ui_mode = "chat"
+    requested_thinking = (thinking_level or "").strip().lower()
+    resolved_ui_mode = requested_ui_mode if resume_existing else "chat"
+    ui_mode_fallback_reason = ""
+    resolved_model = ""
+    resolved_thinking_level = ""
+
+    if resume_existing:
+        if resolved_ui_mode == "task":
+            resolved_thinking_level = "task_native"
+        elif requested_thinking:
+            resolved_thinking_level = requested_thinking
+    else:
+        need_picker = bool(model_candidates or requested_thinking in _THINKING_LEVEL_PATTERNS)
+        need_toggle = bool(requested_ui_mode == "task")
+        need_mode_controls = need_picker or need_toggle
+        if need_mode_controls and (
+            (need_picker and not probe.get("hasModePicker"))
+            or (need_toggle and not probe.get("hasUiModeToggle"))
+        ):
+            hydrated = _wait_for_mode_controls(
+                cdp, probe_js, need_picker=need_picker, need_toggle=need_toggle, sleep_fn=sleep_fn, timeout_sec=8.0
+            )
+            if isinstance(hydrated, dict) and hydrated:
+                probe = hydrated
+
+        if requested_ui_mode == "task" or (need_mode_controls and probe.get("hasUiModeToggle")):
+            resolved_ui_mode, ui_mode_fallback_reason = _select_ui_mode_on_page(
+                cdp, selectors, requested_ui_mode, sleep_fn=sleep_fn
+            )
+        else:
+            resolved_ui_mode = "chat"
+
+        want_thinking = resolved_ui_mode == "chat" and requested_thinking in _THINKING_LEVEL_PATTERNS
+        menu_open_for_thinking = False
+        if model_candidates:
+            resolved_model, menu_open_for_thinking = _select_model_on_page(
+                cdp, selectors, model_candidates, sleep_fn=sleep_fn, keep_menu_open=want_thinking
+            )
+        if want_thinking:
+            resolved_thinking_level = _select_thinking_level_on_page(
+                cdp, selectors, requested_thinking, menu_already_open=menu_open_for_thinking, sleep_fn=sleep_fn
+            )
+        elif resolved_ui_mode == "task":
+            resolved_thinking_level = "task_native"
+
+    model_downgraded_reason = detect_model_downgrade_to_auto(model_candidates, resolved_model)
+    mode_meta = {
+        "resolved_ui_mode": resolved_ui_mode,
+        "resolved_model": resolved_model,
+        "resolved_thinking_level": resolved_thinking_level,
+        "ui_mode_fallback_reason": ui_mode_fallback_reason,
+        "model_downgraded_reason": model_downgraded_reason,
+    }
+    if on_mode_resolved:
+        try:
+            on_mode_resolved(mode_meta)
+        except Exception as exc:
+            import sys as _sys
+            _sys.stderr.write(f"[cdp_driver] WARN(on_mode_resolved): {exc}\n")
+
+    image_tool_activated = False
+    image_tool_detail = ""
+    if media_mode and not resume_existing:
+        try:
+            image_tool_activated, image_tool_detail = _activate_image_tool_on_page(cdp, selectors, sleep_fn=sleep_fn)
+        except Exception as exc:
+            image_tool_activated, image_tool_detail = False, f"activate_err:{exc}"
+    return probe, mode_meta, image_tool_activated, image_tool_detail
+
+
+def _wait_external_web_enrichment(
+    cdp: Any,
+    probe_js: str,
+    ext_task: dict[str, Any],
+    last_reply: str,
+    *,
+    resolved_ui_mode: str,
+    reported_conv_url: str,
+    on_conversation_url: Callable[[str], None] | None,
+    sleep_fn: Callable[[float], None],
+) -> tuple[str, str]:
+    ext_status = str(ext_task.get("status", "completed"))
+    ext_summary = str(ext_task.get("summary", "") or "")
+    web_full = sanitize_gemini_dom_text(last_reply)
+    need_web_enrich = False
+    enrich_grace = 45.0 if resolved_ui_mode == "task" else 30.0
+    enrich_need_ticks = 2
+    if ext_status == "completed":
+        rp_str = str(ext_task.get("report_path", "") or "")
+        existing_len = len(ext_summary)
+        if rp_str:
+            try:
+                rp_p = Path(rp_str)
+                if rp_p.is_file():
+                    existing_len = len(rp_p.read_text(encoding="utf-8", errors="replace").strip())
+            except Exception:
+                pass
+        if existing_len < 600:
+            need_web_enrich = True
+        elif existing_len < 1200 and existing_len <= len(ext_summary) + 120:
+            need_web_enrich = True
+            enrich_grace = 5.0
+            enrich_need_ticks = 1
+
+    if not need_web_enrich:
+        return web_full, reported_conv_url
+
+    enrich_deadline = time.time() + enrich_grace
+    enrich_stable = 0
+    best_web = web_full
+    while time.time() < enrich_deadline:
+        est = cdp.eval_js(probe_js, await_promise=False, timeout=6.0) or {}
+        e_url = str(est.get("url", "") or "")
+        if not reported_conv_url and extract_conversation_id(e_url):
+            reported_conv_url = e_url
+            if on_conversation_url:
+                on_conversation_url(reported_conv_url)
+        e_rep = sanitize_gemini_dom_text(str(est.get("lastReply", "") or ""))
+        e_gen = bool(est.get("isGenerating"))
+        if e_rep and len(e_rep) >= len(best_web):
+            if e_rep == best_web and not e_gen:
+                enrich_stable += 1
+                if enrich_stable >= enrich_need_ticks:
+                    break
+            else:
+                best_web = e_rep
+                enrich_stable = 0
+        elif not e_gen:
+            enrich_stable += 1
+            if enrich_stable >= enrich_need_ticks:
+                break
+        sleep_fn(1.0)
+    return best_web, reported_conv_url
+
+
+def _try_complete_media_turn(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    *,
+    new_gen_imgs: list[dict[str, Any]],
+    new_img_count: int,
+    is_gen: bool,
+    has_new_reply: bool,
+    cur_reply: str,
+    is_stale_baseline: bool,
+    mode_meta: dict[str, str],
+    reported_conv_url: str,
+    output_dir: Path | None,
+    cwd: Path | None,
+    filename_stem: str,
+    task_id: str,
+    expected_aspect: str,
+    prefer_full_size: bool,
+    network_image_requests: list[dict[str, str]],
+    image_tool_activated: bool,
+    image_tool_detail: str,
+    shadow_probe_after_sec: float,
+    cdp_port: int,
+    cdp_factory: Callable[[str], Any] | None,
+    now: float,
+    start_ts: float,
+    last_img_sig: str,
+    img_stable_ticks: int,
+    last_reply: str,
+    stable_ticks: int,
+    last_shadow_probe_at: float,
+    sleep_fn: Callable[[float], None],
+) -> tuple[dict[str, Any] | None, str, int, str, int, float]:
+    """Handle media-mode completion (three-track extraction, text-only fail-closed, shadow-tab rescue)."""
+    eff_out_dir = output_dir or (cwd / "outputs" / "wincontrol_images" if cwd else Path(tempfile.gettempdir()) / "wincontrol_images")
+    stem = filename_stem or (task_id or f"img_{int(time.time())}")
+    if new_gen_imgs and not is_gen:
+        cur_img_sig = "|".join(
+            f"{im.get('src', '')}:{im.get('naturalWidth', 0)}x{im.get('naturalHeight', 0)}"
+            for im in new_gen_imgs
+        )
+        if cur_img_sig == last_img_sig:
+            img_stable_ticks += 1
+        else:
+            last_img_sig = cur_img_sig
+            img_stable_ticks = 1
+        if img_stable_ticks >= 2:
+            saved_imgs = _extract_generated_images_three_track(
+                cdp,
+                selectors=selectors,
+                generated_images=new_gen_imgs,
+                output_dir=eff_out_dir,
+                filename_stem=stem,
+                cwd=cwd,
+                expected_aspect=expected_aspect,
+                prefer_full_size=prefer_full_size,
+                network_requests=network_image_requests,
+                sleep_fn=sleep_fn,
+            )
+            if saved_imgs:
+                return (
+                    _make_turn_result(
+                        status="completed", exit_code=0,
+                        reply=cur_reply or f"已生成 {len(saved_imgs)} 张图片",
+                        raw_reply=cur_reply, mode_meta=mode_meta, conversation_url=reported_conv_url,
+                        images=saved_imgs, image_tool_activated=image_tool_activated, image_tool_detail=image_tool_detail,
+                    ),
+                    last_img_sig, img_stable_ticks, last_reply, stable_ticks, last_shadow_probe_at,
+                )
+    elif has_new_reply and not is_gen and cur_reply and not is_stale_baseline:
+        if cur_reply == last_reply:
+            stable_ticks += 1
+            if stable_ticks >= 4:
+                return (
+                    _make_turn_result(
+                        status="failed", exit_code=1, error_code="no_image_generated",
+                        error=f"Gemini 未生成有效图片（仅返回文本回复）：{cur_reply[:260]}",
+                        reply=cur_reply, raw_reply=cur_reply, mode_meta=mode_meta, conversation_url=reported_conv_url,
+                        soft_refusal=is_soft_refusal_reply(cur_reply), images=[],
+                        image_tool_activated=image_tool_activated, image_tool_detail=image_tool_detail,
+                    ),
+                    last_img_sig, img_stable_ticks, last_reply, stable_ticks, last_shadow_probe_at,
+                )
+        else:
+            last_reply = cur_reply
+            stable_ticks = 0
+
+    if (
+        shadow_probe_after_sec > 0
+        and reported_conv_url
+        and new_img_count == 0
+        and (now - start_ts) >= float(shadow_probe_after_sec)
+        and (now - last_shadow_probe_at) >= 35.0
+    ):
+        last_shadow_probe_at = now
+        shadow_res = _probe_shadow_tab_for_images(
+            cdp_port=cdp_port, conversation_url=reported_conv_url, selectors=selectors,
+            output_dir=eff_out_dir, filename_stem=stem, cwd=cwd,
+            expected_aspect=expected_aspect, prefer_full_size=prefer_full_size,
+            cdp_factory=cdp_factory, sleep_fn=sleep_fn,
+        )
+        if shadow_res and shadow_res.get("images"):
+            return (
+                _make_turn_result(
+                    status="completed", exit_code=0,
+                    reply=shadow_res.get("reply") or f"已通过 Shadow Tab 跨页收割 {len(shadow_res['images'])} 张图片",
+                    raw_reply=shadow_res.get("reply") or "", mode_meta=mode_meta,
+                    conversation_url=shadow_res.get("conversation_url") or reported_conv_url,
+                    images=shadow_res["images"], via_shadow_tab=True,
+                    image_tool_activated=image_tool_activated, image_tool_detail=image_tool_detail,
+                ),
+                last_img_sig, img_stable_ticks, last_reply, stable_ticks, last_shadow_probe_at,
+            )
+
+    return None, last_img_sig, img_stable_ticks, last_reply, stable_ticks, last_shadow_probe_at
 
 
 def run_gemini_web_turn(
@@ -2920,175 +3329,30 @@ def run_gemini_web_turn(
         except Exception:
             pass
 
-        # 1. Wait for 2 consecutive responsive probes once interactive/complete
-        ready_hits = 0
-        probe: dict[str, Any] = {}
-        init_deadline = time.time() + 60.0
-        while time.time() < init_deadline:
-            probe = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or {}
-            if probe.get("needsLogin") or probe.get("hasCaptcha"):
-                kind = "captcha" if probe.get("hasCaptcha") else "login"
-                if on_awaiting_human:
-                    on_awaiting_human(kind, "Gemini Web 需要登录或完成人机验证", str(probe.get("url", "")))
-                diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage=f"init_{kind}", diag_dir=diag_dir)
-                return {
-                    "status": "needs_human",
-                    "exit_code": 4,
-                    "error": f"Gemini Web 需要人工处理 ({kind})",
-                    "reply": "",
-                    "resolved_model": "",
-                    "diag_path": diag_p,
-                }
-            if probe.get("hasInput") and probe.get("readyState") in ("interactive", "complete"):
-                ready_hits += 1
-                if ready_hits >= 2:
-                    break
-            else:
-                ready_hits = 0
-            sleep_fn(0.4)
-        else:
-            diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage="init_timeout", diag_dir=diag_dir)
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error": "等待 Gemini Web 输入框就绪超时 (60s)",
-                "reply": "",
-                "resolved_model": "",
-                "diag_path": diag_p,
-            }
-
-        # 1b. Resume guards: verify target conversation ID and ensure page is not currently busy generating
-        if resume_existing:
-            exp_cid = (expected_conversation_id or "").strip()
-            if exp_cid:
-                cur_cid = str(probe.get("conversationId") or extract_conversation_id(str(probe.get("url", ""))) or "")
-                if cur_cid != exp_cid:
-                    # Wait briefly for SPA route to finish updating before failing
-                    route_deadline = time.time() + 10.0
-                    while time.time() < route_deadline and cur_cid != exp_cid:
-                        sleep_fn(0.4)
-                        probe = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or probe
-                        cur_cid = str(probe.get("conversationId") or extract_conversation_id(str(probe.get("url", ""))) or "")
-                if cur_cid != exp_cid:
-                    diag_p = capture_dom_diagnostics(
-                        cdp,
-                        task_id=task_id,
-                        stage="resume_conversation_mismatch",
-                        diag_dir=diag_dir,
-                        extra={"expected_conversation_id": exp_cid, "actual_conversation_id": cur_cid},
-                    )
-                    return {
-                        "status": "failed",
-                        "exit_code": 1,
-                        "error_code": "resume_conversation_mismatch",
-                        "error": f"续聊目标会话校验失败：期望 {exp_cid}，当前页为 {cur_cid or '新会话/未知页'}（已中止，绝不静默新开对话）。",
-                        "reply": "",
-                        "resolved_model": "",
-                        "diag_path": diag_p,
-                    }
-
-            if probe.get("isGenerating"):
-                busy_deadline = time.time() + 15.0
-                while time.time() < busy_deadline and probe.get("isGenerating"):
-                    sleep_fn(0.5)
-                    probe = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or probe
-                if probe.get("isGenerating"):
-                    diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage="resume_conversation_busy", diag_dir=diag_dir)
-                    return {
-                        "status": "failed",
-                        "exit_code": 1,
-                        "error_code": "conversation_busy",
-                        "error": "原会话当前仍在生成中（Stop 按钮活跃），请稍后再执行续聊或先用 harvest 拾取结果。",
-                        "reply": "",
-                        "resolved_model": "",
-                        "diag_path": diag_p,
-                    }
-
-        # 2. Strict sequence: (a) wait hydration if needed -> (b) Chat/Task toggle -> (c) Model -> (d) Thinking level (Chat only)
-        requested_ui_mode = (ui_mode or "chat").strip().lower()
-        if requested_ui_mode not in ("chat", "task"):
-            requested_ui_mode = "chat"
-        requested_thinking = (thinking_level or "").strip().lower()
-        resolved_ui_mode = requested_ui_mode if resume_existing else "chat"
-        ui_mode_fallback_reason = ""
-        resolved_model = ""
-        resolved_thinking_level = ""
+        probe, init_err = _wait_for_editor_ready(
+            cdp, probe_js, task_id=task_id, diag_dir=diag_dir, on_awaiting_human=on_awaiting_human, sleep_fn=sleep_fn
+        )
+        if init_err is not None or probe is None:
+            return init_err or {"status": "failed", "exit_code": 1, "error": "init_failed", "reply": "", "resolved_model": ""}
 
         if resume_existing:
-            if resolved_ui_mode == "task":
-                resolved_thinking_level = "task_native"
-            elif requested_thinking:
-                resolved_thinking_level = requested_thinking
-        else:
-            need_picker = bool(model_candidates or requested_thinking in _THINKING_LEVEL_PATTERNS)
-            need_toggle = bool(requested_ui_mode == "task")
-            need_mode_controls = need_picker or need_toggle
-            if need_mode_controls and (
-                (need_picker and not probe.get("hasModePicker"))
-                or (need_toggle and not probe.get("hasUiModeToggle"))
-            ):
-                hydrated = _wait_for_mode_controls(
-                    cdp,
-                    probe_js,
-                    need_picker=need_picker,
-                    need_toggle=need_toggle,
-                    sleep_fn=sleep_fn,
-                    timeout_sec=8.0,
-                )
-                if isinstance(hydrated, dict) and hydrated:
-                    probe = hydrated
+            probe, res_err = _verify_resume_guards(
+                cdp, probe, probe_js, task_id=task_id,
+                expected_conversation_id=expected_conversation_id, diag_dir=diag_dir, sleep_fn=sleep_fn,
+            )
+            if res_err is not None:
+                return res_err
 
-            if requested_ui_mode == "task" or (need_mode_controls and probe.get("hasUiModeToggle")):
-                resolved_ui_mode, ui_mode_fallback_reason = _select_ui_mode_on_page(
-                    cdp, selectors, requested_ui_mode, sleep_fn=sleep_fn
-                )
-            else:
-                resolved_ui_mode = "chat"
-
-            want_thinking = resolved_ui_mode == "chat" and requested_thinking in _THINKING_LEVEL_PATTERNS
-            menu_open_for_thinking = False
-            if model_candidates:
-                resolved_model, menu_open_for_thinking = _select_model_on_page(
-                    cdp,
-                    selectors,
-                    model_candidates,
-                    sleep_fn=sleep_fn,
-                    keep_menu_open=want_thinking,
-                )
-
-            if want_thinking:
-                resolved_thinking_level = _select_thinking_level_on_page(
-                    cdp,
-                    selectors,
-                    requested_thinking,
-                    menu_already_open=menu_open_for_thinking,
-                    sleep_fn=sleep_fn,
-                )
-            elif resolved_ui_mode == "task":
-                resolved_thinking_level = "task_native"
-
-        model_downgraded_reason = detect_model_downgrade_to_auto(model_candidates, resolved_model)
-
-        if on_mode_resolved:
-            try:
-                on_mode_resolved({
-                    "resolved_ui_mode": resolved_ui_mode,
-                    "resolved_model": resolved_model,
-                    "resolved_thinking_level": resolved_thinking_level,
-                    "ui_mode_fallback_reason": ui_mode_fallback_reason,
-                    "model_downgraded_reason": model_downgraded_reason,
-                })
-            except Exception:
-                pass
-
-        # 2b. Activate native 'Create image' tool when media_mode=True (Chat mode only, strict whitelist)
-        if media_mode and not resume_existing:
-            try:
-                image_tool_activated, image_tool_detail = _activate_image_tool_on_page(
-                    cdp, selectors, sleep_fn=sleep_fn
-                )
-            except Exception as exc:
-                image_tool_activated, image_tool_detail = False, f"activate_err:{exc}"
+        probe, mode_meta, image_tool_activated, image_tool_detail = _configure_turn_mode_and_image_tool(
+            cdp, selectors, probe, probe_js,
+            ui_mode=ui_mode, thinking_level=thinking_level, model_candidates=model_candidates,
+            resume_existing=resume_existing, media_mode=media_mode,
+            on_mode_resolved=on_mode_resolved, sleep_fn=sleep_fn,
+        )
+        resolved_ui_mode = mode_meta["resolved_ui_mode"]
+        resolved_model = mode_meta["resolved_model"]
+        resolved_thinking_level = mode_meta["resolved_thinking_level"]
+        ui_mode_fallback_reason = mode_meta["ui_mode_fallback_reason"]
 
         # 3. Native file/image attachments via CDP (direct input or Upload & tools -> Upload files + scoped preview wait)
         if attach_files:
@@ -3189,75 +3453,21 @@ def run_gemini_web_turn(
             if poll_external_done:
                 ext_task = poll_external_done()
                 if ext_task:
-                    ext_status = str(ext_task.get("status", "completed"))
-                    ext_summary = str(ext_task.get("summary", "") or "")
-                    web_full = sanitize_gemini_dom_text(last_reply)
-                    # If Gemini called win_report_task_done BEFORE finishing its rich web reply
-                    # (leaving report_path with only a short summary), briefly wait for the web
-                    # response to settle so the full Markdown report is captured too.
-                    need_web_enrich = False
-                    enrich_grace = 45.0 if resolved_ui_mode == "task" else 30.0
-                    enrich_need_ticks = 2
-                    if ext_status == "completed":
-                        rp_str = str(ext_task.get("report_path", "") or "")
-                        existing_len = len(ext_summary)
-                        if rp_str:
-                            try:
-                                rp_p = Path(rp_str)
-                                if rp_p.is_file():
-                                    existing_len = len(rp_p.read_text(encoding="utf-8", errors="replace").strip())
-                            except Exception:
-                                pass
-                        # If win_report_task_done already delivered a comprehensive report (>=1200 chars),
-                        # finish immediately without blocking 25-45s on Gemini's post-tool confirmation bubble.
-                        if existing_len < 600:
-                            need_web_enrich = True
-                        elif existing_len < 1200 and existing_len <= len(ext_summary) + 120:
-                            need_web_enrich = True
-                            enrich_grace = 5.0
-                            enrich_need_ticks = 1
-
-                    if need_web_enrich:
-                        enrich_deadline = time.time() + enrich_grace
-                        enrich_stable = 0
-                        best_web = web_full
-                        while time.time() < enrich_deadline:
-                            est = cdp.eval_js(probe_js, await_promise=False, timeout=6.0) or {}
-                            e_url = str(est.get("url", "") or "")
-                            if not reported_conv_url and extract_conversation_id(e_url):
-                                reported_conv_url = e_url
-                                if on_conversation_url:
-                                    on_conversation_url(reported_conv_url)
-                            e_rep = sanitize_gemini_dom_text(str(est.get("lastReply", "") or ""))
-                            e_gen = bool(est.get("isGenerating"))
-                            if e_rep and len(e_rep) >= len(best_web):
-                                if e_rep == best_web and not e_gen:
-                                    enrich_stable += 1
-                                    if enrich_stable >= enrich_need_ticks:
-                                        break
-                                else:
-                                    best_web = e_rep
-                                    enrich_stable = 0
-                            elif not e_gen:
-                                enrich_stable += 1
-                                if enrich_stable >= enrich_need_ticks:
-                                    break
-                            sleep_fn(1.0)
-                        web_full = best_web
-
-                    return {
-                        "status": ext_status,
-                        "exit_code": int(ext_task.get("exit_code", 0)),
-                        "reply": ext_summary,
-                        "raw_reply": web_full,
-                        "external_closed": True,
-                        "external_task": ext_task,
-                        "resolved_model": resolved_model,
-                        "resolved_ui_mode": resolved_ui_mode,
-                        "resolved_thinking_level": resolved_thinking_level,
-                        "ui_mode_fallback_reason": ui_mode_fallback_reason,
-                        "conversation_url": reported_conv_url,
-                    }
+                    web_full, reported_conv_url = _wait_external_web_enrichment(
+                        cdp, probe_js, ext_task, last_reply,
+                        resolved_ui_mode=resolved_ui_mode, reported_conv_url=reported_conv_url,
+                        on_conversation_url=on_conversation_url, sleep_fn=sleep_fn,
+                    )
+                    return _make_turn_result(
+                        status=str(ext_task.get("status", "completed")),
+                        exit_code=int(ext_task.get("exit_code", 0)),
+                        reply=str(ext_task.get("summary", "") or ""),
+                        raw_reply=web_full,
+                        mode_meta=mode_meta,
+                        conversation_url=reported_conv_url,
+                        external_closed=True,
+                        external_task=ext_task,
+                    )
 
             if on_heartbeat and (now - last_hb) >= 5.0:
                 on_heartbeat()
@@ -3270,8 +3480,9 @@ def run_gemini_web_turn(
                     if gw_sig != last_gw_sig:
                         last_gw_sig = gw_sig
                         last_progress_at = now
-                except Exception:
-                    pass
+                except Exception as exc:
+                    import sys as _sys
+                    _sys.stderr.write(f"[cdp_driver] WARN(poll_gateway_progress): {exc}\n")
 
             if pending_first_st is not None:
                 st = pending_first_st
@@ -3439,112 +3650,21 @@ def run_gemini_web_turn(
 
             # Media mode (image_gen) completion path: allow zero-text image-only replies & fail-closed on text-only refusal
             if media_mode and not is_foreign_session:
-                if new_gen_imgs and not is_gen:
-                    cur_img_sig = "|".join(
-                        f"{im.get('src', '')}:{im.get('naturalWidth', 0)}x{im.get('naturalHeight', 0)}"
-                        for im in new_gen_imgs
-                    )
-                    if cur_img_sig == last_img_sig:
-                        img_stable_ticks += 1
-                    else:
-                        last_img_sig = cur_img_sig
-                        img_stable_ticks = 1
-                    if img_stable_ticks >= 2:
-                        eff_out_dir = output_dir or (cwd / "outputs" / "wincontrol_images" if cwd else Path(tempfile.gettempdir()) / "wincontrol_images")
-                        stem = filename_stem or (task_id or f"img_{int(time.time())}")
-                        saved_imgs = _extract_generated_images_three_track(
-                            cdp,
-                            selectors=selectors,
-                            generated_images=new_gen_imgs,
-                            output_dir=eff_out_dir,
-                            filename_stem=stem,
-                            cwd=cwd,
-                            expected_aspect=expected_aspect,
-                            prefer_full_size=prefer_full_size,
-                            network_requests=network_image_requests,
-                            sleep_fn=sleep_fn,
-                        )
-                        if saved_imgs:
-                            return {
-                                "status": "completed",
-                                "exit_code": 0,
-                                "reply": cur_reply or f"已生成 {len(saved_imgs)} 张图片",
-                                "raw_reply": cur_reply,
-                                "images": saved_imgs,
-                                "image_tool_activated": image_tool_activated,
-                                "image_tool_detail": image_tool_detail,
-                                "resolved_model": resolved_model,
-                                "resolved_ui_mode": resolved_ui_mode,
-                                "resolved_thinking_level": resolved_thinking_level,
-                                "ui_mode_fallback_reason": ui_mode_fallback_reason,
-                                "conversation_url": reported_conv_url,
-                            }
-                elif has_new_reply and not is_gen and cur_reply and not is_stale_baseline:
-                    # Text-only response without any generated image -> stabilize then fail-closed
-                    if cur_reply == last_reply:
-                        stable_ticks += 1
-                        if stable_ticks >= 4:
-                            soft_refusal = is_soft_refusal_reply(cur_reply)
-                            return {
-                                "status": "failed",
-                                "exit_code": 1,
-                                "error_code": "no_image_generated",
-                                "soft_refusal": soft_refusal,
-                                "error": f"Gemini 未生成有效图片（仅返回文本回复）：{cur_reply[:260]}",
-                                "reply": cur_reply,
-                                "raw_reply": cur_reply,
-                                "images": [],
-                                "image_tool_activated": image_tool_activated,
-                                "image_tool_detail": image_tool_detail,
-                                "resolved_model": resolved_model,
-                                "resolved_ui_mode": resolved_ui_mode,
-                                "resolved_thinking_level": resolved_thinking_level,
-                                "ui_mode_fallback_reason": ui_mode_fallback_reason,
-                                "conversation_url": reported_conv_url,
-                            }
-                    else:
-                        last_reply = cur_reply
-                        stable_ticks = 0
-
-                # Shadow Tab rescue if main SPA tab stalls during image generation
-                if (
-                    shadow_probe_after_sec > 0
-                    and reported_conv_url
-                    and new_img_count == 0
-                    and (now - start_ts) >= float(shadow_probe_after_sec)
-                    and (now - last_shadow_probe_at) >= 35.0
-                ):
-                    last_shadow_probe_at = now
-                    eff_out_dir = output_dir or (cwd / "outputs" / "wincontrol_images" if cwd else Path(tempfile.gettempdir()) / "wincontrol_images")
-                    stem = filename_stem or (task_id or f"img_{int(time.time())}")
-                    shadow_res = _probe_shadow_tab_for_images(
-                        cdp_port=cdp_port,
-                        conversation_url=reported_conv_url,
-                        selectors=selectors,
-                        output_dir=eff_out_dir,
-                        filename_stem=stem,
-                        cwd=cwd,
-                        expected_aspect=expected_aspect,
-                        prefer_full_size=prefer_full_size,
-                        cdp_factory=cdp_factory,
-                        sleep_fn=sleep_fn,
-                    )
-                    if shadow_res and shadow_res.get("images"):
-                        return {
-                            "status": "completed",
-                            "exit_code": 0,
-                            "reply": shadow_res.get("reply") or f"已通过 Shadow Tab 跨页收割 {len(shadow_res['images'])} 张图片",
-                            "raw_reply": shadow_res.get("reply") or "",
-                            "images": shadow_res["images"],
-                            "via_shadow_tab": True,
-                            "image_tool_activated": image_tool_activated,
-                            "image_tool_detail": image_tool_detail,
-                            "resolved_model": resolved_model,
-                            "resolved_ui_mode": resolved_ui_mode,
-                            "resolved_thinking_level": resolved_thinking_level,
-                            "ui_mode_fallback_reason": ui_mode_fallback_reason,
-                            "conversation_url": shadow_res.get("conversation_url") or reported_conv_url,
-                        }
+                media_res, last_img_sig, img_stable_ticks, last_reply, stable_ticks, last_shadow_probe_at = _try_complete_media_turn(
+                    cdp, selectors,
+                    new_gen_imgs=new_gen_imgs, new_img_count=new_img_count, is_gen=is_gen,
+                    has_new_reply=has_new_reply, cur_reply=cur_reply, is_stale_baseline=is_stale_baseline,
+                    mode_meta=mode_meta, reported_conv_url=reported_conv_url, output_dir=output_dir, cwd=cwd,
+                    filename_stem=filename_stem, task_id=task_id, expected_aspect=expected_aspect,
+                    prefer_full_size=prefer_full_size, network_image_requests=network_image_requests,
+                    image_tool_activated=image_tool_activated, image_tool_detail=image_tool_detail,
+                    shadow_probe_after_sec=shadow_probe_after_sec, cdp_port=cdp_port, cdp_factory=cdp_factory,
+                    now=now, start_ts=start_ts, last_img_sig=last_img_sig, img_stable_ticks=img_stable_ticks,
+                    last_reply=last_reply, stable_ticks=stable_ticks, last_shadow_probe_at=last_shadow_probe_at,
+                    sleep_fn=sleep_fn,
+                )
+                if media_res is not None:
+                    return media_res
 
             # Check HTML-safe nonce sentinel (non-media mode)
             if not media_mode and cur_reply and not is_task_transitional and not is_stale_baseline and not is_foreign_session:

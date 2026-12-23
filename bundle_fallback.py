@@ -188,12 +188,20 @@ def apply_bundle_changes_safely(
             post_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
             written_cps.append((fp, rel_path, cp_id, post_sha))
     except Exception as exc:
+        rb_failed: list[str] = []
         for fp_r, _, cp_id, _ in written_cps:
             if cp_id:
                 try:
                     checkpoint_store.restore_checkpoint(cp_id, lambda p: Path(p).resolve(), force=True)
-                except Exception:
-                    pass
+                except Exception as rb_exc:
+                    rb_failed.append(f"{cp_id}({rb_exc})")
+        if rb_failed:
+            return {
+                "ok": False,
+                "error": f"写盘中途异常（部分回滚失败: {', '.join(rb_failed)}）: {exc}",
+                "files_changed": [],
+                "rolled_back": False,
+            }
         return {"ok": False, "error": f"写盘中途异常（已自动回滚）: {exc}", "files_changed": [], "rolled_back": True}
 
     files_changed = [rel for _, rel, _, _ in written_cps]
