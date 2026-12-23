@@ -466,7 +466,7 @@ def build_unified_activity_feed(
             if sess_tag:
                 mode_tag = f"{mode_tag} · {sess_tag}"
 
-            prompt = str(t.get("prompt", "") or "").replace("\n", " ").strip()
+            prompt = str(t.get("prompt") or t.get("prompt_preview") or "").replace("\n", " ").strip()
             summary = str(t.get("summary", "") or "").replace("\n", " ").strip()
             if exec_mode == "image_gen":
                 detail = _format_image_activity_detail(t, st_raw=st_raw, summary=summary)

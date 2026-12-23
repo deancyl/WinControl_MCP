@@ -1,11 +1,11 @@
-"""Generate multi-resolution brand icons for WinControl_MCP (ICO + PNG)."""
+﻿"""Generate multi-resolution brand icons for WinControl_MCP (ICO + PNG)."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from PIL import Image, ImageDraw
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = BASE_DIR / "assets"
 
 

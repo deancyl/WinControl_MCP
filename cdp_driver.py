@@ -16,7 +16,6 @@ Supports:
 from __future__ import annotations
 
 import base64
-import hashlib
 import io
 import json
 import os
@@ -33,6 +32,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
+
+import fs_atomic
 
 import redaction
 
@@ -800,6 +801,11 @@ _SHORT_REFUSAL_RE = re.compile(
 )
 
 
+_DOM_FENCE_RE = re.compile(r"^(?:`{3,}|~{3,})")
+_DOM_MD_HEADING_RE = re.compile(r"^#{1,6}\s+")
+_DOM_FILENAME_RE = re.compile(r"^[a-zA-Z0-9_.-]+\.(?:zip|md|txt|json|py|ts|js)$", re.IGNORECASE)
+
+
 def sanitize_gemini_dom_text(raw: str) -> str:
     """Strip Task UI step chrome, Show thinking headers, ZIP badges, and trailing Complete labels
     without mangling real Markdown prose or fenced code blocks."""
@@ -817,7 +823,7 @@ def sanitize_gemini_dom_text(raw: str) -> str:
     while i < len(raw_lines):
         line = raw_lines[i]
         t = line.strip()
-        if re.match(r"^(?:`{3,}|~{3,})", t):
+        if _DOM_FENCE_RE.match(t):
             in_fence = not in_fence
             no_zip_cards.append(line)
             i += 1
@@ -841,14 +847,14 @@ def sanitize_gemini_dom_text(raw: str) -> str:
         if not t:
             start += 1
             continue
-        if re.match(r"^#{1,6}\s+", t) or t.startswith("```") or t.startswith("<<<"):
+        if _DOM_MD_HEADING_RE.match(t) or t.startswith("```") or t.startswith("<<<"):
             break
         if _DOM_NOISE_LINE_RE.match(t) or _DOM_TASK_STEP_RE.match(t):
             start += 1
             skipped_noise += 1
             removed_any = True
             continue
-        if skipped_noise > 0 and re.match(r"^[a-zA-Z0-9_.-]+\.(?:zip|md|txt|json|py|ts|js)$", t, re.IGNORECASE):
+        if skipped_noise > 0 and _DOM_FILENAME_RE.match(t):
             start += 1
             removed_any = True
             continue
@@ -2249,16 +2255,7 @@ def _validate_and_save_image_bytes(
     mime = mime_map.get(fmt, "image/png")
 
     dest = _allocate_unique_image_path(output_dir, filename_stem, ext)
-    tmp_path = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
-    try:
-        tmp_path.write_bytes(raw_bytes)
-        os.replace(tmp_path, dest)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except Exception:
-                pass
+    fs_atomic.atomic_write_bytes(dest, raw_bytes, retries=3)
 
     exp_ratio = _parse_aspect_ratio(expected_aspect)
     aspect_match: bool | None = None

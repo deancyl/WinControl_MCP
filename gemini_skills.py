@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import cdp_driver
+import fs_atomic
 
 BASE_DIR = Path(__file__).resolve().parent
 RUNTIME_DIR = BASE_DIR / ".runtime"
@@ -41,6 +42,7 @@ CACHE_PATH = RUNTIME_DIR / "account_skills_cache.json"
 BUILTIN_PRESETS_DIR = BASE_DIR / "presets" / "gemini_skills"
 
 KEBAB_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_YAML_KEY_RE = re.compile(r"^([A-Za-z0-9_\-]+)\s*:\s*(.*)$")
 ALLOWED_SKILL_EXTS: frozenset[str] = frozenset({".md", ".txt", ".py", ".csv", ".pdf"})
 MAX_SKILL_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB per companion file
 MAX_SKILL_EXTRA_FILES = 16
@@ -65,18 +67,8 @@ def default_user_presets_dir() -> Path:
     return Path(local_app) / "WinControl_MCP" / "user_skill_presets"
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+def _atomic_write_json(path: Path, data: Any, *, retries: int = 3) -> None:
+    fs_atomic.atomic_write_json(path, data, indent=2, trailing_newline=True, retries=retries, dot_prefix=False)
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +182,7 @@ def parse_skill_md(text: str, *, extra_files: dict[str, bytes] | None = None, so
         if not ln.strip() or ln.lstrip().startswith("#"):
             idx += 1
             continue
-        m = re.match(r"^([A-Za-z0-9_\-]+)\s*:\s*(.*)$", ln)
+        m = _YAML_KEY_RE.match(ln)
         if not m:
             idx += 1
             continue
@@ -377,8 +369,9 @@ def rename_skill_package(
 
     for src, dst in (cross_ref_map or {}).items():
         if src and dst and src != dst:
-            desc = re.sub(rf"(?<![a-z0-9\-]){re.escape(src)}(?![a-z0-9\-])", dst, desc)
-            body = re.sub(rf"(?<![a-z0-9\-]){re.escape(src)}(?![a-z0-9\-])", dst, body)
+            pat = re.compile(rf"(?<![a-z0-9\-]){re.escape(src)}(?![a-z0-9\-])")
+            desc = pat.sub(dst, desc)
+            body = pat.sub(dst, body)
 
     new_md = render_skill_md(target_name, desc, body)
     return SkillPackage(

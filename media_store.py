@@ -21,33 +21,15 @@ RECEIPTS_FILENAME = "media_receipts.json"
 RECEIPT_TTL_SEC = 7 * 24 * 3600
 
 
+import fs_atomic
+
+
 def _iso_now() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 def _atomic_write_json(path: Path, data: Any, *, retries: int = 3) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    raw = json.dumps(data, ensure_ascii=False, indent=2)
-    last_exc: Exception | None = None
-    try:
-        tmp.write_text(raw, encoding="utf-8")
-        for attempt in range(max(1, retries)):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError as exc:
-                last_exc = exc
-                if attempt + 1 < retries:
-                    time.sleep(0.05 * (attempt + 1))
-        if last_exc is not None:
-            raise last_exc
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink(missing_ok=True)
-            except Exception:
-                pass
+    fs_atomic.atomic_write_json(path, data, indent=2, retries=retries)
 
 
 def _load_json_safe(path: Path) -> tuple[dict[str, Any] | None, str]:

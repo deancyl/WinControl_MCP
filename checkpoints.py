@@ -66,33 +66,22 @@ def adapt_patch_eol(text: str, target: str, replacement: str, dominant_eol: str)
     return target, replacement
 
 
+import fs_atomic
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
 def _atomic_write_bytes(fp: Path, data: bytes, *, retries: int = 3) -> None:
     """Write bytes atomically via sibling temp file + os.replace with WinError 32 retry."""
-    fp.parent.mkdir(parents=True, exist_ok=True)
-    tmp = fp.parent / f".{fp.name}.tmp.{uuid.uuid4().hex[:8]}"
-    last_exc: Exception | None = None
-    try:
-        tmp.write_bytes(data)
-        for attempt in range(max(1, retries)):
-            try:
-                os.replace(tmp, fp)
-                return
-            except PermissionError as exc:
-                last_exc = exc
-                if attempt + 1 < retries:
-                    time.sleep(0.2)
-        if last_exc is not None:
-            raise last_exc
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+    fs_atomic.atomic_write_bytes(
+        fp,
+        data,
+        retries=retries,
+        backoff_base=0.2,
+        constant_backoff=True,
+    )
 
 
 class CheckpointStore:

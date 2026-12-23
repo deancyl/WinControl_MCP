@@ -6,7 +6,6 @@ awaiting-human events under `<app_dir>/.runtime/` with atomic JSON writes.
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
@@ -18,6 +17,7 @@ from typing import Any
 
 import psutil
 
+import fs_atomic
 from redaction import SecretRedactor
 
 # Standardized explicit downgrade reason codes (No Silent Fallback)
@@ -61,31 +61,11 @@ ACTIVE_STATES: frozenset[str] = frozenset({
 
 
 def _atomic_write_text(path: Path, raw: str, *, retries: int = 3) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
-    last_exc: Exception | None = None
-    try:
-        tmp.write_text(raw, encoding="utf-8")
-        for attempt in range(max(1, retries)):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError as exc:
-                last_exc = exc
-                if attempt + 1 < retries:
-                    time.sleep(0.05 * (attempt + 1))
-        if last_exc is not None:
-            raise last_exc
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+    fs_atomic.atomic_write_text(path, raw, retries=retries, dot_prefix=False)
 
 
 def _atomic_write_json(path: Path, data: Any, *, retries: int = 3) -> None:
-    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2), retries=retries)
+    fs_atomic.atomic_write_json(path, data, indent=2, retries=retries, dot_prefix=False)
 
 
 def _match_write_glob(rel_posix: str, pattern: str) -> bool:
@@ -180,6 +160,8 @@ class TaskBus:
         self._tasks: dict[str, dict[str, Any]] = {}
         self._cooldowns: dict[str, dict[str, Any]] = {}
         self._last_reap_ts: float = 0.0
+        self._last_hb_persist: dict[str, float] = {}
+        self.heartbeat_persist_interval_sec: float = 25.0
         # v0.4.0 MediaPacingGuard state (global/per-account stagger + consecutive soft-failure breaker)
         self._last_media_global_ts: float = 0.0
         self._last_media_account_ts: dict[str, float] = {}
@@ -188,15 +170,37 @@ class TaskBus:
         self._media_circuit_reason: str = ""
         self._load()
 
+    @staticmethod
+    def _compact_terminal_task(task: dict[str, Any]) -> bool:
+        """Preserve a short prompt_preview and strip bulky full prompt once a task is terminal."""
+        if task.get("status") not in TERMINAL_STATES:
+            return False
+        if "prompt" not in task:
+            return False
+        p = str(task.get("prompt") or "")
+        if p and not task.get("prompt_preview"):
+            task["prompt_preview"] = (p[:140] + "...") if len(p) > 140 else p
+        task.pop("prompt", None)
+        return True
+
     def _load(self) -> None:
         with self._lock:
+            compacted = False
             if self.tasks_file.exists():
                 try:
                     data = json.loads(self.tasks_file.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
                         self._tasks = data
+                        for t in self._tasks.values():
+                            if isinstance(t, dict) and self._compact_terminal_task(t):
+                                compacted = True
                 except Exception:
                     self._tasks = {}
+            if compacted:
+                try:
+                    self._save_tasks_locked()
+                except OSError:
+                    pass
             if self.cooldowns_file.exists():
                 try:
                     data = json.loads(self.cooldowns_file.read_text(encoding="utf-8"))
@@ -347,8 +351,9 @@ class TaskBus:
             for t in items:
                 copy = dict(t)
                 if not include_prompt:
-                    p = str(copy.get("prompt", ""))
-                    copy["prompt_preview"] = (p[:140] + "...") if len(p) > 140 else p
+                    if not copy.get("prompt_preview"):
+                        p = str(copy.get("prompt", ""))
+                        copy["prompt_preview"] = (p[:140] + "...") if len(p) > 140 else p
                     copy.pop("prompt", None)
                 out.append(copy)
             return out
@@ -363,6 +368,9 @@ class TaskBus:
             t["updated_at"] = time.time()
             if red_c:
                 t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + red_c
+            if t.get("status") in TERMINAL_STATES:
+                self._compact_terminal_task(t)
+                self._last_hb_persist.pop(task_id, None)
             self._save_tasks_locked()
             self._cond.notify_all()
             return dict(t)
@@ -527,6 +535,8 @@ class TaskBus:
             t["finished_at"] = now
             t["updated_at"] = now
             t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + c1 + c2 + c3 + c4 + c5 + c6 + c7
+            self._compact_terminal_task(t)
+            self._last_hb_persist.pop(task_id, None)
             self._save_tasks_locked()
             self._cond.notify_all()
             return dict(t)
@@ -656,9 +666,13 @@ class TaskBus:
         with self._lock:
             t = self._tasks.get(task_id)
             if t and t.get("status") in ACTIVE_STATES:
-                t["heartbeat_at"] = time.time()
-                t["updated_at"] = t["heartbeat_at"]
-                self._save_tasks_locked()
+                now = time.time()
+                t["heartbeat_at"] = now
+                t["updated_at"] = now
+                last_p = self._last_hb_persist.get(task_id, 0.0)
+                if now - last_p >= self.heartbeat_persist_interval_sec:
+                    self._last_hb_persist[task_id] = now
+                    self._save_tasks_locked()
 
     def wait_for_task(self, task_id: str, timeout_sec: float = 30.0) -> dict[str, Any] | None:
         deadline = time.time() + max(0.1, float(timeout_sec))
@@ -695,6 +709,8 @@ class TaskBus:
                     t["human_event"] = None
                     t["finished_at"] = now
                     t["updated_at"] = now
+                    self._compact_terminal_task(t)
+                    self._last_hb_persist.pop(tid, None)
                     reaped.append(tid)
                     changed = True
                 elif (now - hb) > stale_heartbeat_sec and t.get("status") == "queued":
@@ -703,6 +719,8 @@ class TaskBus:
                     t["exit_code"] = 1
                     t["finished_at"] = now
                     t["updated_at"] = now
+                    self._compact_terminal_task(t)
+                    self._last_hb_persist.pop(tid, None)
                     reaped.append(tid)
                     changed = True
             if changed:

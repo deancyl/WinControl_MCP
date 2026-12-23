@@ -138,7 +138,7 @@ WinControl_MCP/
 └── docs/                     # 完整项目 Wiki（Markdown + 离线 wiki.html）
 ```
 
-> **关于遗留文件 `admin_server.py`**：该文件为 v0.2.5 之前早期本地 Web 控制台（8768 端口）的历史残留，现已完全由原生 `tray_app.py` 取代，不再参与启动流程。
+> **关于遗留文件 `admin_server.py`**：该文件为 v0.2.5 之前早期本地 Web 控制台（8768 端口）的历史残留，已由原生 `tray_app.py` 取代并于 v0.4.9 移除（历史代码见 Git 提交记录）。
 
 ---
 

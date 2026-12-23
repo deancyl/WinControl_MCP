@@ -124,15 +124,12 @@ class TestOptimizationsAndFixes(unittest.TestCase):
 
     def test_02_server_config_cache_isolation_and_atomic_update(self) -> None:
         orig_cfg = server.CONFIG_PATH
-        orig_key = server._CFG_CACHE_KEY
-        orig_data = server._CFG_CACHE_DATA
         orig_pmt = server._PROFILE_CACHE["mtime_ns"]
         with tempfile.TemporaryDirectory() as td:
             cfg_p = Path(td) / "config.json"
             cfg_p.write_text(json.dumps({"security_profile": "L1", "nested": {"x": 1}}), encoding="utf-8")
             server.CONFIG_PATH = cfg_p
-            server._CFG_CACHE_KEY = ("", -1, -1)
-            server._CFG_CACHE_DATA = {}
+            server._CFG_CACHE.invalidate()
             try:
                 c1 = server._load_config()
                 c1["nested"]["x"] = 999
@@ -156,14 +153,11 @@ class TestOptimizationsAndFixes(unittest.TestCase):
                 self.assertFalse(server._update_config_atomic(lambda d: False))
             finally:
                 server.CONFIG_PATH = orig_cfg
-                server._CFG_CACHE_KEY = orig_key
-                server._CFG_CACHE_DATA = orig_data
+                server._CFG_CACHE.invalidate()
                 server._PROFILE_CACHE["mtime_ns"] = orig_pmt
 
     def test_11_save_client_alias_and_delegate_toggle_use_atomic_and_invalidate(self) -> None:
         orig_cfg = server.CONFIG_PATH
-        orig_key = server._CFG_CACHE_KEY
-        orig_data = server._CFG_CACHE_DATA
         orig_pmt = server._PROFILE_CACHE["mtime_ns"]
         orig_psz = server._PROFILE_CACHE.get("size", -1)
         orig_akey = server._ALIASES_CACHE["key"]
@@ -172,8 +166,7 @@ class TestOptimizationsAndFixes(unittest.TestCase):
             cfg_p = Path(td) / "config.json"
             cfg_p.write_text(json.dumps({"security_profile": "L1", "delegate": {"enabled": False}}), encoding="utf-8")
             server.CONFIG_PATH = cfg_p
-            server._CFG_CACHE_KEY = ("", -1, -1)
-            server._CFG_CACHE_DATA = {}
+            server._CFG_CACHE.invalidate()
             server._ALIASES_CACHE["key"] = ("", -1, -1)
             server._ALIASES_CACHE["data"] = {}
             try:
@@ -198,8 +191,7 @@ class TestOptimizationsAndFixes(unittest.TestCase):
                 self.assertEqual([p.name for p in Path(td).iterdir()], ["config.json"])
             finally:
                 server.CONFIG_PATH = orig_cfg
-                server._CFG_CACHE_KEY = orig_key
-                server._CFG_CACHE_DATA = orig_data
+                server._CFG_CACHE.invalidate()
                 server._PROFILE_CACHE["mtime_ns"] = orig_pmt
                 server._PROFILE_CACHE["size"] = orig_psz
                 server._ALIASES_CACHE["key"] = orig_akey
@@ -227,17 +219,12 @@ class TestOptimizationsAndFixes(unittest.TestCase):
 
     def test_13_concurrent_tray_cfg_writes_and_cf_negative_cache_invalidation(self) -> None:
         orig_cfg = tray_app.CONFIG_PATH
-        orig_mt = tray_app._CFG_CACHE_MTIME_NS
-        orig_sz = tray_app._CFG_CACHE_SIZE
-        orig_data = tray_app._CFG_CACHE_DATA
         orig_cf_cache = tray_app._CF_PROC_CACHE
         orig_cf_ts = tray_app._CF_LAST_SCAN_MONO
         with tempfile.TemporaryDirectory() as td:
             cfg_p = Path(td) / "config.json"
             tray_app.CONFIG_PATH = cfg_p
-            tray_app._CFG_CACHE_MTIME_NS = -1
-            tray_app._CFG_CACHE_SIZE = -1
-            tray_app._CFG_CACHE_DATA = {}
+            tray_app._CFG_CACHE.invalidate()
             errors: list[Exception] = []
             try:
                 tray_app._write_cfg({"counter": 0})
@@ -269,9 +256,7 @@ class TestOptimizationsAndFixes(unittest.TestCase):
                 self.assertEqual(tray_app._CF_PROC_CACHE, [])
             finally:
                 tray_app.CONFIG_PATH = orig_cfg
-                tray_app._CFG_CACHE_MTIME_NS = orig_mt
-                tray_app._CFG_CACHE_SIZE = orig_sz
-                tray_app._CFG_CACHE_DATA = orig_data
+                tray_app._CFG_CACHE.invalidate()
                 tray_app._CF_PROC_CACHE = orig_cf_cache
                 tray_app._CF_LAST_SCAN_MONO = orig_cf_ts
 
@@ -286,14 +271,11 @@ class TestOptimizationsAndFixes(unittest.TestCase):
         import media_store
 
         orig_cfg = server.CONFIG_PATH
-        orig_key = server._CFG_CACHE_KEY
-        orig_data = server._CFG_CACHE_DATA
         with tempfile.TemporaryDirectory() as td:
             cfg_p = Path(td) / "config.json"
             cfg_p.write_text(json.dumps({"security_profile": "L1"}), encoding="utf-8")
             server.CONFIG_PATH = cfg_p
-            server._CFG_CACHE_KEY = ("", -1, -1)
-            server._CFG_CACHE_DATA = {}
+            server._CFG_CACHE.invalidate()
             try:
                 self.assertEqual(server._load_config()["security_profile"], "L1")
                 orig_mt = cfg_p.stat().st_mtime_ns
@@ -302,8 +284,7 @@ class TestOptimizationsAndFixes(unittest.TestCase):
                 self.assertEqual(server._load_config()["security_profile"], "L2")
             finally:
                 server.CONFIG_PATH = orig_cfg
-                server._CFG_CACHE_KEY = orig_key
-                server._CFG_CACHE_DATA = orig_data
+                server._CFG_CACHE.invalidate()
 
             mp = Path(td) / "manifest.json"
             media_store._atomic_write_json(mp, {"ok": True})
@@ -312,15 +293,10 @@ class TestOptimizationsAndFixes(unittest.TestCase):
 
     def test_03_tray_read_write_cfg_deepcopy_and_atomic(self) -> None:
         orig_cfg = tray_app.CONFIG_PATH
-        orig_mt = tray_app._CFG_CACHE_MTIME_NS
-        orig_sz = tray_app._CFG_CACHE_SIZE
-        orig_data = tray_app._CFG_CACHE_DATA
         with tempfile.TemporaryDirectory() as td:
             cfg_p = Path(td) / "config.json"
             tray_app.CONFIG_PATH = cfg_p
-            tray_app._CFG_CACHE_MTIME_NS = -1
-            tray_app._CFG_CACHE_SIZE = -1
-            tray_app._CFG_CACHE_DATA = {}
+            tray_app._CFG_CACHE.invalidate()
             try:
                 tray_app._write_cfg({"delegate": {"enabled": True, "tags": ["a"]}})
                 self.assertEqual([p.name for p in Path(td).iterdir()], ["config.json"])
@@ -330,9 +306,7 @@ class TestOptimizationsAndFixes(unittest.TestCase):
                 self.assertEqual(d2["delegate"]["tags"], ["a"])
             finally:
                 tray_app.CONFIG_PATH = orig_cfg
-                tray_app._CFG_CACHE_MTIME_NS = orig_mt
-                tray_app._CFG_CACHE_SIZE = orig_sz
-                tray_app._CFG_CACHE_DATA = orig_data
+                tray_app._CFG_CACHE.invalidate()
 
     def test_04_shared_path_guards_parity(self) -> None:
         with tempfile.TemporaryDirectory() as td:

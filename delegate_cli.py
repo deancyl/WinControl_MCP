@@ -25,10 +25,10 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.4.8"
+APP_VERSION = "0.4.9"
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
-SKILL_VERSION = "0.4.8"
+SKILL_VERSION = "0.4.9"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 DEFAULT_MODEL_CANDIDATES: list[str] = ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"]
 
@@ -377,6 +377,7 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 import bundle_fallback
 import cdp_driver
+import fs_atomic
 import checkpoints
 import media_store
 import redaction
@@ -384,31 +385,11 @@ import task_bus
 import worktree_iso
 
 
-_CFG_WRITE_LOCK = threading.Lock()
-_CFG_CACHE_LOCK = threading.Lock()
-_CFG_CACHE_KEY: tuple[str, int, int] = ("", -1, -1)
-_CFG_CACHE_DATA: dict[str, Any] = {}
+_CFG_CACHE = fs_atomic.CachedJsonFile(lambda: CONFIG_PATH, missing_raises=False)
 
 
 def load_config() -> dict[str, Any]:
-    global _CFG_CACHE_KEY, _CFG_CACHE_DATA
-    cp_str = str(CONFIG_PATH)
-    with _CFG_CACHE_LOCK:
-        if not CONFIG_PATH.is_file():
-            return {}
-        try:
-            st = CONFIG_PATH.stat()
-        except OSError:
-            return {}
-        key = (cp_str, st.st_mtime_ns, st.st_size)
-        if key == _CFG_CACHE_KEY and _CFG_CACHE_DATA:
-            return copy.deepcopy(_CFG_CACHE_DATA)
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            _CFG_CACHE_KEY = key
-            _CFG_CACHE_DATA = copy.deepcopy(data)
-            return data
-        return {}
+    return _CFG_CACHE.read()
 
 
 def get_accounts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2187,19 +2168,7 @@ def _workbuddy_home() -> Path:
 
 def _write_text_atomic_lf(path: Path, content: str) -> None:
     """Atomically write UTF-8 text with LF newlines (required for cross-client SKILL.md compliance)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(normalized)
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except Exception:
-                pass
+    fs_atomic.atomic_write_text(path, content, newline="\n", retries=3)
 
 
 def trigger_syntax_for_agent(agent: str) -> str:
@@ -2950,40 +2919,7 @@ def _cleanup_legacy_global_rules(agent: str) -> list[str]:
 
 
 def _save_config_atomic(cfg: dict[str, Any], *, retries: int = 3) -> None:
-    global _CFG_CACHE_KEY, _CFG_CACHE_DATA
-    if not CONFIG_PATH.parent.exists():
-        return
-    raw = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
-    with _CFG_WRITE_LOCK:
-        tmp = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        last_exc: Exception | None = None
-        try:
-            tmp.write_text(raw, encoding="utf-8")
-            for attempt in range(max(1, retries)):
-                try:
-                    os.replace(tmp, CONFIG_PATH)
-                    break
-                except PermissionError as exc:
-                    last_exc = exc
-                    if attempt + 1 < retries:
-                        time.sleep(0.05 * (attempt + 1))
-            else:
-                if last_exc is not None:
-                    raise last_exc
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        try:
-            st = CONFIG_PATH.stat()
-            new_key = (str(CONFIG_PATH), st.st_mtime_ns, st.st_size)
-        except OSError:
-            new_key = ("", -1, -1)
-        with _CFG_CACHE_LOCK:
-            _CFG_CACHE_KEY = new_key
-            _CFG_CACHE_DATA = copy.deepcopy(cfg)
+    _CFG_CACHE.write(cfg, trailing_newline=True, retries=retries, require_parent=True)
 
 
 def _record_connected_host(agent: str, target_dir: Path, rule_path: Path, scope: str = "project") -> None:

@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.4.8 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.4.9 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -31,8 +31,8 @@ from PIL import Image, ImageDraw, ImageTk
 
 import cdp_driver
 import delegate_cli
+import fs_atomic
 import skills_dialog
-import task_bus
 import tunnel_watchdog
 import ui_state
 
@@ -337,76 +337,28 @@ class SmoothTabContainer(ctk.CTkFrame):
             self._command()
 
 
-_CFG_WRITE_LOCK = threading.Lock()
-_CFG_CACHE_LOCK = threading.Lock()
-_CFG_CACHE_MTIME_NS: int = -1
-_CFG_CACHE_SIZE: int = -1
-_CFG_CACHE_DATA: dict[str, Any] = {}
+_CFG_CACHE = fs_atomic.CachedJsonFile(lambda: CONFIG_PATH, missing_raises=False)
+_CF_CACHE_LOCK = threading.Lock()
+_CF_CACHE_GEN: int = 0
 _CF_PROC_CACHE: list[tuple[int, float]] = []
 _CF_LAST_SCAN_MONO: float = 0.0
+_WATCHDOG_LOG_LOCK = threading.Lock()
 
 
 def _invalidate_cloudflared_cache() -> None:
-    global _CF_PROC_CACHE, _CF_LAST_SCAN_MONO
-    _CF_PROC_CACHE = []
-    _CF_LAST_SCAN_MONO = 0.0
+    global _CF_PROC_CACHE, _CF_LAST_SCAN_MONO, _CF_CACHE_GEN
+    with _CF_CACHE_LOCK:
+        _CF_CACHE_GEN += 1
+        _CF_PROC_CACHE = []
+        _CF_LAST_SCAN_MONO = 0.0
 
 
 def _read_cfg() -> dict[str, Any]:
-    global _CFG_CACHE_MTIME_NS, _CFG_CACHE_SIZE, _CFG_CACHE_DATA
-    with _CFG_CACHE_LOCK:
-        if not CONFIG_PATH.is_file():
-            return {}
-        try:
-            st = CONFIG_PATH.stat()
-            mt_ns, fsize = st.st_mtime_ns, st.st_size
-        except OSError:
-            return {}
-        if mt_ns == _CFG_CACHE_MTIME_NS and fsize == _CFG_CACHE_SIZE and _CFG_CACHE_DATA:
-            return copy.deepcopy(_CFG_CACHE_DATA)
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            _CFG_CACHE_MTIME_NS = mt_ns
-            _CFG_CACHE_SIZE = fsize
-            _CFG_CACHE_DATA = copy.deepcopy(data)
-            return data
-        return {}
+    return _CFG_CACHE.read()
 
 
 def _write_cfg(cfg: dict[str, Any], *, retries: int = 3) -> None:
-    global _CFG_CACHE_MTIME_NS, _CFG_CACHE_SIZE, _CFG_CACHE_DATA
-    raw = json.dumps(cfg, indent=2, ensure_ascii=False) + "\n"
-    with _CFG_WRITE_LOCK:
-        tmp = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        last_exc: Exception | None = None
-        try:
-            tmp.write_text(raw, encoding="utf-8")
-            for attempt in range(max(1, retries)):
-                try:
-                    os.replace(tmp, CONFIG_PATH)
-                    break
-                except PermissionError as exc:
-                    last_exc = exc
-                    if attempt + 1 < retries:
-                        time.sleep(0.05 * (attempt + 1))
-            else:
-                if last_exc is not None:
-                    raise last_exc
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        try:
-            st = CONFIG_PATH.stat()
-            mt_ns, fsize = st.st_mtime_ns, st.st_size
-        except OSError:
-            mt_ns, fsize = -1, -1
-        with _CFG_CACHE_LOCK:
-            _CFG_CACHE_MTIME_NS = mt_ns
-            _CFG_CACHE_SIZE = fsize
-            _CFG_CACHE_DATA = copy.deepcopy(cfg)
+    _CFG_CACHE.write(cfg, trailing_newline=True, retries=retries)
 
 
 def _get_profile(cfg: dict[str, Any]) -> str:
@@ -448,10 +400,14 @@ def _find_cloudflared_pids() -> list[int]:
     """Check cached cloudflared Process(pid, create_time) first; rescan only on miss/exit."""
     global _CF_PROC_CACHE, _CF_LAST_SCAN_MONO
     now_mono = time.monotonic()
-    if _CF_PROC_CACHE and (now_mono - _CF_LAST_SCAN_MONO) < 20.0:
+    with _CF_CACHE_LOCK:
+        gen_snap = _CF_CACHE_GEN
+        cached = list(_CF_PROC_CACHE)
+        last_scan = _CF_LAST_SCAN_MONO
+    if cached and (now_mono - last_scan) < 20.0:
         alive: list[int] = []
         all_ok = True
-        for pid, ctime in _CF_PROC_CACHE:
+        for pid, ctime in cached:
             try:
                 proc = psutil.Process(pid)
                 if proc.is_running() and proc.name().lower() == "cloudflared.exe" and abs(proc.create_time() - ctime) < 1.5:
@@ -464,7 +420,7 @@ def _find_cloudflared_pids() -> list[int]:
                 break
         if all_ok and alive:
             return alive
-    elif not _CF_PROC_CACHE and _CF_LAST_SCAN_MONO > 0.0 and (now_mono - _CF_LAST_SCAN_MONO) < 5.0:
+    elif not cached and last_scan > 0.0 and (now_mono - last_scan) < 5.0:
         return []
 
     found: list[tuple[int, float]] = []
@@ -477,8 +433,10 @@ def _find_cloudflared_pids() -> list[int]:
                     found.append((int(p.info["pid"]), float(p.info.get("create_time") or 0.0)))
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-    _CF_PROC_CACHE = found
-    _CF_LAST_SCAN_MONO = now_mono
+    with _CF_CACHE_LOCK:
+        if _CF_CACHE_GEN == gen_snap:
+            _CF_PROC_CACHE = found
+            _CF_LAST_SCAN_MONO = now_mono
     return [pid for pid, _ in found]
 
 
@@ -508,14 +466,24 @@ def _kill_cloudflared_processes() -> list[int]:
     return killed
 
 
-def _append_tunnel_heal_log(message: str) -> None:
-    """Append a concise watchdog event line to .logs/server.log without touching cloudflared.log."""
+def _append_tunnel_heal_log(message: str, *, log_path: Path | None = None, max_bytes: int = 1 * 1024 * 1024) -> None:
+    """Append watchdog events to dedicated .logs/watchdog.log with size rotation (never contends on server.log)."""
+    target = log_path if log_path is not None else (LOG_DIR / "watchdog.log")
     try:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with (LOG_DIR / "server.log").open("a", encoding="utf-8", errors="ignore") as fp:
-            fp.write(f"{ts} [WARN] tunnel_watchdog: {message}\n")
-    except Exception:
+        line = f"{ts} [WARN] tunnel_watchdog: {message}\n"
+        with _WATCHDOG_LOG_LOCK:
+            if target.is_file() and target.stat().st_size >= max_bytes:
+                bak = target.with_suffix(target.suffix + ".1")
+                try:
+                    bak.unlink(missing_ok=True)
+                    target.replace(bak)
+                except OSError:
+                    pass
+            with target.open("a", encoding="utf-8", errors="ignore") as fp:
+                fp.write(line)
+    except OSError:
         pass
 
 
@@ -661,7 +629,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.4.8")
+        self.root.title("WinControl MCP 控制台 v0.4.9")
         self.root.geometry("980x730")
         self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
@@ -777,7 +745,7 @@ class WinControlDesktopApp:
         title_txt_box = ctk.CTkFrame(title_box, fg_color="transparent")
         title_txt_box.pack(side="left")
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
-        self._default_subtitle = "统一双工桌面引擎 v0.4.8 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + 隧道自愈"
+        self._default_subtitle = "统一双工桌面引擎 v0.4.9 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + 隧道自愈"
         self._default_subtitle_color = "#94a3b8"
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
@@ -1288,6 +1256,7 @@ class WinControlDesktopApp:
             "audit": ctk.CTkButton(log_hdr, text="审计日志", width=78, fg_color="#0284c7", command=lambda: self._switch_log("audit")),
             "server": ctk.CTkButton(log_hdr, text="服务日志", width=78, fg_color="#334155", command=lambda: self._switch_log("server")),
             "cloudflared": ctk.CTkButton(log_hdr, text="隧道日志", width=78, fg_color="#334155", command=lambda: self._switch_log("cloudflared")),
+            "watchdog": ctk.CTkButton(log_hdr, text="自愈日志", width=78, fg_color="#334155", command=lambda: self._switch_log("watchdog")),
         }
         for b in self._log_btns.values():
             b.pack(side="left", padx=3)
@@ -1669,7 +1638,7 @@ class WinControlDesktopApp:
                 if req_file.is_file():
                     cur = json.loads(req_file.read_text(encoding="utf-8"))
                     cur["status"] = decision
-                    req_file.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+                    fs_atomic.atomic_write_json(req_file, cur, indent=None, retries=3)
             except Exception:
                 pass
             self._active_approvals.discard(req_id)
@@ -3547,6 +3516,7 @@ class WinControlDesktopApp:
             "audit": AUDIT_LOG,
             "cloudflared": LOG_DIR / "cloudflared.log",
             "server": LOG_DIR / "server.log",
+            "watchdog": LOG_DIR / "watchdog.log",
         }
         target = p_map.get(self._log_src, AUDIT_LOG)
         try:
@@ -4059,10 +4029,64 @@ class WinControlDesktopApp:
         self.root.mainloop()
 
 
+class _RotatingTextStream:
+    """Thread-safe line-buffered text stream with size-based single-backup rotation."""
+
+    def __init__(self, path: Path, max_bytes: int = 2 * 1024 * 1024) -> None:
+        self.path = Path(path)
+        self.max_bytes = max(1024, int(max_bytes))
+        self._lock = threading.Lock()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fp = self.path.open("a", encoding="utf-8", buffering=1)
+
+    def _rotate_locked(self) -> None:
+        try:
+            self._fp.flush()
+            self._fp.close()
+        except OSError:
+            pass
+        bak = self.path.with_suffix(self.path.suffix + ".1")
+        try:
+            bak.unlink(missing_ok=True)
+            if self.path.exists():
+                self.path.replace(bak)
+        except OSError:
+            pass
+        self._fp = self.path.open("a", encoding="utf-8", buffering=1)
+
+    def write(self, s: str) -> int:
+        if not s:
+            return 0
+        with self._lock:
+            try:
+                if self.path.is_file() and self.path.stat().st_size >= self.max_bytes:
+                    self._rotate_locked()
+            except OSError:
+                pass
+            return self._fp.write(s)
+
+    def flush(self) -> None:
+        with self._lock:
+            try:
+                self._fp.flush()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._fp.close()
+            except OSError:
+                pass
+
+    def isatty(self) -> bool:
+        return False
+
+
 if __name__ == "__main__":
     if sys.stdout is None or sys.stderr is None:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        _tlog = (LOG_DIR / "tray.log").open("a", encoding="utf-8", buffering=1)
+        _tlog = _RotatingTextStream(LOG_DIR / "tray.log", max_bytes=2 * 1024 * 1024)
         if sys.stdout is None:
             sys.stdout = _tlog
         if sys.stderr is None:

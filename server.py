@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import fs_atomic
+
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("WINCONTROL_CONFIG", str(BASE_DIR / "config.json")))
 LOG_DIR = BASE_DIR / ".logs"
@@ -73,79 +75,29 @@ CHECKPOINT_STORE = checkpoints.CheckpointStore(CHECKPOINT_DIR)
 RUNTIME_DIR = BASE_DIR / ".runtime"
 
 
-_CFG_CACHE_LOCK = threading.Lock()
-_CFG_CACHE_KEY: tuple[str, int, int] = ("", -1, -1)
-_CFG_CACHE_DATA: dict[str, Any] = {}
+_CFG_CACHE = fs_atomic.CachedJsonFile(lambda: CONFIG_PATH, missing_raises=True)
 
 
 def _load_config() -> dict[str, Any]:
     """Thread-safe hot-cached config loader keyed by (CONFIG_PATH, st_mtime_ns, st_size)."""
-    global _CFG_CACHE_KEY, _CFG_CACHE_DATA
-    cp_str = str(CONFIG_PATH)
-    with _CFG_CACHE_LOCK:
-        if not CONFIG_PATH.is_file():
-            raise RuntimeError(f"Missing config file: {CONFIG_PATH}")
-        try:
-            st = CONFIG_PATH.stat()
-        except OSError as exc:
-            raise RuntimeError(f"Cannot stat config file: {CONFIG_PATH}") from exc
-        key = (cp_str, st.st_mtime_ns, st.st_size)
-        if key == _CFG_CACHE_KEY and _CFG_CACHE_DATA:
-            return copy.deepcopy(_CFG_CACHE_DATA)
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            _CFG_CACHE_KEY = key
-            _CFG_CACHE_DATA = copy.deepcopy(data)
-        return data
+    return _CFG_CACHE.read()
+
+
+def _invalidate_profile_cache() -> None:
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE["mtime_ns"] = -1
+        _PROFILE_CACHE["size"] = -1
 
 
 def _update_config_atomic(mutator: Any, *, retries: int = 3) -> bool:
-    """Atomically mutate CONFIG_PATH under _CONFIG_WRITE_LOCK using sibling temp + os.replace."""
-    global _CFG_CACHE_KEY, _CFG_CACHE_DATA
-    with _CONFIG_WRITE_LOCK:
-        if not CONFIG_PATH.is_file():
-            data: dict[str, Any] = {}
-        else:
-            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                data = {}
-        should_write = bool(mutator(data))
-        if not should_write:
-            return False
-        raw = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-        tmp = CONFIG_PATH.with_name(f".{CONFIG_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        last_exc: Exception | None = None
-        try:
-            tmp.write_text(raw, encoding="utf-8")
-            for attempt in range(max(1, retries)):
-                try:
-                    os.replace(tmp, CONFIG_PATH)
-                    break
-                except PermissionError as exc:
-                    last_exc = exc
-                    if attempt + 1 < retries:
-                        time.sleep(0.05 * (attempt + 1))
-            else:
-                if last_exc is not None:
-                    raise last_exc
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        try:
-            st = CONFIG_PATH.stat()
-            new_key = (str(CONFIG_PATH), st.st_mtime_ns, st.st_size)
-        except OSError:
-            new_key = ("", -1, -1)
-        with _CFG_CACHE_LOCK:
-            _CFG_CACHE_KEY = new_key
-            _CFG_CACHE_DATA = copy.deepcopy(data)
-        _PROFILE_CACHE["mtime_ns"] = -1
-        _PROFILE_CACHE["size"] = -1
+    """Atomically mutate CONFIG_PATH using sibling temp + os.replace with WinError 32 retry."""
+    changed = _CFG_CACHE.update(mutator, trailing_newline=True, retries=retries)
+    if not changed:
+        return False
+    _invalidate_profile_cache()
+    with _ALIASES_CACHE_LOCK:
         _ALIASES_CACHE["key"] = ("", -1, -1)
-        return True
+    return True
 
 
 CFG = _load_config()
@@ -295,7 +247,8 @@ SHELL_META_RE = re.compile(r"[;&|`$><\r\n]")
 _READONLY_CHAIN_UNSAFE_RE = re.compile(r"[&|`><\r\n]|[$]\(")
 
 _AUDIT_LOCK = threading.Lock()
-_CONFIG_WRITE_LOCK = threading.Lock()
+_AUDIT_HANDLER: RotatingFileHandler | None = None
+_PROFILE_CACHE_LOCK = threading.Lock()
 _PROFILE_CACHE: dict[str, Any] = {
     "mtime_ns": -1,
     "size": -1,
@@ -316,38 +269,49 @@ def _get_security_state() -> tuple[str, list[str]]:
     try:
         st = CONFIG_PATH.stat()
         mt_ns, fsize = st.st_mtime_ns, st.st_size
-        if mt_ns != _PROFILE_CACHE["mtime_ns"] or fsize != _PROFILE_CACHE.get("size", -1):
+        with _PROFILE_CACHE_LOCK:
+            need_reload = (mt_ns != _PROFILE_CACHE["mtime_ns"] or fsize != _PROFILE_CACHE.get("size", -1))
+        if need_reload:
             data = _load_config()
-            prof = str(data.get("security_profile", "")).strip().upper()
-            if prof not in {"L0", "L1", "L2", "L3"}:
-                prof = "L0" if data.get("read_only_mode", False) else "L3"
+            prof_new = str(data.get("security_profile", "")).strip().upper()
+            if prof_new not in {"L0", "L1", "L2", "L3"}:
+                prof_new = "L0" if data.get("read_only_mode", False) else "L3"
             allow = [str(x).strip().lower() for x in data.get("l2_allowlist", DEFAULT_L2_ALLOWLIST) if str(x).strip()]
-            _PROFILE_CACHE["profile"] = prof
-            _PROFILE_CACHE["l2_allowlist"] = allow or DEFAULT_L2_ALLOWLIST
-            _PROFILE_CACHE["lease_until"] = float(data.get("l3_lease_until", 0) or 0)
-            _PROFILE_CACHE["interactive_approval"] = bool(data.get("interactive_approval", True))
             rmode = str(data.get("ui_remote_mode", "off")).strip().lower()
-            _PROFILE_CACHE["ui_remote_mode"] = rmode if rmode in {"off", "observe", "control"} else "off"
-            _PROFILE_CACHE["ui_remote_lease_until"] = float(data.get("ui_remote_lease_until", 0) or 0)
-            _PROFILE_CACHE["writes_paused"] = bool(data.get("writes_paused", False))
-            _PROFILE_CACHE["vision_provider"] = vision_helper.normalize_vision_provider(
-                data.get("vision_provider", vision_helper.DEFAULT_VISION_PROVIDER)
-            )
-            _PROFILE_CACHE["vision_base_url"] = vision_helper.validate_vision_base_url(data.get("vision_base_url", ""))
-            _PROFILE_CACHE["vision_model"] = vision_helper.validate_vision_model(data.get("vision_model", ""))
-            _PROFILE_CACHE["vision_api_key"] = vision_helper.validate_vision_api_key(data.get("vision_api_key", ""))
-            _PROFILE_CACHE["mtime_ns"] = mt_ns
-            _PROFILE_CACHE["size"] = fsize
+            updates = {
+                "profile": prof_new,
+                "l2_allowlist": allow or list(DEFAULT_L2_ALLOWLIST),
+                "lease_until": float(data.get("l3_lease_until", 0) or 0),
+                "interactive_approval": bool(data.get("interactive_approval", True)),
+                "ui_remote_mode": rmode if rmode in {"off", "observe", "control"} else "off",
+                "ui_remote_lease_until": float(data.get("ui_remote_lease_until", 0) or 0),
+                "writes_paused": bool(data.get("writes_paused", False)),
+                "vision_provider": vision_helper.normalize_vision_provider(
+                    data.get("vision_provider", vision_helper.DEFAULT_VISION_PROVIDER)
+                ),
+                "vision_base_url": vision_helper.validate_vision_base_url(data.get("vision_base_url", "")),
+                "vision_model": vision_helper.validate_vision_model(data.get("vision_model", "")),
+                "vision_api_key": vision_helper.validate_vision_api_key(data.get("vision_api_key", "")),
+                "mtime_ns": mt_ns,
+                "size": fsize,
+            }
+            with _PROFILE_CACHE_LOCK:
+                _PROFILE_CACHE.update(updates)
     except (OSError, RuntimeError):
         pass
 
-    prof = str(_PROFILE_CACHE["profile"])
-    lease_until = float(_PROFILE_CACHE.get("lease_until", 0.0))
-    if lease_until > time.time():
-        prof = "L3"
-    elif lease_until > 0:
+    clear_l3 = False
+    with _PROFILE_CACHE_LOCK:
+        prof = str(_PROFILE_CACHE["profile"])
+        lease_until = float(_PROFILE_CACHE.get("lease_until", 0.0))
+        allow_copy = list(_PROFILE_CACHE["l2_allowlist"])
+        if lease_until > time.time():
+            prof = "L3"
+        elif lease_until > 0:
+            _PROFILE_CACHE["lease_until"] = 0.0
+            clear_l3 = True
+    if clear_l3:
         # Lease expired: clear it once in config.json so UI/status stays accurate
-        _PROFILE_CACHE["lease_until"] = 0.0
         try:
             def _clear_l3(data: dict[str, Any]) -> bool:
                 if float(data.get("l3_lease_until", 0) or 0) > 0:
@@ -357,12 +321,13 @@ def _get_security_state() -> tuple[str, list[str]]:
             _update_config_atomic(_clear_l3)
         except Exception:
             pass
-    return prof, list(_PROFILE_CACHE["l2_allowlist"])
+    return prof, allow_copy
 
 
 def _is_writes_paused() -> bool:
     _get_security_state()
-    return bool(_PROFILE_CACHE.get("writes_paused", False))
+    with _PROFILE_CACHE_LOCK:
+        return bool(_PROFILE_CACHE.get("writes_paused", False))
 
 
 _CURRENT_SESSION_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_CURRENT_SESSION_ID", default="")
@@ -461,7 +426,8 @@ def _set_writes_paused(paused: bool) -> bool:
             data["writes_paused"] = val
             return True
         if _update_config_atomic(_set_pause):
-            _PROFILE_CACHE["writes_paused"] = val
+            with _PROFILE_CACHE_LOCK:
+                _PROFILE_CACHE["writes_paused"] = val
     except Exception:
         pass
     _audit("writes_paused", f"paused={val}")
@@ -471,25 +437,30 @@ def _set_writes_paused(paused: bool) -> bool:
 
 def _get_vision_cfg() -> dict[str, str]:
     _get_security_state()
-    return {
-        "vision_provider": str(_PROFILE_CACHE.get("vision_provider", vision_helper.DEFAULT_VISION_PROVIDER)),
-        "vision_base_url": str(_PROFILE_CACHE.get("vision_base_url", "")),
-        "vision_model": str(_PROFILE_CACHE.get("vision_model", "")),
-        "vision_api_key": str(_PROFILE_CACHE.get("vision_api_key", "")),
-    }
+    with _PROFILE_CACHE_LOCK:
+        return {
+            "vision_provider": str(_PROFILE_CACHE.get("vision_provider", vision_helper.DEFAULT_VISION_PROVIDER)),
+            "vision_base_url": str(_PROFILE_CACHE.get("vision_base_url", "")),
+            "vision_model": str(_PROFILE_CACHE.get("vision_model", "")),
+            "vision_api_key": str(_PROFILE_CACHE.get("vision_api_key", "")),
+        }
 
 
 def _get_ui_remote_state() -> str:
     """Return effective UI Remote state ('off' | 'observe' | 'control') with lease expiry & L0 cap."""
     prof, _ = _get_security_state()
-    lease_until = float(_PROFILE_CACHE.get("ui_remote_lease_until", 0.0))
-    mode = str(_PROFILE_CACHE.get("ui_remote_mode", "off"))
-    if lease_until > time.time():
-        mode = "control"
-    elif lease_until > 0:
-        _PROFILE_CACHE["ui_remote_lease_until"] = 0.0
-        _PROFILE_CACHE["ui_remote_mode"] = "off"
-        mode = "off"
+    clear_ui = False
+    with _PROFILE_CACHE_LOCK:
+        lease_until = float(_PROFILE_CACHE.get("ui_remote_lease_until", 0.0))
+        mode = str(_PROFILE_CACHE.get("ui_remote_mode", "off"))
+        if lease_until > time.time():
+            mode = "control"
+        elif lease_until > 0:
+            _PROFILE_CACHE["ui_remote_lease_until"] = 0.0
+            _PROFILE_CACHE["ui_remote_mode"] = "off"
+            mode = "off"
+            clear_ui = True
+    if clear_ui:
         try:
             def _clear_ui_lease(data: dict[str, Any]) -> bool:
                 if float(data.get("ui_remote_lease_until", 0) or 0) > 0 or data.get("ui_remote_mode") == "control":
@@ -521,7 +492,9 @@ def _current_client_label() -> str:
 
 def _request_desktop_approval(tool: str, detail: str, timeout_sec: float = 30.0) -> tuple[bool, str]:
     """Wait up to timeout_sec for the local desktop tray UI to approve/deny an elevated action."""
-    if not _PROFILE_CACHE.get("interactive_approval", True):
+    with _PROFILE_CACHE_LOCK:
+        allow_interactive = bool(_PROFILE_CACHE.get("interactive_approval", True))
+    if not allow_interactive:
         return False, "interactive approval disabled"
     req_id = f"apr_{uuid.uuid4().hex[:8]}"
     req_file = APPROVAL_DIR / f"{req_id}.json"
@@ -534,7 +507,7 @@ def _request_desktop_approval(tool: str, detail: str, timeout_sec: float = 30.0)
         "status": "pending",
         "created_at": time.time(),
     }
-    req_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    fs_atomic.atomic_write_json(req_file, payload, indent=None, retries=3)
     _audit("approval_requested", f"id={req_id} tool={tool} detail={detail[:120]}")
 
     deadline = time.time() + timeout_sec
@@ -570,13 +543,29 @@ def _request_desktop_approval(tool: str, detail: str, timeout_sec: float = 30.0)
 
 
 def _audit(tool: str, detail: str) -> None:
+    global _AUDIT_HANDLER
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cid = _CURRENT_CLIENT_ID.get()
     c_prefix = f"[{cid}] " if cid else ""
-    line = f"[{ts}] {c_prefix}{tool} | {detail}\n"
+    msg = f"[{ts}] {c_prefix}{tool} | {detail}"
     with _AUDIT_LOCK:
-        with AUDIT_LOG.open("a", encoding="utf-8") as f:
-            f.write(line)
+        if _AUDIT_HANDLER is None or Path(_AUDIT_HANDLER.baseFilename) != AUDIT_LOG.resolve():
+            if _AUDIT_HANDLER is not None:
+                try:
+                    _AUDIT_HANDLER.close()
+                except OSError:
+                    pass
+            AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(
+                AUDIT_LOG,
+                maxBytes=5 * 1024 * 1024,
+                backupCount=1,
+                encoding="utf-8",
+            )
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            _AUDIT_HANDLER = handler
+        rec = logging.LogRecord("audit", logging.INFO, "", 0, msg, (), None)
+        _AUDIT_HANDLER.emit(rec)
 
 
 def _human_size(n: int) -> str:
@@ -813,7 +802,8 @@ def _clean_terminal_output(text: str) -> str:
 def _scrub_secrets(text: str) -> str:
     """Redact common API/OAuth/private-key secrets before returning terminal or OCR output."""
     out = text
-    v_key = str(_PROFILE_CACHE.get("vision_api_key", "") or "")
+    with _PROFILE_CACHE_LOCK:
+        v_key = str(_PROFILE_CACHE.get("vision_api_key", "") or "")
     for literal in (BEARER_TOKEN, CF_TUNNEL_TOKEN, v_key):
         if literal and len(literal) >= 12 and literal in out:
             out = out.replace(literal, "[REDACTED]")
@@ -1171,23 +1161,26 @@ def _prune_old_logs() -> None:
             for _, old_f in t_logs[100:]:
                 old_f.unlink(missing_ok=True)
 
-        # Rotate audit.log & cloudflared.log if >5MB
-        for log_fp in (AUDIT_LOG, LOG_DIR / "cloudflared.log"):
-            if log_fp.is_file() and log_fp.stat().st_size > max_bytes:
-                bak = log_fp.with_suffix(log_fp.suffix + ".1")
-                if log_fp == AUDIT_LOG:
-                    with _AUDIT_LOCK:
-                        if log_fp.is_file() and log_fp.stat().st_size > max_bytes:
-                            bak.unlink(missing_ok=True)
-                            log_fp.replace(bak)
-                else:
-                    try:
-                        bak.unlink(missing_ok=True)
-                        log_fp.replace(bak)
-                    except OSError:
-                        pass
+        # Rotate cloudflared.log if >5MB (audit.log rotates automatically via RotatingFileHandler)
+        cf_log = LOG_DIR / "cloudflared.log"
+        if cf_log.is_file() and cf_log.stat().st_size > max_bytes:
+            bak = cf_log.with_suffix(cf_log.suffix + ".1")
+            try:
+                bak.unlink(missing_ok=True)
+                cf_log.replace(bak)
+            except OSError:
+                pass
     except OSError:
         pass
+
+
+def _start_periodic_log_pruner(interval_sec: float = 3600.0) -> None:
+    def _loop() -> None:
+        while True:
+            time.sleep(max(60.0, interval_sec))
+            _prune_old_logs()
+
+    threading.Thread(target=_loop, name="log-pruner", daemon=True).start()
 
 
 def _prune_task_dict() -> None:
@@ -1534,6 +1527,9 @@ def _run_git_readonly(base: Path, pattern: str, max_results: int) -> str:
     return _truncate_output("\n".join(lines), 4500) if lines else "(empty git output)"
 
 
+_RG_LINE_FILE_RE = re.compile(r"^((?:[A-Za-z]:)?[^:]+):\d+:")
+
+
 def _run_single_search(
     query: str,
     path: str = ".",
@@ -1645,7 +1641,7 @@ def _run_single_search(
                     disp = disp[len(prefix):].lstrip("\\/").replace("\\", "/")
                 cleaned.append((mt, _scrub_secrets(disp)))
             else:
-                m_fp = re.match(r"^((?:[A-Za-z]:)?[^:]+):\d+:", ln)
+                m_fp = _RG_LINE_FILE_RE.match(ln)
                 if m_fp and _is_sensitive_filename(Path(m_fp.group(1)).name):
                     continue
                 if ln.lower().startswith(prefix.lower()):
@@ -5952,6 +5948,7 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
 if __name__ == "__main__":
     _configure_server_logging()
     _prune_old_logs()
+    _start_periodic_log_pruner()
     _prof, _ = _get_security_state()
     logger.info(
         "WinControl_MCP starting on http://%s:%d (profile=%s, ui_remote=%s, roots=%d)",

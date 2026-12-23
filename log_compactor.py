@@ -19,6 +19,12 @@ import shlex
 MIN_COMPACT_TRIGGER_CHARS = 1200
 DEFAULT_COMPACT_MAX_CHARS = 4000
 
+_PYTEST_SECTION_RE = re.compile(r"^_{3,}\s+.+\s+_{3,}$")
+_PYTEST_LOC_RE = re.compile(r"\.py:\d+:")
+_PYTEST_SUMMARY_RE = re.compile(r"^=+ .*(failed|error|passed).* =+$", re.I)
+_UNITTEST_OK_RE = re.compile(r"^(Ran \d+ tests?|OK\b)")
+_UNITTEST_ERR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*Error:")
+
 
 def _detect_framework(hint_cmd: str, text: str) -> str:
     h = (hint_cmd or "").lower()
@@ -90,9 +96,9 @@ def _compact_pytest(lines: list[str], exit_code: int, max_chars: int) -> list[st
             continue
         if (
             s.startswith(("FAILED ", "ERROR ", "E   ", "AssertionError", ">       "))
-            or re.match(r"^_{3,}\s+.+\s+_{3,}$", s)
-            or (re.search(r"\.py:\d+:", s) and "site-packages" not in s and "_pytest" not in s)
-            or re.match(r"^=+ .*(failed|error|passed).* =+$", s, re.I)
+            or _PYTEST_SECTION_RE.match(s)
+            or (_PYTEST_LOC_RE.search(s) and "site-packages" not in s and "_pytest" not in s)
+            or _PYTEST_SUMMARY_RE.match(s)
         ):
             kept.append(ln)
     return kept
@@ -100,14 +106,14 @@ def _compact_pytest(lines: list[str], exit_code: int, max_chars: int) -> list[st
 
 def _compact_unittest(lines: list[str], exit_code: int, max_chars: int) -> list[str]:
     if exit_code == 0:
-        kept = [ln for ln in lines if re.match(r"^(Ran \d+ tests?|OK\b)", ln.strip())]
+        kept = [ln for ln in lines if _UNITTEST_OK_RE.match(ln.strip())]
         return kept[-6:] if kept else lines[-6:]
 
     kept = [
         ln for ln in lines
         if ln.strip().startswith(("FAIL:", "ERROR:", "FAILED ", "AssertionError", "ValueError", "TypeError", "RuntimeError", "Ran "))
         or (ln.strip().startswith('File "') and "unittest" not in ln and "site-packages" not in ln)
-        or re.match(r"^[A-Za-z_][A-Za-z0-9_]*Error:", ln.strip())
+        or _UNITTEST_ERR_RE.match(ln.strip())
     ]
     return kept
 

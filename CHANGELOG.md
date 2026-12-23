@@ -4,6 +4,31 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.4.9] - 2026-12-24
+
+### 稳定性根治、任务库瘦身、日志全面轮转与公共原子写去重 (`fs_atomic.py`, `task_bus.py`, `ui_state.py`, `server.py`, `tray_app.py`, `delegate_cli.py`, `gemini_skills.py`, `checkpoints.py`, `media_store.py`, `cdp_driver.py`, `log_compactor.py`, `local_mcp_bridge.py`)
+- **任务记录瘦身 67.7%，后台心跳不再频繁猛写硬盘（大白话）**：
+  - 以前每次委派任务结束后，长长一整段提示词（`prompt`）都会永远留在 `tasks.json` 里，44 条历史记录就撑到了 453 KB（提示词占了 70%），而且任务运行中每来一次心跳都要整份重新写盘。现在任务一旦结束，只留一段 140 字的摘要预览用于活动流展示，同时把心跳落盘改成“内存实时更新、硬盘每 25 秒才存一次”，既省硬盘又不会丢活动流标题。
+- **技术细节（任务总线与 UI 兼容）**：
+  - `task_bus.py`：新增 `_compact_terminal_task()`，在任务进入 `TERMINAL_STATES`（`update_task` / `report_task_done` / `reap_orphaned_tasks`）及启动 `_load()` 加载存量终态任务时，先保留 `prompt_preview`（`<=140` 字符 + `...`）再剥离完整 `prompt`；实测 `.runtime/tasks.json` 由 `464,053 B`（453.2 KB）降至 **`149,834 B`（146.3 KB，降幅 67.7%，44/44 保留 `prompt_preview`）**。
+  - `task_bus.py`：`heartbeat()` 新增 `heartbeat_persist_interval_sec = 25.0` 节流，内存中 `heartbeat_at` / `updated_at` 每次仍实时更新，状态切换/终态仍立即落盘。
+  - `ui_state.py`：`build_unified_activity_feed()` 标题读取改为 `t.get("prompt") or t.get("prompt_preview")`，杜绝终态任务剥离 `prompt` 后活动流卡片变空。
+- **日志各写各的、自动滚动，不再无限变大或互相锁文件（大白话）**：
+  - 以前托盘里的隧道自愈提示会直接往后端服务的 `server.log` 里追加写入，Windows 下容易撞上文件锁导致轮转失败；`audit.log` 和 `tray.log` 运行起来也会越攒越大，过期日志只在重启时清理一次。现在自愈日志独立分家到 `watchdog.log`（日志面板新增「自愈日志」按钮），三类日志全部支持运行期自动滚动覆盖，并加了每小时一次的自动大扫除。
+- **技术细节（日志轮转与并发锁）**：
+  - `tray_app.py`：`_append_tunnel_heal_log()` 改写独立 `.logs/watchdog.log`（`1 MB` 单备份轮转 + `_WATCHDOG_LOG_LOCK`），并在 `_build_logs_tab()` / `_refresh_logs()` 新增 `"watchdog"` 视图；`tray.log` 改用线程安全 `_RotatingTextStream`（`2 MB` 单备份轮转）。
+  - `server.py`：`_audit()` 改用惰性 `RotatingFileHandler`（`5 MB` 单备份轮转，消除每次 `open/close`）；`_prune_old_logs()` 移除对 `audit.log` 的手工 `replace` 并通过守护线程 `_start_periodic_log_pruner()` 每 `3600s` 运行一次。
+  - `server.py` / `tray_app.py`：补齐 `_PROFILE_CACHE_LOCK`（保护 `_PROFILE_CACHE` 全部 33 处读写与租约清零）和 `_CF_CACHE_LOCK` + `_CF_CACHE_GEN` 代次号（系统扫描在锁外进行，写回前校验代次，杜绝过期扫描结果覆盖失效缓存）。
+- **统一原子写工具箱、审批弹窗更可靠、清理废弃高风险文件（大白话 + 技术细节）**：
+  - `fs_atomic.py`（新增）：纯标准库集中封装 `atomic_write_bytes` / `atomic_write_text`（支持 LF 换行规范化）/ `atomic_write_json`（`pid+tid` 临时文件 + `PermissionError` / WinError 32 退避重试 + `finally` 清理）及带动态 `path_getter` 和 `deepcopy` 隔离的 `CachedJsonFile`。
+  - 收口去重：`server.py`、`tray_app.py`、`delegate_cli.py`、`task_bus.py`、`checkpoints.py`、`media_store.py`、`gemini_skills.py`、`cdp_driver.py`（图片落盘顺手补齐 `tid` 与重试）统一复用 `fs_atomic`，消除 **7 处重复原子写** 与 **3 处 `config.json` 重复热缓存**；`server.py` 与 `tray_app.py` 对 `apr_*.json` 的裸 `write_text` 改为原子写 + 重试；`gemini_skills.py` 补齐缺失的 `PermissionError` 重试。
+  - 安全与卫生清理：删除已废弃且存在明文 Token 返回隐患的 `admin_server.py`（516 行，历史代码保留在 Git），同步更新 `docs/architecture.md` 并重建 `docs/manual.html` / `docs/wiki.html`；将零代码引用的 `generate_icons.py` 移入 `scripts/generate_icons.py`；清理 5 处未用导入（`admin_server.py:os`、`cdp_driver.py:hashlib`、`local_mcp_bridge.py:Any`、`task_bus.py:fnmatch`、`tray_app.py:task_bus`）；预编译 `cdp_driver.py`、`gemini_skills.py`、`log_compactor.py`、`server.py` 循环内静态正则。
+- **版本与验证**：
+  - 升级 `APP_VERSION`、`SKILL_VERSION` 与托盘控制台标题/副标题至 `0.4.9`；新增 `test_v049_reliability.py`（9 项测试），同步更新 `test_v048_optimizations.py` 使用 `_CFG_CACHE.invalidate()`；**20 / 20 回归测试套件全部通过**（`py_compile` 全过）。
+  - *注：阶段 C（P2）巨型函数拆分、`except ...: pass` 分类治理与 `gemini_skills.py` 33 处 `time.sleep` 真机 CDP 条件轮询试点按计划暂缓，留待后续分 PR 推进。*
+
+---
+
 ## [v0.4.8] - 2026-12-23
 
 ### 全面性能调优、原子写与并发加固、架构去重及路由补漏 (`server.py`, `tray_app.py`, `delegate_cli.py`, `cdp_driver.py`, `task_bus.py`, `redaction.py`, `checkpoints.py`, `gemini_skills.py`, `media_store.py`)
