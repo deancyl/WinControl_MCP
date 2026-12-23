@@ -21,8 +21,9 @@ CLI_BAT = Path(r"d:\Google\Workspace\WinControl_MCP\wincontrol.bat")
 class TestV043AgentImageRouting(unittest.TestCase):
     def test_version_bumped_to_043(self) -> None:
         app_tuple = tuple(int(x) for x in delegate_cli.APP_VERSION.split(".")[:3])
+        skill_tuple = tuple(int(x) for x in delegate_cli.SKILL_VERSION.split(".")[:3])
         self.assertGreaterEqual(app_tuple, (0, 4, 3))
-        self.assertEqual(delegate_cli.SKILL_VERSION, "0.4.3")
+        self.assertGreaterEqual(skill_tuple, (0, 4, 3))
 
     def test_non_antigravity_skills_auto_trigger_on_image_and_flow_intents(self) -> None:
         for agent in ("codex", "trae", "claude", "workbuddy"):
@@ -65,7 +66,7 @@ class TestV043AgentImageRouting(unittest.TestCase):
     def test_project_rules_include_image_and_craft_flow_guidance(self) -> None:
         for agent in ("antigravity", "cursor", "codex", "claude"):
             rule = delegate_cli._render_rule(agent, CLI_BAT, scope="project")
-            self.assertIn("wincontrol-version: 0.4.3", rule, agent)
+            self.assertIn(f"wincontrol-version: {delegate_cli.SKILL_VERSION}", rule, agent)
             self.assertIn("image --host-agent", rule, agent)
             self.assertIn("storyboard_manifest.json", rule, agent)
             self.assertIn("Craft Flow", rule, agent)

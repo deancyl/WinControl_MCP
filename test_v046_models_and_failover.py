@@ -145,8 +145,17 @@ class TestV046ModelsAndFailover(unittest.TestCase):
         self.assertEqual(picked_mcp["id"], "acc_c")
 
     def test_app_version_bumped_and_skill_version_stable(self) -> None:
-        self.assertEqual(delegate_cli.APP_VERSION, "0.4.6")
-        self.assertEqual(delegate_cli.SKILL_VERSION, "0.4.3")
+        app_tuple = tuple(int(x) for x in delegate_cli.APP_VERSION.split(".")[:3])
+        skill_tuple = tuple(int(x) for x in delegate_cli.SKILL_VERSION.split(".")[:3])
+        self.assertGreaterEqual(app_tuple, (0, 4, 7))
+        self.assertGreaterEqual(skill_tuple, (0, 4, 7))
+
+    def test_render_resume_skill_has_no_uninterpolated_cli_str(self) -> None:
+        cli_bat = delegate_cli.BASE_DIR / "wincontrol.bat"
+        for ag in ("antigravity", "codex", "claude", "trae", "workbuddy"):
+            rendered = delegate_cli._render_resume_skill(ag, cli_bat)
+            self.assertNotIn("{cli_str}", rendered, f"Uninterpolated {{cli_str}} in {ag}")
+            self.assertIn(f'& "{cli_bat}" config list --format json', rendered)
 
 
 if __name__ == "__main__":

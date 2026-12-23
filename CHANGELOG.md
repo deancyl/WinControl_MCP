@@ -4,6 +4,18 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.4.7] - 2026-12-23
+
+### 修复 `wincontrol-resume` 续聊技能 `{cli_str}` 占位符未替换 Bug（跨五端同步生效） (`delegate_cli.py`, `tray_app.py`)
+- **修复了什么（大白话）**：
+  - 之前版本在安装「原会话续聊 / 零额度拾取」技能（`wincontrol-resume/SKILL.md`）时，底部那条“严禁直读 `config.json`，改用 `wincontrol.bat config list` 查看配置”的指引命令少写了一个 Python 格式化前缀，导致写进 Antigravity / Codex / TRAE / Claude / WorkBuddy 的技能文件里原样印出了 `{cli_str}` 占位符，而不是实际的 `wincontrol.bat` 路径。AI 在续聊场景下如果想查只读配置，照着抄命令会直接报错找不到 `{cli_str}`。
+- **技术细节**：
+  - 修复 `delegate_cli.py` 中 `_render_resume_skill()` 第 2622 行字符串漏写 `f` 前缀的问题，确保 `cli_str`（真实 `wincontrol.bat` 绝对路径）正确插值渲染；
+  - 同步将 `APP_VERSION` 与 `SKILL_VERSION` 升级至 `0.4.7`，让已接入的各 AI 宿主在控制台自动识别并提示一键刷新受管 `SKILL.md`；
+  - 在 `test_v046_models_and_failover.py` 新增覆盖全五端（`antigravity` / `codex` / `claude` / `trae` / `workbuddy`）的 `test_render_resume_skill_has_no_uninterpolated_cli_str` 回归测试，防止模板占位符未展开问题复发。
+
+---
+
 ## [v0.4.6] - 2026-12-22
 
 ### Helium/Carbon 全链路模型适配 + 防降智诊断 + 受控多账号单次 Failover (`cdp_driver.py`, `delegate_cli.py`, `tray_app.py`)

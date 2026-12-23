@@ -23,10 +23,10 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.4.6"
+APP_VERSION = "0.4.7"
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
-SKILL_VERSION = "0.4.3"
+SKILL_VERSION = "0.4.7"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 DEFAULT_MODEL_CANDIDATES: list[str] = ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"]
 
@@ -2619,7 +2619,7 @@ def _render_resume_skill(agent: str, cli_bat: Path) -> str:
         "## 3. 安全护栏\n"
         "- **绝不静默新开对话**：若原会话 ID 校验不匹配或原会话仍在生成中，CLI 会明确报错中止，绝不消耗新会话额度静默重开。\n"
         "- **出图会话自动继承**：若源任务为 `image_gen` 出图任务，续聊改图或不带提示词的零额度拾取均自动继承 `image` 模式与原 `output_dir`，并把新图无损落盘返回 `images[]`。\n"
-        "- **严禁直读 `config.json`**：如需查看配置，请使用 `& \"{cli_str}\" config list --format json` 或 `config get <key>`。\n"
+        f"- **严禁直读 `config.json`**：如需查看配置，请使用 `& \"{cli_str}\" config list --format json` 或 `config get <key>`。\n"
         "- 完成后同样必须向用户透明汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level` 与 `downgraded`。"
         f"{trae_cmd_tip}"
     )
