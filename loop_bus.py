@@ -55,6 +55,11 @@ LOOP_STATUS_ZH: dict[str, str] = {
     "stopped": "已中止",
 }
 
+VALID_ROLE_MODES: frozenset[str] = frozenset({
+    "web_readonly",
+    "web_lead",
+})
+
 _VALID_WEB_VERDICTS: frozenset[str] = frozenset({
     "continue",
     "converged",
@@ -75,6 +80,8 @@ _LINE_COL_RE = re.compile(r"(:\d+)(?::\d+)?\b")
 _WS_RE = re.compile(r"\s+")
 _MAX_TERMINAL_LOOPS = 50
 _MAX_COMPACT_BYTES = 3900
+MAX_ROUNDS_LIMIT = 20
+MAX_EVIDENCE_ROUNDS_LIMIT = 10
 
 
 def _extract_conv_id(url: str) -> str:
@@ -240,6 +247,14 @@ def build_compact_loop_view(loop: dict[str, Any]) -> dict[str, Any]:
         "last_has_p0": bool(loop.get("last_has_p0", False)),
         "last_next_actions": [_clip_text(str(x), 140) for x in (loop.get("last_next_actions") or [])[:6]],
         "last_need_files": [_clip_text(str(x), 140) for x in (loop.get("last_need_files") or [])[:6]],
+        "final_evidence_turn": bool(loop.get("pending_final_evidence_turn", False)),
+        "worktree_path": str(loop.get("worktree_path", "") or ""),
+        "isolation_branch": str(loop.get("isolation_branch", "") or ""),
+        "patch_path": str(loop.get("patch_path", "") or ""),
+        "last_diff_stat": _clip_text(str(loop.get("last_diff_stat", "") or ""), 300),
+        "scope_violation": _clip_text(str(loop.get("scope_violation", "") or ""), 240),
+        "allow_write": list(loop.get("allow_write") or [])[:10],
+        "forbid_write": list(loop.get("forbid_write") or [])[:10],
         "verification_mode": str(loop.get("verification_mode", "") or ""),
         "stop_reason": _clip_text(str(loop.get("stop_reason", "") or ""), 240),
         "next_action": next_action,
@@ -304,17 +319,18 @@ class LoopBus:
         max_rounds: int = 3,
         max_evidence_rounds: int = 2,
         role_mode: str = "web_readonly",
+        allow_write: list[str] | None = None,
+        forbid_write: list[str] | None = None,
         account_id: str = "auto",
         model_candidates: list[str] | None = None,
         baseline_git: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = time.time()
         lid = f"lp_{time.strftime('%Y%m%d_%H%M%S', time.localtime(now))}_{uuid.uuid4().hex[:6]}"
-        r_max = max(1, min(int(max_rounds or 3), 8))
-        e_max = max(0, min(int(max_evidence_rounds if max_evidence_rounds is not None else 2), 4))
-        eff_role = "web_readonly"  # Beta v0.5.0 locks single-writer web_readonly
-        if role_mode and str(role_mode).strip().lower() != "web_readonly":
-            eff_role = "web_readonly"
+        r_max = max(1, min(int(max_rounds or 3), MAX_ROUNDS_LIMIT))
+        e_max = max(0, min(int(max_evidence_rounds if max_evidence_rounds is not None else 2), MAX_EVIDENCE_ROUNDS_LIMIT))
+        req_role = str(role_mode or "web_readonly").strip().lower()
+        eff_role = req_role if req_role in VALID_ROLE_MODES else "web_readonly"
         loop: dict[str, Any] = {
             "loop_id": lid,
             "status": "active",
@@ -323,6 +339,13 @@ class LoopBus:
             "cwd": str(cwd),
             "goal": _clip_text(str(goal or "").strip(), 4000),
             "role_mode": eff_role,
+            "allow_write": [str(x).strip() for x in (allow_write or []) if str(x).strip()][:20],
+            "forbid_write": [str(x).strip() for x in (forbid_write or []) if str(x).strip()][:20],
+            "worktree_path": "",
+            "isolation_branch": "",
+            "patch_path": "",
+            "last_diff_stat": "",
+            "scope_violation": "",
             "verify_cmd": str(verify_cmd or "").strip()[:1000],
             "require_verify_exit_0": bool(require_verify_exit_0),
             "auto_accept_on_pass": bool(auto_accept_on_pass),
@@ -340,6 +363,7 @@ class LoopBus:
             "last_next_actions": [],
             "last_need_files": [],
             "pending_web_seq": 0,
+            "pending_final_evidence_turn": False,
             "baseline_git": baseline_git if isinstance(baseline_git, dict) else {},
             "rounds": [],
             "verification_mode": "",
@@ -407,6 +431,31 @@ class LoopBus:
                 lp["last_task_id"] = str(task_id).strip()
             lp["pending_web_seq"] = len(lp.get("rounds") or []) + 1
             lp["updated_at"] = now
+            self._save_locked()
+            return json.loads(json.dumps(lp))
+
+    def set_workspace_artifacts(
+        self,
+        loop_id: str,
+        *,
+        worktree_path: str = "",
+        isolation_branch: str = "",
+        patch_path: str = "",
+        last_diff_stat: str = "",
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            lp = self._loops.get(loop_id)
+            if not lp:
+                return None
+            if worktree_path:
+                lp["worktree_path"] = str(worktree_path).strip()
+            if isolation_branch:
+                lp["isolation_branch"] = str(isolation_branch).strip()
+            if patch_path:
+                lp["patch_path"] = str(patch_path).strip()
+            if last_diff_stat:
+                lp["last_diff_stat"] = self.redactor.redact_text(_clip_text(last_diff_stat, 800))[0]
+            lp["updated_at"] = time.time()
             self._save_locked()
             return json.loads(json.dumps(lp))
 
@@ -513,14 +562,24 @@ class LoopBus:
                 existing["parse_fallback"] = bool(parse_fallback)
                 existing["web_summary"] = red_sum
 
+            was_final_ev = bool(lp.get("pending_final_evidence_turn", False))
+            lp["pending_final_evidence_turn"] = False
             lp["rounds"] = rounds
             lp["last_web_verdict"] = norm_v
             lp["last_has_p0"] = bool(has_p0)
             lp["last_next_actions"] = red_acts
             lp["last_need_files"] = red_needs
-            lp["status"] = "waiting_local"
             lp["pending_web_seq"] = 0
             lp["updated_at"] = now
+            if was_final_ev and norm_v == "need_evidence":
+                e_idx = int(lp.get("evidence_index", 0) or 0)
+                e_max = int(lp.get("max_evidence_rounds", 2) or 2)
+                lp["status"] = "halted_max_rounds"
+                lp["verification_mode"] = "unverified_halted"
+                lp["stop_reason"] = f"补证据轮已达上限 ({e_idx}/{e_max}) 且收口轮仍缺证据，已停机交回人工判断。"
+                lp["finished_at"] = now
+            else:
+                lp["status"] = "waiting_local"
             self._save_locked()
             return json.loads(json.dumps(lp))
 
@@ -535,6 +594,9 @@ class LoopBus:
         failed_checks: int | None = None,
         error_tail: str = "",
         local_passed: bool = False,
+        scope_violation: str = "",
+        patch_path: str = "",
+        last_diff_stat: str = "",
     ) -> dict[str, Any] | None:
         """Record local implementation/verification outcome and run Exit Gate / Circuit Breakers."""
         norm_kind = "evidence" if str(kind or "").strip().lower() == "evidence" else "round"
@@ -572,6 +634,7 @@ class LoopBus:
             entry["verify_exit_code"] = int(verify_exit_code) if verify_exit_code is not None else None
             entry["failed_checks"] = int(failed_checks) if failed_checks is not None else None
             entry["error_sig"] = err_sig
+            entry["error_tail"] = _clip_text(red_err, 600)
             entry["diff_sig"] = diff_sig
             entry["ts"] = now
             lp["rounds"] = rounds
@@ -587,6 +650,20 @@ class LoopBus:
             lp["round_index"] = r_idx
             lp["evidence_index"] = e_idx
             lp["updated_at"] = now
+            if patch_path:
+                lp["patch_path"] = str(patch_path).strip()
+            if last_diff_stat:
+                lp["last_diff_stat"] = self.redactor.redact_text(_clip_text(last_diff_stat, 800))[0]
+
+            sv = self.redactor.redact_text(_clip_text(str(scope_violation or "").strip(), 300))[0]
+            if sv:
+                lp["scope_violation"] = sv
+                lp["status"] = "halted_needs_human"
+                lp["verification_mode"] = "unverified_halted"
+                lp["stop_reason"] = f"检测到写越界/范围漂移（{sv}），已停机交回人工审查。"
+                self._save_locked()
+                return json.loads(json.dumps(lp))
+            lp["scope_violation"] = ""
 
             has_verify = bool(str(lp.get("verify_cmd", "") or "").strip())
             req_exit_0 = bool(lp.get("require_verify_exit_0", True))
@@ -650,6 +727,13 @@ class LoopBus:
 
             # 3. Hard round & total turn budgets
             if norm_kind == "evidence" and e_idx >= e_max and last_verdict == "need_evidence":
+                if e_idx == e_max and not lp.get("pending_final_evidence_turn", False):
+                    # Allow one final Web synthesis turn so the last gathered evidence actually reaches Web.
+                    lp["pending_final_evidence_turn"] = True
+                    lp["status"] = "active"
+                    self._save_locked()
+                    return json.loads(json.dumps(lp))
+                lp["pending_final_evidence_turn"] = False
                 lp["status"] = "halted_max_rounds"
                 lp["verification_mode"] = "unverified_halted"
                 lp["stop_reason"] = f"补证据轮已达上限 ({e_idx}/{e_max})，已停机交回人工判断。"

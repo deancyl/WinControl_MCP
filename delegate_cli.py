@@ -28,12 +28,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.5.1"
+APP_VERSION = "0.5.2"
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
 SKILL_VERSION = "0.4.10"
 BETA_LOOP_SKILL_NAME = "wincontrol-loop"
-BETA_LOOP_SKILL_VERSION = "0.5.0"
+BETA_LOOP_SKILL_VERSION = "0.5.2"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 DEFAULT_MODEL_CANDIDATES: list[str] = ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"]
 
@@ -913,7 +913,7 @@ def _make_worker_callbacks(
             elapsed = int(now_m - ctx.exec_started_mono)
             stderr_fn(
                 f"running task={ctx.task_id} elapsed={elapsed}s ui_mode={ctx.live_prog['ui_mode']} "
-                f"model={ctx.live_prog['model'] or 'default'} mcp_calls={ctx.live_prog['mcp_calls']}"
+                f"model={_format_live_model_label(ctx.live_prog['model'], ctx.is_resume_turn)} mcp_calls={ctx.live_prog['mcp_calls']}"
             )
 
     def _on_mode_resolved(info: dict[str, str]) -> None:
@@ -932,7 +932,7 @@ def _make_worker_callbacks(
             gw.update_task(upd)
         stderr_fn(
             f"active task={ctx.task_id} ui_mode={ctx.live_prog['ui_mode']} "
-            f"model={ctx.live_prog['model'] or 'default'} thinking={ctx.live_prog['thinking_level'] or 'auto'}"
+            f"model={_format_live_model_label(ctx.live_prog['model'], ctx.is_resume_turn)} thinking={ctx.live_prog['thinking_level'] or 'auto'}"
         )
 
     def _on_conversation_url(conv_url: str) -> None:
@@ -1313,7 +1313,7 @@ def _finalize_non_image_turn(
     stderr_fn(
         f"completed task={ctx.task_id} elapsed={int(time.monotonic() - ctx.exec_started_mono)}s "
         f"ui_mode={turn.get('resolved_ui_mode') or ctx.live_prog['ui_mode']} "
-        f"model={turn.get('resolved_model') or ctx.live_prog['model'] or 'default'}"
+        f"model={_format_live_model_label(turn.get('resolved_model') or ctx.live_prog['model'], ctx.is_resume_turn)}"
     )
     return 0
 
@@ -2496,8 +2496,14 @@ def cmd_ping(args: argparse.Namespace) -> int:
                 "export_project",
             ],
             "beta_loop_enabled": bool(dcfg.get("beta_loop_enabled", False)),
-            "beta_loop_max_rounds": max(1, min(int(dcfg.get("beta_loop_max_rounds", 3) or 3), 8)),
-            "beta_loop_role_mode": "web_readonly",
+            "beta_loop_max_rounds": max(1, min(int(dcfg.get("beta_loop_max_rounds", 3) or 3), 20)),
+            "beta_loop_max_rounds_limit": 20,
+            "beta_loop_max_evidence_rounds_limit": 10,
+            "beta_loop_role_mode": (
+                str(dcfg.get("beta_loop_role_mode") or "web_readonly").strip().lower()
+                if str(dcfg.get("beta_loop_role_mode") or "").strip().lower() in ("web_readonly", "web_lead")
+                else "web_readonly"
+            ),
             "beta_loop_command": "wincontrol loop",
         },
         "verified_at": verify_rec["last_verified_at"] if verify_rec else 0.0,
@@ -2575,27 +2581,36 @@ def _render_beta_loop_skill(agent: str, cli_bat: Path) -> str:
         '  channel: "beta"\n'
         "---\n"
         f"# WinControl v{BETA_LOOP_SKILL_VERSION} [Beta] 双脑闭环协作技能 ({ag})\n\n"
-        "## 1. 先检查总开关（免重启秒停）\n"
-        "执行只读自检，确认 `capabilities.beta_loop_enabled` 为 `true`：\n"
+        "## 1. 先检查总开关与默认分工（免重启秒停）\n"
+        "执行只读自检，确认 `capabilities.beta_loop_enabled` 为 `true`，并读取当前控制台默认分工 `capabilities.beta_loop_role_mode`：\n"
         "```powershell\n"
         f'& "{cli_str}" ping --host-agent {ag} --format json\n'
         "```\n"
-        "- 若返回 `beta_loop_enabled: false` 或 HTTP `403 beta_loop_disabled`，**立刻停止**并提示用户在 WinControl 控制台「系统设置 → 省额委派 → [Beta] 双脑闭环协作模式」开启开关，严禁重试或绕过。\n\n"
-        "## 2. 发起 / 续跑 / 中止\n"
-        "1. **新开闭环**：将目标写入 UTF-8 文件 `goal.md`，然后建档（可选 `--verify` 与 `--max-rounds`）：\n"
+        "- 若返回 `beta_loop_enabled: false` 或 HTTP `403 beta_loop_disabled`，**立刻停止**并提示用户在 WinControl 控制台「系统设置 → 自动多轮配合」开启开关，严禁重试或绕过。\n"
+        "- **单入口双模式（默认沿用控制台选项，临时可口头切换）**：\n"
+        "  - `web_readonly`（**稳妥审查**）：网页端只读出主意、本地 AI 改代码；适合高风险安全审计、架构对抗审查、疑难排障。\n"
+        "  - `web_lead`（**省额主力**）：网页端在隔离 `git worktree` 副本中主导读/改/自测，网关锁定测试文件防作弊并本地独立重跑 `--verify` 导出 `.patch`；**必须提供 `--verify`**。适合多文件开发/重构/常规 Bug 修复（**严禁本地先通读源码造成双倍 Token！**）。\n"
+        "  - 若默认选了 `web_lead` 但本次任务无验收命令（如纯排查/审查），**自动传 `--role-mode web_readonly`** 退回稳妥审查，勿报错卡住。\n\n"
+        "## 2. 发起 / 续跑 / 中止（轮数上限：开发 `1–20` 轮、补证据 `0–10` 轮）\n"
+        "1. **省轮一键发起（推荐）**：`--cwd` 请指向实际工程目录；`--step` 合并建档与第 1 轮下发；`--auto-verify` 由 CLI 独立跑测（0 LLM Token）：\n"
         "```powershell\n"
-        f'& "{cli_str}" loop start --host-agent {ag} --cwd "<工作区>" --goal-file "<goal.md>" --max-rounds 3 --format json\n'
+        "# 省额主力（web_lead，务必不要先自己读 src/ 或 tests/）：\n"
+        f'& "{cli_str}" loop start --host-agent {ag} --role-mode web_lead --cwd "<真实工程目录>" --goal-file "<goal.md>" --verify "<无转义引号的测试命令>" --auto-accept-on-pass --max-rounds 3 --step --auto-verify --format json\n'
+        "# 稳妥审查（web_readonly，省略 --role-mode 则自动沿用控制台默认）：\n"
+        f'& "{cli_str}" loop start --host-agent {ag} --cwd "<真实工程目录>" --goal-file "<goal.md>" --max-rounds 3 --step --format json\n'
         "```\n"
-        "2. **下发给 Gemini Web 只读思考**（第 1 轮自动新开，第 2 轮起强制锁定原会话；0-Token-Wait 勿轮询）：\n"
+        "2. **继续下一轮**（强制锁定原会话；`web_lead` 自动复用同一隔离 worktree；大段日志或跨白名单证据用 `--evidence-file`）：\n"
         "```powershell\n"
-        f'& "{cli_str}" loop step <loop_id|last> --summary "<本轮思考或改动摘要>" --format json\n'
+        f'& "{cli_str}" loop step <loop_id|last> --summary "<本轮思考或改动摘要>" --auto-verify --format json\n'
+        "# 回传大段命令输出或跨白名单证据时：\n"
+        f'& "{cli_str}" loop step <loop_id|last> --summary "已回传完整证据，请定案" --evidence-file "<evidence.md>" --format json\n'
         "```\n"
-        "3. **本地执行后记录客观结果**（有验收命令必须传真实 `--verify-exit-code`）：\n"
+        "3. **本地执行后记录客观结果**（`--run-verify` 自动运行 `--verify` 并填退出码、`diff --stat`、越界检查与 `.patch`）：\n"
         "```powershell\n"
-        "# 若 Web 返回 need_evidence（不耗开发轮）：\n"
+        "# 若 Web 返回 need_evidence（不耗开发轮；满额时会保留最后 1 次收口定案轮）：\n"
         f'& "{cli_str}" loop record <loop_id|last> --kind evidence --summary "<补齐的证据摘要>" --format json\n'
-        "# 若完成本地修改与测试：\n"
-        f'& "{cli_str}" loop record <loop_id|last> --kind round --summary "<本地改动摘要>" --verify-exit-code <code> --failed-checks <n> --error-tail "<失败尾部>" --format json\n'
+        "# 若完成本地修改后自动验收记录：\n"
+        f'& "{cli_str}" loop record <loop_id|last> --kind round --run-verify --summary "<本地改动摘要>" --format json\n'
         "```\n"
         "4. **可存续续跑（`/compact` / 新窗口 / 超时 / 人工验证后）**：\n"
         "```powershell\n"
@@ -2610,9 +2625,10 @@ def _render_beta_loop_skill(agent: str, cli_bat: Path) -> str:
         "```powershell\n"
         f'& "{cli_str}" loop stop last --reason "user_requested" --format json\n'
         "```\n\n"
-        "## 3. 铁律\n"
-        "- **单写者纪律**：Web 端已由网关硬锁定为 `web_readonly`；所有代码编辑、测试运行一律由你在本地完成。\n"
-        "- **严禁硬撑超轮**：只要状态机返回 `converged` / `halted_stagnant` / `halted_max_rounds` / `halted_session_lost` / `stopped`，立刻停止并向用户汇报每轮证据链、最终结论或已排除假设。\n"
+        "## 3. 适用边界与铁律\n"
+        "- **何时不开闭环**：几十行内单文件明确小改直接本地做更快更省。\n"
+        "- **防降质防作弊**：`web_lead` 必须凭本地独立 `verify_exit_code == 0` 且无 `scope_violation` 才算收敛，交付前汇报 `patch_path` 与 `last_diff_stat` 供确认合入。\n"
+        "- **严禁硬撑超轮**：只要状态机返回 `converged` / `halted_stagnant` / `halted_max_rounds` / `halted_session_lost` / `halted_needs_human` / `stopped`，立刻停止并汇报每轮证据链与结论。\n"
         "- **零污染既有入口**：普通 `/wincontrol` 保持单次委派，不默认触发闭环。"
         f"{trae_cmd_tip}"
     )
@@ -3028,32 +3044,287 @@ def _probe_baseline_git(cwd: Path) -> dict[str, Any]:
     return info
 
 
+def _format_live_model_label(model_val: Any, is_resume_turn: bool = False) -> str:
+    label = str(model_val or "").strip()
+    if label:
+        return label
+    return "session_inherited" if is_resume_turn else "default"
+
+
+_TEST_FILE_RE = re.compile(r"\b([A-Za-z0-9_./\\-]*test[A-Za-z0-9_.-]*\.py)\b", re.IGNORECASE)
+_UNITTEST_MOD_RE = re.compile(r"(?:unittest\s+)(?:discover\b)?([^\n;&|]*)", re.IGNORECASE)
+_UNITTEST_FAIL_RE = re.compile(r"failures=(\d+)|errors=(\d+)", re.IGNORECASE)
+_PYTEST_FAIL_RE = re.compile(r"\b(\d+)\s+failed\b", re.IGNORECASE)
+
+
+def _infer_test_forbid_patterns(verify_cmd: str, cwd: Path) -> list[str]:
+    """Derive anti-test-tampering `forbid_write` globs from `verify_cmd`."""
+    raw = str(verify_cmd or "").strip()
+    if not raw:
+        return []
+    pats: list[str] = []
+    for m in _TEST_FILE_RE.finditer(raw):
+        tok = m.group(1).replace("\\", "/").lstrip("./")
+        if tok and tok not in pats:
+            pats.append(tok)
+    for m in _UNITTEST_MOD_RE.finditer(raw):
+        tail = m.group(1) or ""
+        for tok in tail.split():
+            if tok.startswith("-") or "/" in tok or "\\" in tok:
+                continue
+            cand = tok.replace(".", "/")
+            if not cand.endswith(".py") and (cwd / f"{cand}.py").is_file():
+                g = f"{cand}.py"
+                if g not in pats:
+                    pats.append(g)
+            elif cand.startswith("test_") or cand.endswith("_test"):
+                g = f"{cand}.py" if not cand.endswith(".py") else cand
+                if g not in pats:
+                    pats.append(g)
+    low = raw.lower()
+    if ("pytest" in low or "unittest" in low) and (cwd / "tests").is_dir():
+        if "tests/**" not in pats:
+            pats.append("tests/**")
+    return pats
+
+
+def _parse_failed_checks_count(output: str, exit_code: int) -> int | None:
+    if exit_code == 0:
+        return 0
+    total = 0
+    found = False
+    for m in _UNITTEST_FAIL_RE.finditer(output or ""):
+        found = True
+        total += int(m.group(1) or 0) + int(m.group(2) or 0)
+    if found:
+        return total
+    m2 = _PYTEST_FAIL_RE.search(output or "")
+    if m2:
+        return int(m2.group(1))
+    return 1
+
+
+_NOISE_ARTIFACT_PARTS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+
+
+def _is_ignorable_verify_artifact(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").strip("/")
+    if not norm:
+        return True
+    parts = [p.lower() for p in norm.split("/") if p]
+    if any(p in _NOISE_ARTIFACT_PARTS for p in parts):
+        return True
+    return parts[-1].endswith((".pyc", ".pyo"))
+
+
+def _run_local_verify_and_diff(
+    run_cwd: Path,
+    verify_cmd: str,
+    loop_id: str,
+    *,
+    allow_write: list[str] | None = None,
+    forbid_write: list[str] | None = None,
+    base_ref: str = "HEAD",
+    timeout_sec: int = 180,
+) -> dict[str, Any]:
+    """Independently run `verify_cmd` locally (0 LLM tokens), collect git diff/patch, and enforce write fences."""
+    res: dict[str, Any] = {
+        "verify_exit_code": None,
+        "failed_checks": None,
+        "error_tail": "",
+        "files_changed": [],
+        "diff_stat": "",
+        "patch_path": "",
+        "scope_violation": "",
+    }
+    if verify_cmd and str(verify_cmd).strip():
+        cmd_s = str(verify_cmd).strip()
+        try:
+            if os.name == "nt":
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", cmd_s],
+                    cwd=str(run_cwd),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            else:
+                proc = subprocess.run(
+                    cmd_s,
+                    shell=True,
+                    cwd=str(run_cwd),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                )
+            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            res["verify_exit_code"] = int(proc.returncode)
+            res["failed_checks"] = _parse_failed_checks_count(combined, int(proc.returncode))
+            if proc.returncode != 0:
+                res["error_tail"] = combined[-600:]
+        except subprocess.TimeoutExpired:
+            res["verify_exit_code"] = 124
+            res["failed_checks"] = 1
+            res["error_tail"] = f"verify_cmd timed out after {timeout_sec}s"
+        except Exception as exc:
+            res["verify_exit_code"] = 1
+            res["failed_checks"] = 1
+            res["error_tail"] = f"verify_cmd execution error: {exc}"
+
+    # Git diff, changed files, write-fence scope check, and patch export
+    try:
+        rc_st, st_out, _ = worktree_iso._run_git(["status", "--porcelain"], run_cwd)
+        changed: list[str] = []
+        if rc_st == 0 and st_out.strip():
+            for line in st_out.splitlines():
+                if len(line) < 4:
+                    continue
+                fp_part = line[3:].strip()
+                if " -> " in fp_part:
+                    fp_part = fp_part.split(" -> ", 1)[1].strip()
+                fp_part = fp_part.strip('"').replace("\\", "/")
+                if fp_part and not _is_ignorable_verify_artifact(fp_part) and fp_part not in changed:
+                    changed.append(fp_part)
+        # Also include commits ahead of base_ref if Web committed
+        rc_dc, dc_out, _ = worktree_iso._run_git(["diff", "--name-only", f"{base_ref}..HEAD"], run_cwd)
+        if rc_dc == 0 and dc_out.strip():
+            for line in dc_out.splitlines():
+                fp_c = line.strip().replace("\\", "/")
+                if fp_c and fp_c not in changed:
+                    changed.append(fp_c)
+        res["files_changed"] = changed[:40]
+
+        if changed:
+            # Enforce write fences (anti-test-tampering & allow_write boundary)
+            if allow_write or forbid_write:
+                violated: list[str] = []
+                for rel in changed:
+                    ok_f, _ = task_bus.check_write_fence(
+                        run_cwd / rel, run_cwd, allow_write or [], forbid_write or []
+                    )
+                    if not ok_f:
+                        violated.append(rel)
+                if violated:
+                    res["scope_violation"] = "越界修改受保护文件: " + ", ".join(violated[:8])
+
+            rc_stat, stat_out, _ = worktree_iso._run_git(["diff", "--stat", base_ref], run_cwd)
+            if rc_stat != 0 or not stat_out.strip():
+                rc_stat, stat_out, _ = worktree_iso._run_git(["diff", "--stat"], run_cwd)
+            if rc_stat == 0 and stat_out.strip():
+                res["diff_stat"] = stat_out.strip()[:800]
+
+            patch_dir = RUNTIME_DIR / "patches"
+            patch_dir.mkdir(parents=True, exist_ok=True)
+            patch_file = patch_dir / f"{loop_id}.patch"
+            rc_p, p_out, _ = worktree_iso._run_git(["diff", base_ref], run_cwd)
+            if rc_p != 0 or not p_out.strip():
+                rc_p, p_out, _ = worktree_iso._run_git(["diff"], run_cwd)
+            if rc_p == 0 and p_out.strip():
+                patch_file.write_text(p_out, encoding="utf-8")
+                res["patch_path"] = str(patch_file)
+    except Exception:
+        pass
+    return res
+
+
 def _build_loop_web_prompt(lp: dict[str, Any], summary: str, evidence_text: str = "") -> str:
     r_idx = int(lp.get("round_index", 0) or 0) + 1
     r_max = int(lp.get("max_rounds", 3) or 3)
     e_idx = int(lp.get("evidence_index", 0) or 0)
     e_max = int(lp.get("max_evidence_rounds", 2) or 2)
+    final_ev = bool(lp.get("pending_final_evidence_turn", False))
+    role_mode = str(lp.get("role_mode", "web_readonly") or "web_readonly").strip().lower()
+    is_lead = role_mode == "web_lead"
+    eff_dir = str(lp.get("worktree_path") or lp.get("cwd") or "")
     verify_cmd = str(lp.get("verify_cmd", "") or "").strip()
+    cur_summary = str(summary or "").strip()
+    cur_evidence = str(evidence_text or "").strip()
+
+    role_tag = "主导开发 web_lead（隔离副本可读写）" if is_lead else "只读参谋 web_readonly"
+    if final_ev:
+        header = f"[WinControl Beta 双脑闭环 · 最终补证据收口轮（证据 {e_idx}/{e_max}） | 角色：{role_tag}]"
+    else:
+        header = f"[WinControl Beta 双脑闭环 · 第 {r_idx}/{r_max} 轮 | 补证据 {e_idx}/{e_max} | 角色：{role_tag}]"
+
     parts = [
-        f"[WinControl Beta 双脑闭环 · 第 {r_idx}/{r_max} 轮 | 补证据 {e_idx}/{e_max} | 角色：只读参谋 web_readonly]",
-        f"工作区：{lp.get('cwd', '')}",
+        header,
+        f"工作区：{eff_dir}",
         f"总目标：{lp.get('goal', '')}",
     ]
     if verify_cmd:
-        parts.append(f"验收命令（由本地 Agent 实际执行）：`{verify_cmd}`")
-    if summary:
-        parts.append(f"本地本轮进展/思考：\n{summary.strip()[:2500]}")
-    if evidence_text:
-        parts.append(f"补充客观证据：\n{evidence_text.strip()[:3500]}")
-    parts.append(
-        "硬约束：\n"
-        "1. 你当前处于 `web_readonly` 只读参谋模式，网关已拦截写盘/删除/执行工具；请仅使用只读工具查看代码与 Git 状态，给出精确分析与修改建议。\n"
-        "2. 请勿盲目宣称已修复；如果缺少关键文件或运行输出，请把 verdict 设为 `need_evidence` 并列出 `need_files`。\n"
-        "3. 回复末尾**必须**附上如下 JSON 代码块：\n"
-        "```wincontrol-loop\n"
-        '{"verdict":"continue|converged|need_evidence|blocked","has_p0":false,"summary":"一句话结论","next_actions":["下一步建议1"],"need_files":[]}\n'
-        "```"
+        parts.append(
+            f"验收命令（{'完成后本地网关会自动独立重跑' if is_lead else '由本地 Agent 实际执行'}）：`{verify_cmd}`"
+        )
+    if is_lead:
+        allow_w = list(lp.get("allow_write") or [])
+        forbid_w = list(lp.get("forbid_write") or [])
+        if allow_w:
+            parts.append(f"允许修改范围 (`allow_write`)：{', '.join(allow_w)}")
+        if forbid_w:
+            parts.append(f"禁止修改围栏 (`forbid_write`，防改测试作弊)：{', '.join(forbid_w)}")
+
+    # Auto carry-over the latest recorded local outcome/evidence so Web never loses context across turns.
+    prev_recorded: dict[str, Any] | None = None
+    for item in reversed(list(lp.get("rounds") or [])):
+        if isinstance(item, dict) and str(item.get("kind", "") or "") in ("evidence", "round"):
+            prev_recorded = item
+            break
+    if prev_recorded:
+        prev_lines: list[str] = []
+        p_kind = "补证据" if prev_recorded.get("kind") == "evidence" else "本地执行"
+        p_sum = str(prev_recorded.get("local_summary", "") or "").strip()
+        if p_sum and p_sum != cur_summary and p_sum != cur_evidence:
+            prev_lines.append(f"- 上一轮{p_kind}摘要：{p_sum}")
+        p_files = [str(x).strip() for x in (prev_recorded.get("files_changed") or []) if str(x).strip()]
+        if p_files:
+            prev_lines.append(f"- 改动文件：{', '.join(p_files[:15])}")
+        if prev_recorded.get("verify_exit_code") is not None:
+            fc = prev_recorded.get("failed_checks")
+            fc_note = f"，failed_checks={fc}" if fc is not None else ""
+            prev_lines.append(f"- 验收退出码：{prev_recorded.get('verify_exit_code')}{fc_note}")
+        p_err = str(prev_recorded.get("error_tail", "") or "").strip()
+        if p_err:
+            prev_lines.append(f"- 失败输出尾部：\n```text\n{p_err[:600]}\n```")
+        if prev_lines:
+            parts.append("上一轮本地记录（网关自动回带）：\n" + "\n".join(prev_lines))
+
+    if cur_summary:
+        parts.append(f"本地本轮进展/思考：\n{cur_summary[:2500]}")
+    if cur_evidence:
+        parts.append(f"补充客观证据：\n{cur_evidence[:6000]}")
+
+    extra_rule = (
+        "\n4. **本轮为最终补证据收口轮**：请直接基于已有证据给出最严谨的根因结论、验证与修复建议（明确标注“已核实 / 高概率 / 待确认”），避免再次无结论停留在 `need_evidence`。"
+        if final_ev
+        else ""
     )
+    if is_lead:
+        parts.append(
+            "硬约束：\n"
+            "1. 你当前处于 `web_lead` 主导开发模式：请直接在上述隔离副本工作区中读代码、做最小精确修改，并尽量自测确认通过；**严禁触碰 `forbid_write` 测试/保护文件，也不要偏离总目标做无关重构**。\n"
+            "2. 网关会在你汇报完成后独立重跑验收命令并校验改动围栏；请勿虚报已通过，未解决或遇阻请如实将 verdict 设为 `continue` 或 `blocked`。\n"
+            "3. 回复末尾**必须**附上如下 JSON 代码块：\n"
+            "```wincontrol-loop\n"
+            '{"verdict":"continue|converged|need_evidence|blocked","has_p0":false,"summary":"一句话结论","next_actions":["下一步建议1"],"need_files":[]}\n'
+            "```"
+            f"{extra_rule}"
+        )
+    else:
+        parts.append(
+            "硬约束：\n"
+            "1. 你当前处于 `web_readonly` 只读参谋模式，网关已拦截写盘/删除/执行工具；请仅使用只读工具查看代码与 Git 状态，给出精确分析与修改建议。\n"
+            "2. 请勿盲目宣称已修复；如果缺少关键文件或运行输出，请把 verdict 设为 `need_evidence` 并列出 `need_files`。\n"
+            "3. 回复末尾**必须**附上如下 JSON 代码块：\n"
+            "```wincontrol-loop\n"
+            '{"verdict":"continue|converged|need_evidence|blocked","has_p0":false,"summary":"一句话结论","next_actions":["下一步建议1"],"need_files":[]}\n'
+            "```"
+            f"{extra_rule}"
+        )
     return "\n\n".join(parts)
 
 
@@ -3092,14 +3363,38 @@ def cmd_loop(args: argparse.Namespace) -> int:
             _print_result({"ok": False, "error": "必须提供 --goal 或 --goal-file", "exit_code": 2}, fmt)
             return 2
         target_cwd = Path(getattr(args, "cwd", "") or os.getcwd()).resolve()
+        dcfg_s = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+        req_role = str(getattr(args, "role_mode", "") or dcfg_s.get("beta_loop_role_mode") or "web_readonly").strip().lower()
+        if req_role not in loop_bus.VALID_ROLE_MODES:
+            req_role = "web_readonly"
+        verify_s = str(getattr(args, "verify", "") or "").strip()
+        if req_role == "web_lead" and not verify_s:
+            _print_result({
+                "ok": False,
+                "error_code": "verify_required_for_web_lead",
+                "error": "web_lead 省额主力模式必须指定 --verify 验收命令（防降质/防偏移铁闸），或改用 --role-mode web_readonly。",
+                "exit_code": 2,
+            }, fmt)
+            return 2
+        allow_w = [str(x).strip() for x in (getattr(args, "allow_write", None) or []) if str(x).strip()]
+        forbid_w = [str(x).strip() for x in (getattr(args, "forbid_write", None) or []) if str(x).strip()]
+        if req_role == "web_lead":
+            inferred_tests = _infer_test_forbid_patterns(verify_s, target_cwd)
+            for pat in inferred_tests:
+                if pat not in forbid_w:
+                    forbid_w.append(pat)
+
         baseline_git = _probe_baseline_git(target_cwd)
         model_cands = [x.strip() for x in str(getattr(args, "model", "") or "").split(",") if x.strip()]
         payload: dict[str, Any] = {
             "goal": goal,
             "cwd": str(target_cwd),
             "host_agent": str(getattr(args, "host_agent", "cli") or "cli"),
-            "verify_cmd": str(getattr(args, "verify", "") or ""),
+            "verify_cmd": verify_s,
             "auto_accept_on_pass": bool(getattr(args, "auto_accept_on_pass", False)),
+            "role_mode": req_role,
+            "allow_write": allow_w,
+            "forbid_write": forbid_w,
             "account_id": str(getattr(args, "account", "auto") or "auto"),
             "model_candidates": model_cands,
             "baseline_git": baseline_git,
@@ -3114,6 +3409,23 @@ def cmd_loop(args: argparse.Namespace) -> int:
             err_msg = str(res.get("message") or err_code or res) if isinstance(res, dict) else str(res)
             _print_result({"ok": False, "error_code": err_code, "error": err_msg, "exit_code": 2}, fmt)
             return 2
+        if getattr(args, "step", False):
+            new_lp = res.get("loop") or {}
+            step_args = argparse.Namespace(
+                loop_cmd="step",
+                loop_id=str(new_lp.get("loop_id", "")),
+                cwd=str(target_cwd),
+                host_agent=str(getattr(args, "host_agent", "cli") or "cli"),
+                summary=str(getattr(args, "summary", "") or ""),
+                summary_file="",
+                evidence_file=str(getattr(args, "evidence_file", "") or ""),
+                attach=list(getattr(args, "attach", None) or []),
+                auto_verify=bool(getattr(args, "auto_verify", False)) or req_role == "web_lead",
+                max_wait_sec=getattr(args, "max_wait_sec", None),
+                idle_timeout_sec=getattr(args, "idle_timeout_sec", None),
+                format=fmt,
+            )
+            return cmd_loop(step_args)
         view = res.get("view") or loop_bus.build_compact_loop_view(res.get("loop") or {})
         _print_result(view, fmt)
         return 0
@@ -3159,15 +3471,45 @@ def cmd_loop(args: argparse.Namespace) -> int:
         err_tail = str(getattr(args, "error_tail", "") or "")
         if getattr(args, "error_file", ""):
             err_tail = Path(args.error_file).read_text(encoding="utf-8", errors="replace").strip()
+        files_changed = list(getattr(args, "changed_file", None) or [])
+        v_code = getattr(args, "verify_exit_code", None)
+        f_cnt = getattr(args, "failed_checks", None)
+        scope_viol = ""
+        patch_p = ""
+        diff_st = ""
+        if getattr(args, "run_verify", False):
+            run_dir = Path(str(lp.get("worktree_path") or lp.get("cwd") or os.getcwd())).resolve()
+            vr = _run_local_verify_and_diff(
+                run_dir,
+                str(lp.get("verify_cmd", "") or ""),
+                lid,
+                allow_write=list(lp.get("allow_write") or []),
+                forbid_write=list(lp.get("forbid_write") or []),
+                base_ref=str((lp.get("baseline_git") or {}).get("head") or "HEAD"),
+            )
+            v_code = vr["verify_exit_code"]
+            f_cnt = vr["failed_checks"]
+            if vr["error_tail"] and not err_tail:
+                err_tail = vr["error_tail"]
+            if vr["files_changed"] and not files_changed:
+                files_changed = vr["files_changed"]
+            scope_viol = vr["scope_violation"]
+            patch_p = vr["patch_path"]
+            diff_st = vr["diff_stat"]
+            if not summary:
+                summary = f"自动验收完成：exit_code={v_code}" + (f"，改动 {len(files_changed)} 个文件" if files_changed else "")
         ok, res = gw.loop_record({
             "loop_id": lid,
             "kind": str(getattr(args, "kind", "round") or "round"),
             "summary": summary,
-            "files_changed": list(getattr(args, "changed_file", None) or []),
-            "verify_exit_code": getattr(args, "verify_exit_code", None),
-            "failed_checks": getattr(args, "failed_checks", None),
+            "files_changed": files_changed,
+            "verify_exit_code": v_code,
+            "failed_checks": f_cnt,
             "error_tail": err_tail,
-            "local_passed": bool(getattr(args, "local_passed", False)),
+            "local_passed": bool(getattr(args, "local_passed", False)) or (v_code == 0 and not scope_viol),
+            "scope_violation": scope_viol,
+            "patch_path": patch_p,
+            "last_diff_stat": diff_st,
         })
         if not ok or not isinstance(res, dict):
             _print_result({"ok": False, "error": res.get("error", str(res)) if isinstance(res, dict) else str(res)}, fmt)
@@ -3197,6 +3539,32 @@ def cmd_loop(args: argparse.Namespace) -> int:
         if getattr(args, "evidence_file", ""):
             ev_text = Path(args.evidence_file).read_text(encoding="utf-8", errors="replace").strip()
 
+        role_mode = str(lp.get("role_mode", "web_readonly") or "web_readonly").strip().lower()
+        is_lead = role_mode == "web_lead"
+        eff_cwd = Path(str(lp.get("worktree_path") or lp.get("cwd") or os.getcwd())).resolve()
+        if is_lead and not lp.get("worktree_path"):
+            base_ref = str((lp.get("baseline_git") or {}).get("head") or "HEAD")
+            try:
+                wt_info = worktree_iso.create_isolated_worktree(eff_cwd, lid, base_ref=base_ref)
+                eff_cwd = wt_info.worktree_path
+                lp["worktree_path"] = str(wt_info.worktree_path)
+                lp["isolation_branch"] = wt_info.branch_name
+                gw.loop_update({
+                    "loop_id": lid,
+                    "action": "set_artifacts",
+                    "worktree_path": str(wt_info.worktree_path),
+                    "isolation_branch": wt_info.branch_name,
+                })
+            except Exception as exc:
+                _print_result({
+                    "ok": False,
+                    "loop_id": lid,
+                    "error_code": "worktree_create_failed",
+                    "error": f"web_lead 无法创建隔离 worktree：{exc}",
+                    "exit_code": 2,
+                }, fmt)
+                return 2
+
         web_prompt = _build_loop_web_prompt(lp, summary, ev_text)
         locked_url = str(lp.get("conversation_url", "") or "").strip()
         locked_acc = str(lp.get("account_id", "") or lp.get("requested_account", "auto") or "auto").strip()
@@ -3206,7 +3574,7 @@ def cmd_loop(args: argparse.Namespace) -> int:
         dl_args = argparse.Namespace(
             task=web_prompt,
             task_file="",
-            cwd=str(lp.get("cwd", "") or os.getcwd()),
+            cwd=str(eff_dir if (eff_dir := eff_cwd) else lp.get("cwd", "") or os.getcwd()),
             host_agent=str(getattr(args, "host_agent", "") or lp.get("host_agent") or "cli"),
             mode="auto",
             account=locked_acc,
@@ -3221,8 +3589,8 @@ def cmd_loop(args: argparse.Namespace) -> int:
             isolate=False,
             base_ref="HEAD",
             export_patch_only=False,
-            allow_write=[],
-            forbid_write=["**"],
+            allow_write=list(lp.get("allow_write") or []) if is_lead else [],
+            forbid_write=list(lp.get("forbid_write") or []) if is_lead else ["**"],
             verify="",
             output_dir="",
             filename="",
@@ -3231,7 +3599,7 @@ def cmd_loop(args: argparse.Namespace) -> int:
             no_text=False,
             no_manifest=True,
             loop_id=lid,
-            loop_readonly=True,
+            loop_readonly=(not is_lead),
             detach=False,
             max_wait_sec=getattr(args, "max_wait_sec", None),
             idle_timeout_sec=getattr(args, "idle_timeout_sec", None),
@@ -3279,6 +3647,39 @@ def cmd_loop(args: argparse.Namespace) -> int:
         if not ok_s or not isinstance(res_s, dict):
             _print_result({"ok": False, "loop_id": lid, "task_id": tid, "error": str(res_s)}, fmt)
             return 1
+        do_auto_verify = bool(getattr(args, "auto_verify", False)) or is_lead
+        if do_auto_verify and str(lp.get("verify_cmd", "") or "").strip():
+            synced_lp = res_s.get("loop") or lp
+            if str(synced_lp.get("status", "")) not in loop_bus.LOOP_TERMINAL_STATES:
+                run_dir = Path(str(synced_lp.get("worktree_path") or eff_cwd)).resolve()
+                vr = _run_local_verify_and_diff(
+                    run_dir,
+                    str(synced_lp.get("verify_cmd", "") or ""),
+                    lid,
+                    allow_write=list(synced_lp.get("allow_write") or []),
+                    forbid_write=list(synced_lp.get("forbid_write") or []),
+                    base_ref=str((synced_lp.get("baseline_git") or {}).get("head") or "HEAD"),
+                )
+                ok_rec, res_rec = gw.loop_record({
+                    "loop_id": lid,
+                    "kind": "round",
+                    "summary": (
+                        f"本地独立验收：exit_code={vr['verify_exit_code']}"
+                        + (f"，改动 {len(vr['files_changed'])} 个文件" if vr["files_changed"] else "，无文件改动")
+                    ),
+                    "files_changed": vr["files_changed"],
+                    "verify_exit_code": vr["verify_exit_code"],
+                    "failed_checks": vr["failed_checks"],
+                    "error_tail": vr["error_tail"],
+                    "local_passed": (vr["verify_exit_code"] == 0 and not vr["scope_violation"]),
+                    "scope_violation": vr["scope_violation"],
+                    "patch_path": vr["patch_path"],
+                    "last_diff_stat": vr["diff_stat"],
+                })
+                if ok_rec and isinstance(res_rec, dict):
+                    view = res_rec.get("view") or loop_bus.build_compact_loop_view(res_rec.get("loop") or {})
+                    _print_result(view, fmt)
+                    return 0
         view = res_s.get("view") or loop_bus.build_compact_loop_view(res_s.get("loop") or {})
         _print_result(view, fmt)
         return 0
@@ -4160,6 +4561,16 @@ def build_parser() -> argparse.ArgumentParser:
     lp_start.add_argument("--cwd", default="")
     lp_start.add_argument("--host-agent", default="cli")
     lp_start.add_argument("--verify", default="")
+    lp_start.add_argument("--role-mode", choices=["web_readonly", "web_lead"], default="")
+    lp_start.add_argument("--allow-write", action="append", default=[])
+    lp_start.add_argument("--forbid-write", action="append", default=[])
+    lp_start.add_argument("--step", action="store_true", help="Immediately dispatch round 1 after creating loop")
+    lp_start.add_argument("--auto-verify", action="store_true", help="Auto-run --verify locally after Web returns")
+    lp_start.add_argument("--summary", default="")
+    lp_start.add_argument("--evidence-file", default="")
+    lp_start.add_argument("--attach", action="append", default=[])
+    lp_start.add_argument("--max-wait-sec", type=int, default=None)
+    lp_start.add_argument("--idle-timeout-sec", type=int, default=None)
     lp_start.add_argument("--max-rounds", type=int, default=None)
     lp_start.add_argument("--max-evidence-rounds", type=int, default=None)
     lp_start.add_argument("--auto-accept-on-pass", action="store_true")
@@ -4176,6 +4587,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp_step.add_argument("--summary-file", default="")
     lp_step.add_argument("--evidence-file", default="")
     lp_step.add_argument("--attach", action="append", default=[])
+    lp_step.add_argument("--auto-verify", action="store_true", help="Auto-run --verify locally after Web returns")
     lp_step.add_argument("--max-wait-sec", type=int, default=None)
     lp_step.add_argument("--idle-timeout-sec", type=int, default=None)
     lp_step.add_argument("--format", choices=["json", "text"], default="json")
@@ -4200,6 +4612,7 @@ def build_parser() -> argparse.ArgumentParser:
     lp_rec.add_argument("--error-tail", default="")
     lp_rec.add_argument("--error-file", default="")
     lp_rec.add_argument("--local-passed", action="store_true")
+    lp_rec.add_argument("--run-verify", action="store_true", help="Run loop verify_cmd locally and auto-populate outcome")
     lp_rec.add_argument("--format", choices=["json", "text"], default="json")
     lp_rec.set_defaults(func=cmd_loop)
 

@@ -196,7 +196,15 @@ BETA_LOOP_PRESETS: dict[str, tuple[int, int]] = {
     "简单核对（最多 2 轮）": (2, 1),
     "标准推荐（最多 3 轮）": (3, 2),
     "仔细磨一遍（最多 5 轮）": (5, 3),
+    "深度打磨（最多 10 轮）": (10, 4),
+    "长程攻坚（最多 20 轮）": (20, 6),
 }
+
+BETA_LOOP_ROLE_MODES: dict[str, str] = {
+    "web_readonly": "稳妥审查（网页端只出主意，本地 AI 改代码）",
+    "web_lead": "省额主力（网页端改副本并自测，本地只验收）",
+}
+BETA_LOOP_ROLE_LABEL_TO_CODE: dict[str, str] = {v: k for k, v in BETA_LOOP_ROLE_MODES.items()}
 
 # Plain-language vision options
 VISION_PLAIN_MODES: dict[str, str] = {

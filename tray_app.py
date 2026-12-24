@@ -155,7 +155,7 @@ class WinControlDesktopApp(QMainWindow):
         self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._tick_local_timers)
 
-        self.setWindowTitle("WinControl MCP 控制台 v0.5.1")
+        self.setWindowTitle("WinControl MCP 控制台 v0.5.2")
         self.setWindowIcon(qt_core.load_app_icon())
         self.resize(1000, 740)
         self.setMinimumSize(900, 660)
@@ -337,7 +337,7 @@ class WinControlDesktopApp(QMainWindow):
         lbl_t = QLabel("WinControl MCP 原生控制台")
         lbl_t.setProperty("title", "true")
         title_col.addWidget(lbl_t)
-        self._default_subtitle = "统一双工桌面引擎 v0.5.1 · Qt 6 原生渲染 · 零拖影"
+        self._default_subtitle = "统一双工桌面引擎 v0.5.2 · Qt 6 原生渲染 · 零拖影"
         self._default_subtitle_color = "#94a3b8"
         self.lbl_sub = QLabel(self._default_subtitle)
         self.lbl_sub.setStyleSheet(f"color: {self._default_subtitle_color}; font-size: 11px;")
@@ -1292,10 +1292,20 @@ class WinControlDesktopApp(QMainWindow):
         self.chk_beta_loop.clicked.connect(self._on_beta_loop_toggled)
         cl.addWidget(self.chk_beta_loop)
 
-        bd = QLabel("先让 Gemini 网页出主意，再让电脑上的 AI 改文件、跑测试，自动来回配合几轮；网页端只看不改，防止两边把文件改乱。关掉开关立刻停。")
+        bd = QLabel("支持两种分工：稳妥审查（网页只出主意，本地改代码）；省额主力（网页在独立副本直接改代码，电脑本地独立跑测试并锁住测试文件防改作弊）。关掉开关立刻停。")
         bd.setProperty("muted", "true")
         bd.setWordWrap(True)
         cl.addWidget(bd)
+
+        rr = QHBoxLayout()
+        rr.addWidget(QLabel("协作分工"))
+        self.opt_beta_role_mode = QComboBox()
+        self.opt_beta_role_mode.setMinimumWidth(290)
+        self.opt_beta_role_mode.addItems(list(settings_presets.BETA_LOOP_ROLE_MODES.values()))
+        self.opt_beta_role_mode.currentTextChanged.connect(lambda: self._mark_dirty(restart=False))
+        rr.addWidget(self.opt_beta_role_mode)
+        rr.addStretch(1)
+        cl.addLayout(rr)
 
         pr = QHBoxLayout()
         pr.addWidget(QLabel("自动配合几轮"))
@@ -1311,13 +1321,13 @@ class WinControlDesktopApp(QMainWindow):
         self._beta_custom_frame.setProperty("role", "flat")
         bcl = QHBoxLayout(self._beta_custom_frame)
         bcl.setContentsMargins(0, 2, 0, 2)
-        bcl.addWidget(QLabel("最多来回几轮(1-8):"))
+        bcl.addWidget(QLabel("最多来回几轮(1-20):"))
         self.ent_beta_max_rounds = QLineEdit()
         self.ent_beta_max_rounds.setFixedWidth(50)
         self.ent_beta_max_rounds.textEdited.connect(lambda: self._mark_dirty(restart=False))
         bcl.addWidget(self.ent_beta_max_rounds)
         bcl.addSpacing(12)
-        bcl.addWidget(QLabel("补充检查最多几轮(0-4):"))
+        bcl.addWidget(QLabel("补充检查最多几轮(0-10):"))
         self.ent_beta_max_ev = QLineEdit()
         self.ent_beta_max_ev.setFixedWidth(50)
         self.ent_beta_max_ev.textEdited.connect(lambda: self._mark_dirty(restart=False))
@@ -1759,6 +1769,10 @@ class WinControlDesktopApp(QMainWindow):
 
             beta_on = bool(dcfg.get("beta_loop_enabled", False))
             self.chk_beta_loop.setChecked(beta_on)
+            beta_role = str(dcfg.get("beta_loop_role_mode") or "web_readonly").strip().lower()
+            if beta_role not in settings_presets.BETA_LOOP_ROLE_MODES:
+                beta_role = "web_readonly"
+            self.opt_beta_role_mode.setCurrentText(settings_presets.BETA_LOOP_ROLE_MODES[beta_role])
             self.ent_beta_max_rounds.setText(str(int(dcfg.get("beta_loop_max_rounds", 3) or 3)))
             ev_raw = dcfg.get("beta_loop_max_evidence_rounds")
             self.ent_beta_max_ev.setText(str(2 if ev_raw is None else int(ev_raw)))
@@ -1861,14 +1875,16 @@ class WinControlDesktopApp(QMainWindow):
         except ValueError:
             pass
         dcfg["beta_loop_enabled"] = bool(self.chk_beta_loop.isChecked())
-        dcfg["beta_loop_role_mode"] = "web_readonly"
+        dcfg["beta_loop_role_mode"] = settings_presets.BETA_LOOP_ROLE_LABEL_TO_CODE.get(
+            self.opt_beta_role_mode.currentText(), "web_readonly"
+        )
         dcfg["beta_loop_require_verify_exit_0"] = bool(self.chk_beta_req_verify.isChecked())
         try:
-            dcfg["beta_loop_max_rounds"] = max(1, min(int(self.ent_beta_max_rounds.text().strip()), 8))
+            dcfg["beta_loop_max_rounds"] = max(1, min(int(self.ent_beta_max_rounds.text().strip()), 20))
         except ValueError:
             pass
         try:
-            dcfg["beta_loop_max_evidence_rounds"] = max(0, min(int(self.ent_beta_max_ev.text().strip()), 4))
+            dcfg["beta_loop_max_evidence_rounds"] = max(0, min(int(self.ent_beta_max_ev.text().strip()), 10))
         except ValueError:
             pass
 

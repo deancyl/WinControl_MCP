@@ -4,6 +4,36 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.5.2] - 2026-12-24
+
+### 双模式闭环升级（新增「省额主力 `web_lead`」）+ 闭环证据断链根治 + 轮数上限放宽 (`loop_bus.py`, `delegate_cli.py`, `server.py`, `settings_presets.py`, `tray_app.py`)
+- **修复了之前多轮配合“证据传丢 + 刚写完就停机”两个硬伤（大白话）**：
+  - 以前第 1 轮查完记录下的证据，第 2 轮不会自动发给网页端，而且补证据满额时程序不等网页端看完就先停机了。
+  - 现在记录下来的摘要、改动文件和报错会自动带到下一轮，补满证据后也会留出最后 1 次收口轮让网页端给出最终结论；续聊日志也不再误显示成 `model=default`（改成更准确的 `session_inherited`）。
+- **不用多记新命令，一个 `/wincontrol-loop` 同时支持两种分工（大白话）**：
+  - 控制台 **「系统设置 → 自动多轮配合 → 协作分工」** 新增下拉选项（热生效）：
+    - **稳妥审查（默认，`web_readonly`）**：网页端只出主意，本地 AI 改代码——适合高风险安全审计、架构对抗审查；
+    - **省额主力（新增，`web_lead`）**：让 Gemini 网页端在隔离副本里主导读代码、改代码、自测和返修，本地 AI 只发 1 次命令并验收结果，**真正省掉大量本地 AI 额度**！
+  - 不用担心“省额度变差或改歪”：我们加了 4 道硬锁——**必须开独立副本（不碰主目录）**、**自动锁住测试文件不准改作弊**、**完成后由电脑本地独立重跑测试（不信网页口头汇报）**、**一旦改了不该改的文件立刻停机**。
+- **轮数上限放宽（两种模式通用）**：
+  - 开发轮上限从 `8` 放宽至 **`20`** 轮、补证据轮上限从 `4` 放宽至 **`10`** 轮；预设下拉新增 **`深度打磨（最多 10 轮）`** 和 **`长程攻坚（最多 20 轮）`**。提前测通仍会立刻收工、连续同错仍会自动刹车。
+- **技术细节与真实 AB 实测基准**：
+  - **公平白名单 3 组实测（`D:\Google\Gemini_Web\ab_loop_bench`，4 个跨模块 Bug，冻结 `tests/test_suite.py`，同一干净 commit）**：
+    | 组别 | 验收结果 | 规划轮数 | 非缓存输入 | 缓存读取 | **总输入 Token** | **输出 Token** | 墙钟(s) |
+    |---|---|---:|---:|---:|---:|---:|---:|
+    | **A（纯本地对照）** | 4/4 (`+12/-10`) | 6 | 37,431 | 127,135 | 164,566 | 3,095 | 26.0 |
+    | **B1（模式 1 `web_readonly`）** | 4/4 (`+14/-9`) | 8 | 42,129 | 192,645 | 234,774 | 5,753 | 125.0 |
+    | **B2（模式 2 `web_lead`）** | 4/4 (`+13/-9`) | **4 (-33%)** | **32,766 (-12.5%)** | **69,002 (-45.7%)** | **101,768 (-38.2%)** | **2,468 (-20.3%)** | 101.0 |
+  - **另实测 T3（1,066 行 `desktop_remote.py` 安全审查）**：模式 1 `web_readonly` 比纯本地多挖出 **6 项深层安全盲区**（`WindowFromPoint` 纯坐标误击、`element_id + hwnd` 错配、`PID` 复用缺创建时间校验、标题自保护漏校 `pid`、`background` 跳过虚拟屏校验、`finally` 内层防异常逃逸），并实测验证了 `halted_needs_human` → `harvest` → `loop sync` 断点续跑。
+  - **核心实现**：
+    - **`loop_bus.py`**：新增 `pending_final_evidence_turn` 最终收口标志、保存脱敏 `error_tail`（≤600 字符）、放开 `VALID_ROLE_MODES = {"web_readonly", "web_lead"}`、持久化 `worktree_path`/`isolation_branch`/`patch_path`/`allow_write`/`forbid_write`/`last_diff_stat`/`scope_violation`、新增 `set_workspace_artifacts()`、统一常量 `MAX_ROUNDS_LIMIT = 20` / `MAX_EVIDENCE_ROUNDS_LIMIT = 10`；
+    - **`delegate_cli.py`**：`_build_loop_web_prompt()` 自动倒序回带上一轮记录并去重（`evidence_text` 上限放宽至 6,000 字符）；`_format_live_model_label()` 续聊空模型显示 `session_inherited`；新增 `_infer_test_forbid_patterns()`、`_run_local_verify_and_diff()`（含 `__pycache__`/`.pyc`/`.pytest_cache` 误报过滤，真实测试文件硬锁定）与减轮参数 `--step` / `--auto-verify` / `--run-verify`；`web_lead` 强制要求 `--verify` 并跨轮复用同一隔离 worktree；`ping.capabilities` 热读 `beta_loop_role_mode` 与上限；`APP_VERSION` 与 `BETA_LOOP_SKILL_VERSION` 同步至 `0.5.2`（`SKILL_VERSION` 保持 `0.4.10`）；
+    - **`server.py`**：`/_internal/loop/create` 放行 `role_mode` 与读写围栏，`/update` 新增 `set_artifacts`，`/record` 透传 `scope_violation`；
+    - **`settings_presets.py` & `tray_app.py`**：新增 `BETA_LOOP_ROLE_MODES` 与 2 档高轮数预设，Qt 控制台接入「协作分工」下拉与 `(1-20)`/`(0-10)` 输入提示；
+    - **技能模板**：更新 `wincontrol-loop` (`0.5.2`) 模板写入单入口双模式、口头临时切换、无 `--verify` 自动退回稳妥审查及适用边界，已同步 Antigravity / Codex（含 `agents/openai.yaml`）/ TRAE CN 3 端。
+
+---
+
 ## [v0.5.1] - 2026-12-24
 
 ### 纯 Python 原生 Qt 6 引擎重构（根治全程序拖影）+ 系统设置 V2 白话分类与一键预设 + 顶栏防裁切 (`qt_core.py`, `qt_dialogs.py`, `skills_dialog.py`, `tray_app.py`, `settings_presets.py`, `requirements.txt`)

@@ -5806,6 +5806,8 @@ async def _handle_internal_loop(
         def_rounds = int(dcfg.get("beta_loop_max_rounds", 3) or 3)
         def_ev = int(dcfg.get("beta_loop_max_evidence_rounds", 2) if dcfg.get("beta_loop_max_evidence_rounds") is not None else 2)
         def_req_v = bool(dcfg.get("beta_loop_require_verify_exit_0", True))
+        req_role = str(body.get("role_mode") or dcfg.get("beta_loop_role_mode") or "web_readonly").strip().lower()
+        eff_role = req_role if req_role in loop_bus.VALID_ROLE_MODES else "web_readonly"
         lp = LOOP_BUS.create_loop(
             goal=str(body.get("goal", "") or ""),
             cwd=str(body.get("cwd", str(DEFAULT_ROOT)) or str(DEFAULT_ROOT)),
@@ -5815,12 +5817,14 @@ async def _handle_internal_loop(
             auto_accept_on_pass=bool(body.get("auto_accept_on_pass", False)),
             max_rounds=int(body.get("max_rounds") or def_rounds),
             max_evidence_rounds=int(body["max_evidence_rounds"]) if body.get("max_evidence_rounds") is not None else def_ev,
-            role_mode="web_readonly",
+            role_mode=eff_role,
+            allow_write=body.get("allow_write") if isinstance(body.get("allow_write"), list) else [],
+            forbid_write=body.get("forbid_write") if isinstance(body.get("forbid_write"), list) else [],
             account_id=str(body.get("account_id", "auto") or "auto"),
             model_candidates=body.get("model_candidates") if isinstance(body.get("model_candidates"), list) else [],
             baseline_git=body.get("baseline_git") if isinstance(body.get("baseline_git"), dict) else {},
         )
-        _audit("beta_loop_create", f"loop_id={lp['loop_id']} host={lp.get('host_agent')} max_rounds={lp.get('max_rounds')}")
+        _audit("beta_loop_create", f"loop_id={lp['loop_id']} host={lp.get('host_agent')} role={eff_role} max_rounds={lp.get('max_rounds')}")
         return JSONResponse({"ok": True, "loop": lp, "view": loop_bus.build_compact_loop_view(lp)})
     if path == "/_internal/loop/update" and method == "POST":
         body = await _read_json_body(receive)
@@ -5830,6 +5834,14 @@ async def _handle_internal_loop(
             lp = LOOP_BUS.mark_waiting_web(lid, task_id=str(body.get("task_id", "") or ""))
         elif action == "needs_human":
             lp = LOOP_BUS.mark_halted_needs_human(lid, task_id=str(body.get("task_id", "") or ""), reason=str(body.get("reason", "") or ""))
+        elif action == "set_artifacts":
+            lp = LOOP_BUS.set_workspace_artifacts(
+                lid,
+                worktree_path=str(body.get("worktree_path", "") or ""),
+                isolation_branch=str(body.get("isolation_branch", "") or ""),
+                patch_path=str(body.get("patch_path", "") or ""),
+                last_diff_stat=str(body.get("last_diff_stat", "") or ""),
+            )
         elif action == "attach_web":
             lp = LOOP_BUS.attach_web_step(
                 lid,
@@ -5891,6 +5903,9 @@ async def _handle_internal_loop(
             failed_checks=body.get("failed_checks"),
             error_tail=str(body.get("error_tail", "") or ""),
             local_passed=bool(body.get("local_passed", False)),
+            scope_violation=str(body.get("scope_violation", "") or ""),
+            patch_path=str(body.get("patch_path", "") or ""),
+            last_diff_stat=str(body.get("last_diff_stat", "") or ""),
         )
         if not lp:
             return JSONResponse({"ok": False, "error": "loop_not_found"}, status_code=404)

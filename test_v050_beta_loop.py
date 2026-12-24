@@ -158,14 +158,32 @@ class TestV050BetaLoop(unittest.TestCase):
         lp_o3 = self.bus.record_local_outcome(oid, kind="round", files_changed=["a.py"], verify_exit_code=1, failed_checks=2, error_tail="ErrA")
         self.assertEqual(lp_o3["status"], "halted_stagnant")
 
-        # Evidence rounds do not consume round_index, but max_evidence_rounds halts loop
+        # Evidence rounds do not consume round_index; hitting max_evidence_rounds allows ONE final synthesis turn
         lp_ev = self.bus.create_loop(goal="Need logs", cwd=str(self.tmp), max_rounds=3, max_evidence_rounds=1)
         eid = lp_ev["loop_id"]
         self.bus.attach_web_step(eid, task_id="e1", conversation_url="https://gemini.google.com/app/conv00003", web_verdict="need_evidence")
         lp_e1 = self.bus.record_local_outcome(eid, kind="evidence", summary="provided log")
         self.assertEqual(lp_e1["round_index"], 0)
         self.assertEqual(lp_e1["evidence_index"], 1)
-        self.assertEqual(lp_e1["status"], "halted_max_rounds")
+        self.assertEqual(lp_e1["status"], "active")
+        self.assertTrue(lp_e1["pending_final_evidence_turn"])
+        # If Web STILL replies need_evidence on the final synthesis turn -> NOW halt
+        lp_e2_halt = self.bus.attach_web_step(
+            eid, task_id="e2", conversation_url="https://gemini.google.com/app/conv00003", web_verdict="need_evidence"
+        )
+        self.assertEqual(lp_e2_halt["status"], "halted_max_rounds")
+        self.assertFalse(lp_e2_halt["pending_final_evidence_turn"])
+
+        # Control branch: if final synthesis turn resolves (continue/converged) -> normal waiting_local
+        lp_ev_ok = self.bus.create_loop(goal="Need logs ok", cwd=str(self.tmp), max_rounds=3, max_evidence_rounds=1)
+        ok_id = lp_ev_ok["loop_id"]
+        self.bus.attach_web_step(ok_id, task_id="ek1", conversation_url="https://gemini.google.com/app/conv00004", web_verdict="need_evidence")
+        self.bus.record_local_outcome(ok_id, kind="evidence", summary="full log attached")
+        lp_ek2 = self.bus.attach_web_step(
+            ok_id, task_id="ek2", conversation_url="https://gemini.google.com/app/conv00004", web_verdict="continue"
+        )
+        self.assertEqual(lp_ek2["status"], "waiting_local")
+        self.assertFalse(lp_ek2["pending_final_evidence_turn"])
 
     def test_03_session_lock_envelope_fallback_and_resume(self) -> None:
         # Malformed or missing envelope fails safe to continue
@@ -267,6 +285,156 @@ class TestV050BetaLoop(unittest.TestCase):
             self.assertTrue(res_un["removed"])
             self.assertFalse((fake_root / "wincontrol-loop").exists())
             self.assertTrue(main_skill.is_file())
+
+    def test_06_prompt_auto_carries_record_resume_label_and_3host_templates(self) -> None:
+        lp = self.bus.create_loop(goal="Fix IME focus", cwd=str(self.tmp), verify_cmd="py test.py", max_rounds=3, max_evidence_rounds=1)
+        lid = lp["loop_id"]
+        self.bus.attach_web_step(lid, task_id="p1", conversation_url="https://gemini.google.com/app/convp1", web_verdict="need_evidence")
+        lp_rec = self.bus.record_local_outcome(
+            lid,
+            kind="evidence",
+            summary="TextInputHost restarted at 13:56:24; EventLog empty",
+            files_changed=["desktop_remote.py"],
+            verify_exit_code=1,
+            failed_checks=2,
+            error_tail="AssertionError: focus lost after Alt toggle",
+        )
+        # Auto carry-over includes summary, files, exit code, error tail, and final synthesis cue
+        prompt = delegate_cli._build_loop_web_prompt(lp_rec, "请基于已收集证据定案", "EXTRA_EVIDENCE_LINE")
+        self.assertIn("最终补证据收口轮", prompt)
+        self.assertIn("TextInputHost restarted at 13:56:24", prompt)
+        self.assertIn("desktop_remote.py", prompt)
+        self.assertIn("AssertionError: focus lost after Alt toggle", prompt)
+        self.assertIn("EXTRA_EVIDENCE_LINE", prompt)
+        # Deduplicates when caller passes identical summary
+        prompt_dedup = delegate_cli._build_loop_web_prompt(lp_rec, "TextInputHost restarted at 13:56:24; EventLog empty")
+        self.assertEqual(prompt_dedup.count("TextInputHost restarted at 13:56:24; EventLog empty"), 1)
+        # Evidence text allows >3500 chars (up to 6000)
+        long_ev = "E" * 5000
+        self.assertIn(long_ev, delegate_cli._build_loop_web_prompt(lp_rec, "sum", long_ev))
+
+        # Resume turn model label helper avoids misleading 'default'
+        self.assertEqual(delegate_cli._format_live_model_label("", True), "session_inherited")
+        self.assertEqual(delegate_cli._format_live_model_label("", False), "default")
+        self.assertEqual(delegate_cli._format_live_model_label("Deeper analysis Neon", True), "Deeper analysis Neon")
+
+        # 3-host beta loop templates carry v0.5.2 + --evidence-file + web_lead + --auto-verify + proper triggers
+        cli_bat = BASE_DIR / "wincontrol.bat"
+        for ag, trig in (("antigravity", "/wincontrol-loop"), ("codex", "$wincontrol-loop"), ("trae", "/wincontrol-loop")):
+            txt = delegate_cli._render_beta_loop_skill(ag, cli_bat)
+            self.assertIn('version: "0.5.2"', txt)
+            self.assertIn("--evidence-file", txt)
+            self.assertIn("web_lead", txt)
+            self.assertIn("--auto-verify", txt)
+            self.assertIn(trig, txt)
+        self.assertIn("TRAE 终端提示", delegate_cli._render_beta_loop_skill("trae", cli_bat))
+        self.assertIn("allow_implicit_invocation: true", delegate_cli._render_codex_beta_loop_openai_yaml())
+
+    def test_07_web_lead_guardrails_and_auto_verify(self) -> None:
+        # 1. role_mode=web_lead persists allowed/forbid fences & blocks scope_violation
+        lp = self.bus.create_loop(
+            goal="Fix bug in src/calc.py",
+            cwd=str(self.tmp),
+            verify_cmd="python -m unittest test_calc -v",
+            role_mode="web_lead",
+            allow_write=["src/**"],
+            forbid_write=["test_calc.py"],
+            max_rounds=3,
+        )
+        self.assertEqual(lp["role_mode"], "web_lead")
+        self.assertEqual(lp["forbid_write"], ["test_calc.py"])
+        self.bus.set_workspace_artifacts(
+            lp["loop_id"],
+            worktree_path=str(self.tmp / "wt_1"),
+            isolation_branch="wincontrol/lp_wt1",
+            patch_path=str(self.tmp / "lp.patch"),
+            last_diff_stat="src/calc.py | 4 ++--",
+        )
+        lp_got = self.bus.get_loop(lp["loop_id"])
+        self.assertEqual(lp_got["worktree_path"], str(self.tmp / "wt_1"))
+        self.assertIn("web_lead", delegate_cli._build_loop_web_prompt(lp_got, "round 1"))
+        self.assertIn("test_calc.py", delegate_cli._build_loop_web_prompt(lp_got, "round 1"))
+
+        # Scope violation halts loop even if verify_exit_code == 0
+        self.bus.attach_web_step(lp["loop_id"], task_id="wl1", conversation_url="https://gemini.google.com/app/wlconv1", web_verdict="converged")
+        lp_viol = self.bus.record_local_outcome(
+            lp["loop_id"],
+            kind="round",
+            summary="touched tests",
+            files_changed=["src/calc.py", "test_calc.py"],
+            verify_exit_code=0,
+            local_passed=True,
+            scope_violation="越界修改受保护文件: test_calc.py",
+        )
+        self.assertEqual(lp_viol["status"], "halted_needs_human")
+        self.assertIn("test_calc.py", lp_viol["scope_violation"])
+
+        # 2. _infer_test_forbid_patterns extracts test files & unittest modules & tests/**
+        repo = self.tmp / "sample_repo"
+        (repo / "tests").mkdir(parents=True)
+        (repo / "test_alpha.py").write_text("", encoding="utf-8")
+        pats = delegate_cli._infer_test_forbid_patterns("python -m unittest test_alpha -v", repo)
+        self.assertIn("test_alpha.py", pats)
+        self.assertIn("tests/**", pats)
+
+        # 3. _parse_failed_checks_count parses unittest & pytest output
+        self.assertEqual(delegate_cli._parse_failed_checks_count("FAILED (failures=2, errors=1)", 1), 3)
+        self.assertEqual(delegate_cli._parse_failed_checks_count("4 failed, 10 passed in 0.2s", 1), 4)
+        self.assertEqual(delegate_cli._parse_failed_checks_count("OK", 0), 0)
+        # Verify bytecode/cache artifacts never trigger false scope_violation while real test files stay guarded
+        self.assertTrue(delegate_cli._is_ignorable_verify_artifact("tests/__pycache__/"))
+        self.assertTrue(delegate_cli._is_ignorable_verify_artifact("src/foo.pyc"))
+        self.assertTrue(delegate_cli._is_ignorable_verify_artifact(".pytest_cache/v/cache"))
+        self.assertFalse(delegate_cli._is_ignorable_verify_artifact("tests/test_suite.py"))
+
+        # 4. web_lead without --verify is rejected by cmd_loop start
+        args = delegate_cli.argparse.Namespace(
+            loop_cmd="start",
+            goal="No verify",
+            goal_file="",
+            cwd=str(repo),
+            host_agent="cli",
+            verify="",
+            role_mode="web_lead",
+            allow_write=[],
+            forbid_write=[],
+            step=False,
+            auto_verify=False,
+            summary="",
+            evidence_file="",
+            attach=[],
+            max_wait_sec=None,
+            idle_timeout_sec=None,
+            max_rounds=2,
+            max_evidence_rounds=1,
+            auto_accept_on_pass=False,
+            account="auto",
+            model="",
+            format="json",
+        )
+        import io as _io, contextlib as _cl
+        buf = _io.StringIO()
+        with mock.patch.object(delegate_cli, "load_config", return_value={}), _cl.redirect_stdout(buf):
+            rc = delegate_cli.cmd_loop(args)
+        self.assertEqual(rc, 2)
+        self.assertIn("verify_required_for_web_lead", buf.getvalue())
+
+        # 5. Server /_internal/loop/create passes role_mode=web_lead & forbids & widened round limits
+        lp_lim = self.bus.create_loop(goal="long run", cwd=str(repo), max_rounds=50, max_evidence_rounds=20)
+        self.assertEqual(lp_lim["max_rounds"], 20)
+        self.assertEqual(lp_lim["max_evidence_rounds"], 10)
+        auth_hdr = [(b"authorization", f"Bearer {server.BEARER_TOKEN}".encode("latin-1"))] if server.BEARER_TOKEN else []
+        with mock.patch.object(server, "_is_delegate_enabled", return_value=True), \
+             mock.patch.object(server, "_is_beta_loop_enabled", return_value=True), \
+             mock.patch.object(server, "LOOP_BUS", self.bus):
+            st, data = asyncio.run(_asgi_call(
+                server.app, "POST", "/_internal/loop/create",
+                body={"goal": "g", "cwd": str(repo), "role_mode": "web_lead", "verify_cmd": "pytest", "forbid_write": ["tests/**"]},
+                headers=auth_hdr,
+            ))
+        self.assertEqual(st, 200)
+        self.assertEqual(data["view"]["role_mode"], "web_lead")
+        self.assertIn("tests/**", data["view"]["forbid_write"])
 
         # UI activity stream renders Beta loop badge
         feed = ui_state.build_unified_activity_feed(
