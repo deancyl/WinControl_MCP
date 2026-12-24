@@ -4,6 +4,39 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.5.1] - 2026-12-24
+
+### 纯 Python 原生 Qt 6 引擎重构（根治全程序拖影）+ 系统设置 V2 白话分类与一键预设 + 顶栏防裁切 (`qt_core.py`, `qt_dialogs.py`, `skills_dialog.py`, `tray_app.py`, `settings_presets.py`, `requirements.txt`)
+- **彻底告别全程序拖影，坚持纯 Python 原生桌面 GUI（不用 WebView2 / 不用浏览器套壳）（大白话）**：
+  - 以前整套控制台跑在老旧的 CustomTkinter / Tk 8.6 上，一个窗口里硬塞了 **724 个 Win32 子窗口**，在 3072×1920 @ 120Hz 高分屏上拖一下窗口、切个页签都要 0.1~0.4 秒，肉眼就是全程序拖影和残影。
+  - 这次直接把桌面前端换成 **纯 Python + C++/Qt 6 原生引擎（`PySide6-Essentials`）**，**不含任何 WebView2 / QtWebEngine / Chromium**，也不动任何后台服务和启动脚本（双击/开机自启照旧）。现在整窗是真正的双缓冲原生绘制，缩放提速 **11–13 倍**、切页秒开、文字清晰不重叠；右下角托盘也换成 Qt 原生托盘，告别双线程掉托盘的老坑。
+- **「系统设置」彻底重做成普通人 3 秒看懂的样子（大白话）**：
+  - 不再把将近 30 个选项堆在一条超长滚动墙上，拆成 **左侧 6 大分类按钮 + 右侧零滚动分页**（`连接与密码` / `文件夹与安全` / `让 Gemini 帮忙` / `画图与看图` / `自动多轮配合` / `辅助工具`）；
+  - 顶部新增 **「一键选个使用习惯」**（日常省心 / 更谨慎更安全 / 适合画图 / 适合大项目），绝不会动你的域名、口令、密钥和文件夹白名单；各模块也配齐预设下拉，选 **「自己填」** 才展开具体秒数/顺序输入框，选离线看图自动收起用不到的 API 栏；
+  - 补齐之前藏在配置文件里的 4 个设置项（`ripgrep` 路径、普通/复杂任务卡住超时、脱敏例外文件夹、默认帮忙方式），并把「账号与接入」页里重复的下拉框瘦身成一行状态 + **「去修改 →」** 一键直达；
+  - 顺手修好顶部状态栏 `MCP (8767): ● 在线` 被右侧隧道状态压住一半字的老问题。
+- **技术细节（实测性能对比、模块化与回归覆盖）**：
+  - **实测基准（同机 `3072×1920 @ 120Hz`，`dpi=192` / 200% 缩放）**：
+    - Win32 子窗口数：`724`（`TkChild: 551, Static: 173`） → **`0`**（Qt 6 单 HWND 原生双缓冲绘制）；
+    - 窗口缩放重绘（`resize`）：`405.8 ~ 421.7 ms` → **`32.7 ~ 37.4 ms`**（~11–13x 提速）；
+    - 切换设置分类（含 `repaint`）：`121.8 ~ 290.1 ms` → **`23.4 ~ 51.6 ms`**（~5–6x 提速）；
+    - 冷切「账号与接入」：`3249.2 ms` → **`4.0 ms`**（`processEvents` 后 **`23.3 ms`**）。
+  - **模块化拆分（消除 `tray_app.py` 4,902 行巨石文件）**：
+    - **`qt_core.py`（新增）**：暗黑 QSS 主题、Win32 深色标题栏（`DWMWA_USE_IMMERSIVE_DARK_MODE`）、线程安全信号桥 `UiDispatcher`（根除此前后台线程直调 `root.after` 引发的 `RuntimeError`）、配置缓存/运行态探测/`cloudflared` 缓存/轮转日志与动态状态徽点托盘图标生成器；
+    - **`qt_dialogs.py`（新增）**：6 个原生 `QDialog`（30s 倒计时置顶安全审批、文件快照/Diff/一键恢复、账号新增编辑、专属 MCP URL 生成复制、客户端归入绑定、Cursor/通用单项目工具选择）；
+    - **`skills_dialog.py`（重写）**：Gemini Web Skills 管理器原生 Qt 6 等价重做（同步、查看/导出/存预设/克隆/删除、官方推荐库、预设库批量/跨号安装、手动新建、导入/移除用户预设）；
+    - **`settings_presets.py`（新增）**：纯 Python 零 GUI 依赖的 6 分类定义、白话文案、场景预设与 `FORBIDDEN_SCENE_KEYS` 安全红线（严禁触碰域名/凭据/白名单目录/本机路径）、7 组模块预设与双向反向匹配函数；
+    - **`tray_app.py`（重写）**：4 页 `QStackedWidget` + 顶部原生 `QHBoxLayout` 弹性留白防裁切 + 集成原生 `QSystemTrayIcon`（同主线程，完整保留全部右键菜单）；`delegate_cli.py` `APP_VERSION` 同步至 `0.5.1`（`SKILL_VERSION` 保持 `0.4.10`、`BETA_LOOP_SKILL_VERSION` 保持 `0.5.0`，既有五端技能无需重装）；
+    - **`requirements.txt`**：新增 `PySide6-Essentials>=6.7.0`（暂保留 `customtkinter`/`pystray` 以便必要时回滚）。
+  - **验证结果**：
+    - 新增 `test_v052_qt_gui.py`（**51/51**，含 AST 校验 4 个 GUI 模块零 `QtWebEngine`/`webview`/`customtkinter`/`pystray` 导入、跨线程信号、4 大页 + 6 分类切换、预设安全红线与 4 个补全字段读写往返、弹窗实例化）；
+    - 更新 `test_v051_settings_ux.py`（**41/41**）、`test_v036_smooth_tabs.py`（**6/6**）、`test_v038_ui_fixes.py`（**15/15**）；
+    - `test_v034_modes_thinking.py`（**23/23**，含 AST 未定义变量防线）、`unittest` 关联套件（**21/21**）全部通过；
+    - 无窗口热重启后 `127.0.0.1:8767/health = 200`，`server.py` 与 `cloudflared.exe` 零中断，无 `tray_ui_errors.log`。
+  - *注：本次为纯客户端桌面 UI 层重构，所有后端模块（`server.py`/`delegate_cli.py`/`cdp_driver.py`/`loop_bus.py`/`task_bus.py`/`ui_state.py` 等）与启动脚本均未改变行为；新安装环境执行 `pip install -r requirements.txt` 即可自动装入 `PySide6-Essentials`。*
+
+---
+
 ## [v0.5.0] - 2026-12-24
 
 ### [Beta] 双脑闭环协作模式：本地 Agent 与 Gemini Web 多轮协作、可存续续跑与只读保护 (`loop_bus.py`, `task_bus.py`, `server.py`, `delegate_cli.py`, `ui_state.py`, `tray_app.py`, `config.example.json`)
