@@ -259,6 +259,8 @@ class TaskBus:
         style: str = "",
         no_text: bool = False,
         no_manifest: bool = False,
+        loop_id: str = "",
+        loop_readonly: bool = False,
         worker_pid: int | None = None,
     ) -> dict[str, Any]:
         now = time.time()
@@ -306,6 +308,8 @@ class TaskBus:
             "style": str(style or ""),
             "no_text": bool(no_text),
             "no_manifest": bool(no_manifest),
+            "loop_id": str(loop_id or "").strip(),
+            "loop_readonly": bool(loop_readonly),
             "images": [],
             "manifest_path": "",
             "image_tool_activated": None,
@@ -662,6 +666,21 @@ class TaskBus:
                             "forbid_write": list(t.get("forbid_write") or []),
                         })
             return fences
+
+    def get_active_readonly_loop_roots(self) -> list[str]:
+        """Return effective_cwd paths of active `loop_readonly=True` Beta loop Web turns."""
+        with self._lock:
+            roots: list[str] = []
+            seen: set[str] = set()
+            for t in self._tasks.values():
+                if t.get("status") in ACTIVE_STATES and bool(t.get("loop_readonly", False)):
+                    cwd = str(t.get("effective_cwd") or t.get("cwd", "") or "").strip()
+                    if cwd:
+                        key = cwd.lower()
+                        if key not in seen:
+                            seen.add(key)
+                            roots.append(cwd)
+            return roots
 
     def heartbeat(self, task_id: str) -> None:
         with self._lock:

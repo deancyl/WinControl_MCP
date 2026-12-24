@@ -49,6 +49,11 @@
     "image_timeout_sec": 180,
     "media_min_global_stagger_sec": 12,
     "media_min_account_interval_sec": 25,
+    "beta_loop_enabled": false,
+    "beta_loop_max_rounds": 3,
+    "beta_loop_max_evidence_rounds": 2,
+    "beta_loop_role_mode": "web_readonly",
+    "beta_loop_require_verify_exit_0": true,
     "default_model_candidates": [
       "Neon",
       "Helium",

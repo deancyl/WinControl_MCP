@@ -68,6 +68,7 @@ import checkpoints
 import desktop_remote
 import log_compactor
 import redaction
+import loop_bus
 import task_bus
 import vision_helper
 
@@ -109,6 +110,7 @@ DEFAULT_ROOT: Path = Path(CFG.get("default_root", r"D:\Google\Gemini_Web")).reso
 ALLOWED_ROOTS: list[Path] = [Path(p).resolve() for p in CFG.get("allowed_roots", [str(DEFAULT_ROOT)])]
 REDACTOR = redaction.SecretRedactor.from_config(CFG)
 TASK_BUS = task_bus.TaskBus(RUNTIME_DIR, redactor=REDACTOR)
+LOOP_BUS = loop_bus.LoopBus(RUNTIME_DIR, redactor=REDACTOR)
 
 _BUNDLED_RG = BASE_DIR / "bin" / "rg.exe"
 RG_PATH: str = (
@@ -671,6 +673,41 @@ def _is_delegate_enabled() -> bool:
     except Exception as exc:
         logger.debug("Failed reading delegate.enabled: %s", exc)
     return False
+
+
+def _is_beta_loop_enabled() -> bool:
+    """Hot-read `delegate.beta_loop_enabled` from config.json (default False for fail-closed Beta isolation)."""
+    try:
+        cfg_now = _load_config()
+        dcfg = cfg_now.get("delegate")
+        if isinstance(dcfg, dict):
+            return bool(dcfg.get("beta_loop_enabled", False))
+    except Exception as exc:
+        logger.debug("Failed reading delegate.beta_loop_enabled: %s", exc)
+    return False
+
+
+def _check_readonly_loop_guard(tool_name: str, target_path: Path | None) -> str:
+    """Block mutating/exec tools inside active `web_readonly` Beta loop workspaces (no new MCP tool needed)."""
+    if target_path is None:
+        return ""
+    try:
+        ro_roots = TASK_BUS.get_active_readonly_loop_roots()
+        if not ro_roots:
+            return ""
+        tp = target_path.resolve()
+        for r_str in ro_roots:
+            r_res = Path(r_str).resolve()
+            if _is_under_root(tp, r_res):
+                return (
+                    f"Blocked (Beta loop web_readonly): `{tool_name}` is disabled inside '{r_res}' "
+                    "while a read-only dual-brain loop Web turn is active. "
+                    "Use read-only tools (win_read/win_search/win_outline/win_git status|diff|log) "
+                    "and return structured suggestions for the local agent to apply and verify."
+                )
+    except Exception as exc:
+        logger.debug("Readonly loop guard evaluation error: %s", exc)
+    return ""
 
 
 def _set_delegate_enabled(enabled: bool) -> bool:
@@ -2307,6 +2344,10 @@ def win_edit(
                 if not fp_i.is_file():
                     batch_errors.append(f"file #{idx} ({p_str}): file not found")
                     continue
+                ro_blk_i = _check_readonly_loop_guard("win_edit", fp_i)
+                if ro_blk_i:
+                    batch_errors.append(f"{_rel_display(fp_i)}: {ro_blk_i}")
+                    continue
                 if fp_i.resolve() in seen_paths:
                     batch_errors.append(f"file #{idx} ({p_str}): duplicate path in batch")
                     continue
@@ -2336,6 +2377,9 @@ def win_edit(
             fp = _safe_path(path)
             if not fp.is_file():
                 return f"File not found: {path}"
+            ro_blk = _check_readonly_loop_guard("win_edit", fp)
+            if ro_blk:
+                return ro_blk
             ok_fence, fence_msg = _check_task_write_fences(fp)
             if not ok_fence:
                 return f"Blocked: {fence_msg}"
@@ -2506,6 +2550,9 @@ def win_write(
                 _audit("win_write_BLOCKED", f"profile=L0 path={path} ({msg})")
                 return f"Blocked (profile L0): {msg}"
         fp = _safe_path(path)
+        ro_blk = _check_readonly_loop_guard("win_write", fp)
+        if ro_blk:
+            return ro_blk
         ok_fence, fence_msg = _check_task_write_fences(fp)
         if not ok_fence:
             return f"Blocked: {fence_msg}"
@@ -2641,6 +2688,9 @@ def win_exec(
         work_dir = _safe_path(cwd)
         if not work_dir.is_dir():
             return f"Working directory not found: {cwd}"
+        ro_blk = _check_readonly_loop_guard("win_exec", work_dir)
+        if ro_blk:
+            return ro_blk
         wait_sec = max(1, min(int(timeout_sec), MAX_SYNC_TIMEOUT))
 
         if commands:
@@ -2746,6 +2796,9 @@ def win_run_python(code: str, cwd: str = ".", timeout_sec: int = 20, compact: bo
         work_dir = _safe_path(cwd)
         if not work_dir.is_dir():
             return f"Working directory not found: {cwd}"
+        ro_blk = _check_readonly_loop_guard("win_run_python", work_dir)
+        if ro_blk:
+            return ro_blk
 
         wait_sec = max(1, min(int(timeout_sec), MAX_SYNC_TIMEOUT))
         tmp_script = LOG_DIR / f"_py_{uuid.uuid4().hex[:8]}.py"
@@ -3355,6 +3408,9 @@ def win_fs(
             return blk
 
         fp = _safe_path(path)
+        ro_blk = _check_readonly_loop_guard(f"win_fs({act})", fp)
+        if ro_blk:
+            return ro_blk
         prof, _ = _get_security_state()
         if prof == "L0":
             ok, msg = _request_desktop_approval("win_fs", f"{act} {path}" + (f" -> {dest}" if dest else ""))
@@ -3763,6 +3819,9 @@ def win_git(
 
         is_ro = act in _GIT_RO_ACTIONS or (act == "stash" and (mode or "push").strip().lower() == "list")
         if not is_ro:
+            ro_blk = _check_readonly_loop_guard(f"win_git({act})", top_resolved)
+            if ro_blk:
+                return ro_blk
             blk = _check_mutation_blocked("win_git", f"action={act}")
             if blk:
                 return blk
@@ -4003,6 +4062,8 @@ def win_get_pending_task(task_id: str = "") -> str:
             "isolation_branch": task.get("isolation_branch", ""),
             "allow_write": task.get("allow_write", []),
             "forbid_write": task.get("forbid_write", []),
+            "loop_id": task.get("loop_id", ""),
+            "loop_readonly": bool(task.get("loop_readonly", False)),
             "verify_cmd": task.get("verify_cmd", ""),
             "prompt": task.get("prompt", ""),
             "instructions": (
@@ -5363,6 +5424,14 @@ _INTERNAL_PATHS: frozenset[str] = frozenset({
     "/_internal/delegate/cancel",
     "/_internal/delegate/toggle",
     "/_internal/delegate/ensure_chrome",
+    "/_internal/loop/list",
+    "/_internal/loop/get",
+    "/_internal/loop/create",
+    "/_internal/loop/update",
+    "/_internal/loop/record",
+    "/_internal/loop/sync",
+    "/_internal/loop/resume",
+    "/_internal/loop/stop",
 })
 
 
@@ -5557,6 +5626,8 @@ async def _handle_internal_delegate(
             style=str(body.get("style", "") or ""),
             no_text=bool(body.get("no_text", False)),
             no_manifest=bool(body.get("no_manifest", False)),
+            loop_id=str(body.get("loop_id", "") or ""),
+            loop_readonly=bool(body.get("loop_readonly", False)),
             worker_pid=body.get("worker_pid"),
         )
         return JSONResponse({"ok": True, "task": t})
@@ -5699,6 +5770,155 @@ def _build_clients_etag_response(headers: dict[bytes, bytes]) -> Response:
     return JSONResponse(snap, headers={"ETag": etag, "Cache-Control": "no-store"})
 
 
+async def _handle_internal_loop(
+    scope: dict[str, Any], receive: Any, path: str, method: str
+) -> Response | None:
+    if path == "/_internal/loop/list":
+        qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
+        try:
+            limit = max(1, min(int((qs.get("limit", ["20"])[0] or "20")), 50))
+        except ValueError:
+            limit = 20
+        items = [loop_bus.build_compact_loop_view(lp) for lp in LOOP_BUS.list_loops(limit=limit)]
+        return JSONResponse({"ok": True, "enabled": _is_beta_loop_enabled(), "loops": items})
+    if path == "/_internal/loop/get":
+        qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
+        lid = (qs.get("id", [""])[0] or "").strip()
+        cwd_hint = (qs.get("cwd", [""])[0] or "").strip()
+        lp = LOOP_BUS.find_latest_loop(cwd=cwd_hint) if lid.lower() == "last" else LOOP_BUS.get_loop(lid)
+        if not lp:
+            return JSONResponse({"ok": False, "error": "loop_not_found"}, status_code=404)
+        return JSONResponse({"ok": True, "loop": lp, "view": loop_bus.build_compact_loop_view(lp)})
+    if path == "/_internal/loop/create" and method == "POST":
+        if not _is_delegate_enabled():
+            return JSONResponse(
+                {"ok": False, "error": "delegate_disabled", "message": "省额委派总开关已关闭，请先在控制台开启「省额委派」。"},
+                status_code=403,
+            )
+        if not _is_beta_loop_enabled():
+            return JSONResponse(
+                {"ok": False, "error": "beta_loop_disabled", "message": "Beta 双脑闭环模式未开启，请先在控制台「系统设置 -> 省额委派」开启实验开关。"},
+                status_code=403,
+            )
+        body = await _read_json_body(receive)
+        cfg_now = _load_config()
+        dcfg = cfg_now.get("delegate") if isinstance(cfg_now.get("delegate"), dict) else {}
+        def_rounds = int(dcfg.get("beta_loop_max_rounds", 3) or 3)
+        def_ev = int(dcfg.get("beta_loop_max_evidence_rounds", 2) if dcfg.get("beta_loop_max_evidence_rounds") is not None else 2)
+        def_req_v = bool(dcfg.get("beta_loop_require_verify_exit_0", True))
+        lp = LOOP_BUS.create_loop(
+            goal=str(body.get("goal", "") or ""),
+            cwd=str(body.get("cwd", str(DEFAULT_ROOT)) or str(DEFAULT_ROOT)),
+            host_agent=str(body.get("host_agent", "cli") or "cli"),
+            verify_cmd=str(body.get("verify_cmd", "") or ""),
+            require_verify_exit_0=bool(body.get("require_verify_exit_0", def_req_v)),
+            auto_accept_on_pass=bool(body.get("auto_accept_on_pass", False)),
+            max_rounds=int(body.get("max_rounds") or def_rounds),
+            max_evidence_rounds=int(body["max_evidence_rounds"]) if body.get("max_evidence_rounds") is not None else def_ev,
+            role_mode="web_readonly",
+            account_id=str(body.get("account_id", "auto") or "auto"),
+            model_candidates=body.get("model_candidates") if isinstance(body.get("model_candidates"), list) else [],
+            baseline_git=body.get("baseline_git") if isinstance(body.get("baseline_git"), dict) else {},
+        )
+        _audit("beta_loop_create", f"loop_id={lp['loop_id']} host={lp.get('host_agent')} max_rounds={lp.get('max_rounds')}")
+        return JSONResponse({"ok": True, "loop": lp, "view": loop_bus.build_compact_loop_view(lp)})
+    if path == "/_internal/loop/update" and method == "POST":
+        body = await _read_json_body(receive)
+        lid = str(body.get("loop_id", "") or "").strip()
+        action = str(body.get("action", "") or "").strip().lower()
+        if action == "waiting_web":
+            lp = LOOP_BUS.mark_waiting_web(lid, task_id=str(body.get("task_id", "") or ""))
+        elif action == "needs_human":
+            lp = LOOP_BUS.mark_halted_needs_human(lid, task_id=str(body.get("task_id", "") or ""), reason=str(body.get("reason", "") or ""))
+        elif action == "attach_web":
+            lp = LOOP_BUS.attach_web_step(
+                lid,
+                task_id=str(body.get("task_id", "") or ""),
+                conversation_url=str(body.get("conversation_url", "") or ""),
+                account_id=str(body.get("account_id", "") or ""),
+                web_verdict=str(body.get("web_verdict", "continue") or "continue"),
+                web_summary=str(body.get("web_summary", "") or ""),
+                has_p0=bool(body.get("has_p0", False)),
+                next_actions=body.get("next_actions") if isinstance(body.get("next_actions"), list) else [],
+                need_files=body.get("need_files") if isinstance(body.get("need_files"), list) else [],
+                parse_fallback=bool(body.get("parse_fallback", False)),
+            )
+        else:
+            return JSONResponse({"ok": False, "error": f"unknown loop update action: {action}"}, status_code=400)
+        if not lp:
+            return JSONResponse({"ok": False, "error": "loop_not_found"}, status_code=404)
+        return JSONResponse({"ok": True, "loop": lp, "view": loop_bus.build_compact_loop_view(lp)})
+    if path == "/_internal/loop/sync" and method == "POST":
+        body = await _read_json_body(receive)
+        lid = str(body.get("loop_id", "") or "").strip()
+        lp_cur = LOOP_BUS.get_loop(lid)
+        if not lp_cur:
+            return JSONResponse({"ok": False, "error": "loop_not_found"}, status_code=404)
+        tid = str(body.get("task_id") or lp_cur.get("last_task_id") or "").strip()
+        t = TASK_BUS.get_task(tid) if tid else None
+        if not t:
+            return JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)
+        full_txt = str(t.get("summary") or "")
+        rp = str(t.get("report_path") or "").strip()
+        if rp and Path(rp).is_file():
+            try:
+                full_txt = Path(rp).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+        env = loop_bus.parse_web_loop_envelope(full_txt)
+        lp = LOOP_BUS.attach_web_step(
+            lid,
+            task_id=tid,
+            conversation_url=str(t.get("conversation_url") or ""),
+            account_id=str(t.get("resolved_account") or t.get("account_id") or ""),
+            web_verdict=env["web_verdict"],
+            web_summary=env["summary"],
+            has_p0=env["has_p0"],
+            next_actions=env["next_actions"],
+            need_files=env["need_files"],
+            parse_fallback=env["parse_fallback"],
+        )
+        return JSONResponse({"ok": True, "loop": lp, "view": loop_bus.build_compact_loop_view(lp or {})})
+    if path == "/_internal/loop/record" and method == "POST":
+        body = await _read_json_body(receive)
+        lid = str(body.get("loop_id", "") or "").strip()
+        lp = LOOP_BUS.record_local_outcome(
+            lid,
+            kind=str(body.get("kind", "round") or "round"),
+            summary=str(body.get("summary", "") or ""),
+            files_changed=body.get("files_changed") if isinstance(body.get("files_changed"), list) else [],
+            verify_exit_code=body.get("verify_exit_code"),
+            failed_checks=body.get("failed_checks"),
+            error_tail=str(body.get("error_tail", "") or ""),
+            local_passed=bool(body.get("local_passed", False)),
+        )
+        if not lp:
+            return JSONResponse({"ok": False, "error": "loop_not_found"}, status_code=404)
+        _audit("beta_loop_record", f"loop_id={lid} status={lp.get('status')} round={lp.get('round_index')}/{lp.get('max_rounds')}")
+        return JSONResponse({"ok": True, "loop": lp, "view": loop_bus.build_compact_loop_view(lp)})
+    if path == "/_internal/loop/resume" and method == "POST":
+        if not _is_beta_loop_enabled():
+            return JSONResponse(
+                {"ok": False, "error": "beta_loop_disabled", "message": "Beta 双脑闭环模式已关闭。"},
+                status_code=403,
+            )
+        body = await _read_json_body(receive)
+        lid = str(body.get("loop_id", "") or "").strip()
+        ok_r, msg_r, lp = LOOP_BUS.resume_loop(lid)
+        if not ok_r or not lp:
+            return JSONResponse({"ok": False, "error": msg_r or "resume_failed"}, status_code=400)
+        return JSONResponse({"ok": True, "loop": lp, "view": loop_bus.build_compact_loop_view(lp)})
+    if path == "/_internal/loop/stop" and method == "POST":
+        body = await _read_json_body(receive)
+        lid = str(body.get("loop_id", "") or "").strip()
+        lp = LOOP_BUS.stop_loop(lid, reason=str(body.get("reason", "user_stopped") or "user_stopped"))
+        if not lp:
+            return JSONResponse({"ok": False, "error": "loop_not_found"}, status_code=404)
+        _audit("beta_loop_stop", f"loop_id={lid}")
+        return JSONResponse({"ok": True, "loop": lp, "view": loop_bus.build_compact_loop_view(lp)})
+    return None
+
+
 async def _handle_internal_request(scope: dict[str, Any], receive: Any, send: Any, path: str) -> None:
     headers = dict(scope.get("headers", []))
     if not _is_strict_local_request(scope, headers):
@@ -5713,6 +5933,8 @@ async def _handle_internal_request(scope: dict[str, Any], receive: Any, send: An
     resp = await _handle_internal_clients_or_cp(scope, receive, path, method)
     if resp is None:
         resp = await _handle_internal_delegate(scope, receive, path, method)
+    if resp is None:
+        resp = await _handle_internal_loop(scope, receive, path, method)
     if resp is None:
         resp = _build_clients_etag_response(headers)
     await resp(scope, receive, send)

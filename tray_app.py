@@ -1,4 +1,4 @@
-"""WinControl_MCP v0.4.10 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
+"""WinControl_MCP v0.5.0 Native Desktop GUI (CustomTkinter) + Low-CPU System Tray (pystray)."""
 
 from __future__ import annotations
 
@@ -640,7 +640,7 @@ class WinControlDesktopApp:
         ctk.set_default_color_theme("blue")
 
         self.root = ctk.CTk()
-        self.root.title("WinControl MCP 控制台 v0.4.10")
+        self.root.title("WinControl MCP 控制台 v0.5.0")
         self.root.geometry("980x730")
         self.root.minsize(900, 660)
         self._tk_icon_photo: Any = None
@@ -667,6 +667,7 @@ class WinControlDesktopApp:
         self._tray_lock = threading.Lock()
         self._last_tray_sig: tuple[Any, ...] | None = None
         self._last_state: dict[str, Any] = {}
+        self._loops_snap: dict[str, Any] = {}
         self._clients_etag: str = ""
         self._cached_clients_snap: dict[str, Any] = {}
         self._lease_deadline_mono: float = 0.0
@@ -756,7 +757,7 @@ class WinControlDesktopApp:
         title_txt_box = ctk.CTkFrame(title_box, fg_color="transparent")
         title_txt_box.pack(side="left")
         ctk.CTkLabel(title_txt_box, text="WinControl MCP 原生控制台", font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w")
-        self._default_subtitle = "统一双工桌面引擎 v0.4.10 · Gemini 控本机 + 省额委派 + 出图与 Flow 协同 + 隧道自愈"
+        self._default_subtitle = "统一双工桌面引擎 v0.5.0 · Gemini 控本机 + 省额委派 + Beta 双脑闭环 + 出图与 Flow 协同"
         self._default_subtitle_color = "#94a3b8"
         self.lbl_sub = ctk.CTkLabel(
             title_txt_box,
@@ -987,6 +988,16 @@ class WinControlDesktopApp:
             self._activity_filter_btns[f_code] = btn_f
 
         ctk.CTkButton(f_hdr, text="清理离线", width=68, height=24, fg_color="#334155", font=ctk.CTkFont(size=11), command=self._clear_offline_clients).pack(side="right", padx=(4, 0))
+        self.btn_stop_beta_loop = ctk.CTkButton(
+            f_hdr,
+            text="中止闭环",
+            width=68,
+            height=24,
+            fg_color="#7f1d1d",
+            hover_color="#991b1b",
+            font=ctk.CTkFont(size=11),
+            command=self._stop_active_beta_loop,
+        )
         ctk.CTkButton(f_hdr, text="刷新", width=56, height=24, fg_color="#334155", font=ctk.CTkFont(size=11), command=self._refresh_delegate_async).pack(side="right", padx=4)
 
         # Single-HWND colored read-only text stream (zero child-Canvas scroll ghosting, 60fps smooth)
@@ -1238,6 +1249,68 @@ class WinControlDesktopApp:
         self.ent_media_acc_interval.pack(side="left")
         self.ent_media_acc_interval.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
 
+        beta_card = ctk.CTkFrame(del_box, corner_radius=6, fg_color="#111827", border_width=1, border_color="#1e3a5f")
+        beta_card.grid(row=5, column=0, columnspan=3, padx=8, pady=(0, 8), sticky="ew")
+        beta_top = ctk.CTkFrame(beta_card, fg_color="transparent")
+        beta_top.pack(fill="x", padx=8, pady=(6, 2))
+        self.var_beta_loop = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            beta_top,
+            text="[Beta] 启用双脑闭环协作模式（热生效 · 默认关）",
+            variable=self.var_beta_loop,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_beta_loop_toggled,
+        ).pack(side="left", padx=(0, 8))
+        self.btn_install_beta_skill = ctk.CTkButton(
+            beta_top,
+            text="安装/更新 Beta 技能",
+            width=126,
+            height=24,
+            fg_color="#0369a1",
+            hover_color="#0284c7",
+            font=ctk.CTkFont(size=11),
+            command=self._install_beta_loop_skills,
+        )
+        self.btn_install_beta_skill.pack(side="right", padx=(4, 0))
+        ctk.CTkButton(
+            beta_top,
+            text="卸载 Beta 技能",
+            width=96,
+            height=24,
+            fg_color="#334155",
+            hover_color="#475569",
+            font=ctk.CTkFont(size=11),
+            command=self._uninstall_beta_loop_skills,
+        ).pack(side="right", padx=4)
+
+        beta_opts = ctk.CTkFrame(beta_card, fg_color="transparent")
+        beta_opts.pack(fill="x", padx=8, pady=(2, 2))
+        ctk.CTkLabel(beta_opts, text="最大闭环轮数(1-8):", font=ctk.CTkFont(size=11)).pack(side="left", padx=(0, 4))
+        self.ent_beta_max_rounds = ctk.CTkEntry(beta_opts, width=44)
+        self.ent_beta_max_rounds.pack(side="left", padx=(0, 10))
+        self.ent_beta_max_rounds.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+        ctk.CTkLabel(beta_opts, text="补证据轮数(0-4):", font=ctk.CTkFont(size=11)).pack(side="left", padx=(0, 4))
+        self.ent_beta_max_ev = ctk.CTkEntry(beta_opts, width=44)
+        self.ent_beta_max_ev.pack(side="left", padx=(0, 12))
+        self.ent_beta_max_ev.bind("<KeyRelease>", lambda _: self._mark_dirty(restart=False))
+        self.var_beta_req_verify = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            beta_opts,
+            text="有验收命令时必须测试通过(exit 0)才提前结束",
+            variable=self.var_beta_req_verify,
+            font=ctk.CTkFont(size=11),
+            command=lambda: self._mark_dirty(restart=False),
+        ).pack(side="left")
+
+        ctk.CTkLabel(
+            beta_card,
+            text="当前锁定「Web 只读参谋 + 本地唯一写者」（防双端同时改坏代码，且无需刷新 Gemini Developer Mode 工具列表）。开启并点「安装/更新 Beta 技能」后，在 Antigravity / Claude / TRAE / WorkBuddy 用 /wincontrol-loop，在 Codex 用 $wincontrol-loop 发起；随时可关闭开关秒停。",
+            font=ctk.CTkFont(size=11),
+            text_color="#94a3b8",
+            wraplength=560,
+            justify="left",
+        ).pack(anchor="w", padx=10, pady=(2, 6))
+
         # Quick Data & Maintenance Shortcuts (v0.3.5 ~ v0.3.8)
         ctk.CTkLabel(scroll, text="数据与维护快捷入口").grid(row=9, column=0, padx=10, pady=6, sticky="w")
         maint_bar = ctk.CTkFrame(scroll, fg_color="transparent")
@@ -1434,6 +1507,18 @@ class WinControlDesktopApp:
         self.ent_media_stagger.insert(0, str(int(dcfg.get("media_min_global_stagger_sec", 12) or 12)))
         self.ent_media_acc_interval.delete(0, "end")
         self.ent_media_acc_interval.insert(0, str(int(dcfg.get("media_min_account_interval_sec", 25) or 25)))
+        beta_on = bool(dcfg.get("beta_loop_enabled", False))
+        self.var_beta_loop.set(beta_on)
+        self.ent_beta_max_rounds.delete(0, "end")
+        self.ent_beta_max_rounds.insert(0, str(int(dcfg.get("beta_loop_max_rounds", 3) or 3)))
+        self.ent_beta_max_ev.delete(0, "end")
+        ev_raw = dcfg.get("beta_loop_max_evidence_rounds")
+        self.ent_beta_max_ev.insert(0, str(2 if ev_raw is None else int(ev_raw)))
+        self.var_beta_req_verify.set(bool(dcfg.get("beta_loop_require_verify_exit_0", True)))
+        try:
+            self.btn_install_beta_skill.configure(state="normal" if beta_on else "disabled")
+        except Exception:
+            pass
 
         self.var_approval.set(bool(cfg.get("interactive_approval", True)))
         prof = _get_profile(cfg)
@@ -1509,6 +1594,17 @@ class WinControlDesktopApp:
             dcfg["media_min_account_interval_sec"] = max(0, min(int(self.ent_media_acc_interval.get().strip()), 300))
         except ValueError:
             pass
+        dcfg["beta_loop_enabled"] = bool(self.var_beta_loop.get())
+        dcfg["beta_loop_role_mode"] = "web_readonly"
+        dcfg["beta_loop_require_verify_exit_0"] = bool(self.var_beta_req_verify.get())
+        try:
+            dcfg["beta_loop_max_rounds"] = max(1, min(int(self.ent_beta_max_rounds.get().strip()), 8))
+        except ValueError:
+            pass
+        try:
+            dcfg["beta_loop_max_evidence_rounds"] = max(0, min(int(self.ent_beta_max_ev.get().strip()), 4))
+        except ValueError:
+            pass
 
         _write_cfg(cfg)
         self._load_cfg_to_ui()
@@ -1522,6 +1618,58 @@ class WinControlDesktopApp:
         cfg["interactive_approval"] = val
         _write_cfg(cfg)
         self.lbl_sub.configure(text=f"提权弹窗审批已{'开启' if val else '关闭'}（热生效）")
+
+    def _on_beta_loop_toggled(self) -> None:
+        val = bool(self.var_beta_loop.get())
+        try:
+            self.btn_install_beta_skill.configure(state="normal" if val else "disabled")
+        except Exception:
+            pass
+        self._mark_dirty(restart=False)
+
+    def _install_beta_loop_skills(self) -> None:
+        cli_bat = (BASE_DIR / "wincontrol.bat").resolve()
+        installed: list[str] = []
+        for ag in ("antigravity", "codex", "claude", "trae", "workbuddy"):
+            if delegate_cli.is_global_skill_installed(ag):
+                res = delegate_cli.install_beta_loop_skill(ag, cli_bat, scope="global")
+                if res.get("ok"):
+                    installed.append(ag)
+        if installed:
+            self._set_subtitle_flash(f"已安装 Beta 闭环技能：{', '.join(installed)}（新对话用 /wincontrol-loop 或 $wincontrol-loop）", "#38bdf8")
+        else:
+            self._set_subtitle_flash("未检测到已开启全局接入的宿主；请先在「账号与接入」开启至少一个客户端全局开关。", "#fbbf24")
+
+    def _uninstall_beta_loop_skills(self) -> None:
+        removed: list[str] = []
+        for ag in ("antigravity", "codex", "claude", "trae", "workbuddy"):
+            res = delegate_cli.uninstall_beta_loop_skill(ag, scope="global")
+            if res.get("removed"):
+                removed.append(ag)
+        msg = f"已卸载 Beta 闭环技能：{', '.join(removed)}" if removed else "未发现已安装的 Beta 闭环技能。"
+        self._set_subtitle_flash(msg, "#94a3b8")
+
+    def _active_beta_loop_id(self) -> str:
+        lps = (self._loops_snap.get("loops") or []) if isinstance(self._loops_snap, dict) else []
+        for lp in lps:
+            if isinstance(lp, dict) and str(lp.get("status") or "") in ("active", "waiting_web", "waiting_local", "halted_needs_human"):
+                return str(lp.get("loop_id") or "")
+        return ""
+
+    def _stop_active_beta_loop(self) -> None:
+        lid = self._active_beta_loop_id()
+        if not lid:
+            self._set_subtitle_flash("当前没有运行中的 Beta 闭环任务。", "#94a3b8")
+            return
+        def _bg() -> None:
+            gw = delegate_cli.GatewayClient(_read_cfg())
+            ok_s, _ = gw.loop_stop(lid, reason="stopped_from_tray")
+            self.root.after(0, lambda: self._set_subtitle_flash(
+                f"已中止 Beta 闭环 {lid}" if ok_s else f"中止 Beta 闭环失败：{lid}",
+                "#fbbf24" if ok_s else "#f87171",
+            ))
+            self._refresh_delegate_async()
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _on_profile_selected(self, label: str) -> None:
         code = next((k for k, v in PROFILES.items() if v == label), "L1")
@@ -2906,7 +3054,19 @@ class WinControlDesktopApp:
     def _render_activity_stream(
         self, cfg: dict[str, Any], clients_snap: dict[str, Any], d_snap: dict[str, Any]
     ) -> None:
-        feed = ui_state.build_unified_activity_feed(cfg, clients_snap, d_snap, filter_kind=self._activity_filter, limit=30)
+        feed = ui_state.build_unified_activity_feed(
+            cfg, clients_snap, d_snap, loops_snap=self._loops_snap, filter_kind=self._activity_filter, limit=30
+        )
+        try:
+            active_lid = self._active_beta_loop_id()
+            if active_lid:
+                if not self.btn_stop_beta_loop.winfo_ismapped():
+                    self.btn_stop_beta_loop.pack(side="right", padx=(0, 4))
+            else:
+                if self.btn_stop_beta_loop.winfo_ismapped():
+                    self.btn_stop_beta_loop.pack_forget()
+        except Exception:
+            pass
         act_sig = json.dumps(
             [(self._activity_filter, it.get("kind"), it.get("badge"), it.get("source"), it.get("status"), it.get("title"), it.get("detail"), int(it.get("ts", 0))) for it in feed],
             sort_keys=True,
@@ -3626,6 +3786,9 @@ class WinControlDesktopApp:
                 ok_d, d_res = gw.list_tasks()
                 if ok_d and isinstance(d_res, dict):
                     self._delegate_snap = d_res
+                ok_l, l_res = gw.loop_list(limit=20)
+                if ok_l and isinstance(l_res, dict):
+                    self._loops_snap = l_res
             except Exception as exc:
                 _log_warn("refresh_delegate_snap", exc)
         # Probe account CDP reachability on background thread (throttled when accounts tab is hidden)

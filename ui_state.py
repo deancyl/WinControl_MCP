@@ -362,6 +362,7 @@ def build_unified_activity_feed(
     clients_snap: dict[str, Any] | None,
     delegate_snap: dict[str, Any] | None,
     *,
+    loops_snap: dict[str, Any] | None = None,
     filter_kind: str = "all",
     limit: int = 30,
 ) -> list[dict[str, Any]]:
@@ -436,6 +437,11 @@ def build_unified_activity_feed(
 
     # 2. Reverse delegation tasks
     if filter_kind in ("all", "delegate"):
+        loop_map: dict[str, dict[str, Any]] = {}
+        if isinstance(loops_snap, dict):
+            for lp in (loops_snap.get("loops") or []):
+                if isinstance(lp, dict) and lp.get("loop_id"):
+                    loop_map[str(lp["loop_id"])] = lp
         d_snap = delegate_snap if isinstance(delegate_snap, dict) else {}
         for t in (d_snap.get("tasks") or [])[:25]:
             if not isinstance(t, dict):
@@ -445,10 +451,16 @@ def build_unified_activity_feed(
             st_cn = DELEGATE_STATUS_ZH.get(st_raw, st_raw)
             host = str(t.get("host_agent", "cli") or "cli")
             tid = str(t.get("task_id", "") or "")
+            lid = str(t.get("loop_id", "") or "").strip()
             downgraded = bool(t.get("downgraded", False))
             dg_reason = str(t.get("downgrade_reason", "") or "")
             exec_mode = str(t.get("execution_mode", "") or "")
-            if downgraded:
+            if lid:
+                lp_info = loop_map.get(lid) or {}
+                r_lbl = str(lp_info.get("round_label") or "").strip()
+                lp_tag = f"Beta 闭环 · R{r_lbl}" if r_lbl else "Beta 闭环"
+                mode_tag = f"反向 · 🔁 {lp_tag}"
+            elif downgraded:
                 mode_tag = f"反向 · 📦 简化模式({REASON_SHORT_ZH.get(dg_reason, dg_reason)})"
             elif exec_mode == "image_gen":
                 imgs_n = len(t.get("images") or []) if isinstance(t.get("images"), list) else 0
@@ -495,8 +507,36 @@ def build_unified_activity_feed(
                 "title": prompt[:110] + ("..." if len(prompt) > 110 else ""),
                 "detail": detail,
                 "downgraded": downgraded,
+                "loop_id": lid,
                 "ok": st_raw not in ("failed", "cancelled", "rate_limited"),
             })
+
+        if isinstance(loops_snap, dict):
+            seen_lids = {str(it.get("loop_id") or "") for it in items if it.get("loop_id")}
+            for lp in (loops_snap.get("loops") or [])[:10]:
+                if not isinstance(lp, dict):
+                    continue
+                lid_l = str(lp.get("loop_id") or "")
+                if not lid_l or lid_l in seen_lids:
+                    continue
+                st_l = str(lp.get("status") or "active")
+                if st_l not in ("active", "waiting_web", "waiting_local", "halted_needs_human"):
+                    continue
+                r_lbl = str(lp.get("round_label") or "0/3")
+                items.append({
+                    "kind": "delegate",
+                    "ts": float(lp.get("updated_at") or lp.get("created_at") or now),
+                    "source": str(lp.get("host_agent") or "cli"),
+                    "task_id": str(lp.get("last_task_id") or ""),
+                    "loop_id": lid_l,
+                    "status": "running" if st_l in ("active", "waiting_web", "waiting_local") else "awaiting_human",
+                    "status_cn": str(lp.get("status_zh") or st_l),
+                    "badge": f"反向 · 🔁 Beta 闭环 · R{r_lbl}",
+                    "title": str(lp.get("goal") or "")[:110],
+                    "detail": str(lp.get("stop_reason") or f"下一步：{lp.get('next_action', '')}")[:140],
+                    "downgraded": False,
+                    "ok": True,
+                })
 
     items.sort(key=lambda x: (0 if x["status"] in ("running", "queued", "dispatched", "awaiting_human") else 1, -float(x.get("ts", 0.0))))
     return items[:limit]

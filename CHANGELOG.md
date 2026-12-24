@@ -4,6 +4,39 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.5.0] - 2026-12-24
+
+### [Beta] 双脑闭环协作模式：本地 Agent 与 Gemini Web 多轮协作、可存续续跑与只读保护 (`loop_bus.py`, `task_bus.py`, `server.py`, `delegate_cli.py`, `ui_state.py`, `tray_app.py`, `config.example.json`)
+- **现在可以让本地 AI 和 Gemini 网页端像“师徒配合”一样多轮闭环干活，达标就提前交卷（大白话）**：
+  - 以前每次委派都是“问一次答一次”，遇到复杂 Bug 或需要反复推敲验证的任务得靠你手动来回传话。这次新增了一个 **默认关闭的 `[Beta]` 实验开关**：打开后，本地 AI（如 Antigravity / Codex / Claude / TRAE / WorkBuddy）可以把同一个问题交给 Gemini 网页端反复分析、自己在本地改代码并真跑测试，**测试通过且没剩严重问题时哪怕只跑了 1~2 轮也会自动提前结束**；如果连续两轮报同一个错或者来回绕圈，系统会自动刹车停机并告诉你已排除了哪些方向，避免白烧额度。
+  - **不怕中途断掉或上下文太长**：每一步进度都会自动写进本地档案，哪怕聊天窗口压缩了（`/compact`）、换了个新窗口、或者网络超时网页其实已经答完，都可以直接从断点接着跑，不从头再来。
+  - **不改你原本的使用习惯，也不用刷新 Gemini 网页端**：原本的 `/wincontrol`、`/wincontrol-resume`、出图模式和 Gemini Developer Mode 工具列表**一个字都没动**；关掉开关立刻秒停（无需重启客户端）。
+- **技术细节（架构选型、状态机与安全门卫）**：
+  - **Host-Driven Ping-Pong 架构**：鉴于现有本地宿主（Antigravity `ConversationService` 等）与 Tunnel MCP 均为 Request-Response，闭环由本地宿主通过 `wincontrol loop` 编排；第 1 轮走 `delegate`，第 2 轮起强制走 `resume` 锁定同一 `account_id` 与 `conversation_url`（若会话 ID 不匹配立即置为 `halted_session_lost`，绝不静默新开对话）。
+  - **`loop_bus.py`（新增）**：纯标准库 + `fs_atomic` + `redaction` 持久化状态机（`.runtime/loops.json`，上限保留 50 条终态档案），内置：
+    - 硬上限控制：默认 `max_rounds = 3`（可配 `1~8`）+ `max_evidence_rounds = 2`（可配 `0~4`），总交互封顶 `max_rounds + max_evidence_rounds`；`need_evidence` 补证据轮不消耗开发轮；
+    - 客观退出门禁（Exit Gate）：配置 `verify_cmd` 且 `require_verify_exit_0=true` 时，必须本地实测 `verify_exit_code == 0` 才能标记 `converged`（`verification_mode="verified_exit_0"`），杜绝 AI 口头虚报完成；无 `verify_cmd` 时须双方共识收敛并标注 `"consensus_only"`；
+    - 双因子防停滞熔断：规范化错误签名（剥离时间戳 / UUID / 十六进制地址 / PID / 行号）连续 2 轮相同且失败数未下降，或 `k-2` 轮错误签名与改动指纹重复，强制 `halted_stagnant`；
+    - `parse_web_loop_envelope()`：解析末尾 ```` ```wincontrol-loop ```` JSON 块，缺失或损坏时安全回退 `continue`（绝不误判收敛）；
+    - `build_compact_loop_view()`：严格裁剪单次返回 `<= 4 KB`，保护宿主上下文。
+  - **`task_bus.py` & `server.py`（修复 `web_readonly` 写围栏盲区，零新增 Web MCP 工具）**：
+    - `task_bus.py` 为 `create_task` 增加可选 `loop_id`、`loop_readonly`，并新增 `get_active_readonly_loop_roots()`；
+    - `server.py` 新增热读开关 `_is_beta_loop_enabled()`（默认 `False`，未开启时 `/_internal/loop/create` 与 `resume` 返回 `403 beta_loop_disabled`）、8 个仅本机回环 Bearer 鉴权的 `/_internal/loop/*` 接口（`list`/`get`/`create`/`update`/`sync`/`record`/`resume`/`stop`），以及仅作用于活跃 `loop_readonly` 回合 `cwd` 的 `_check_readonly_loop_guard()`——补齐原先 `_check_task_write_fences` 仅拦 `win_edit`/`win_write` 的盲区，同步拦截 `win_fs`、`win_git` 写操作、`win_run_python` 与 `win_exec`（放行全部只读工具，不影响其他目录，回合结束自动解封）。
+  - **`delegate_cli.py`（统一 CLI 与独立 Beta 技能）**：
+    - 新增 `wincontrol loop {start,step,sync,record,status,resume,stop}`（支持 `harvest -> sync` 零额度补录与 `halted_needs_human -> resume` 续跑）；
+    - `ping --format json` 的 `capabilities` 新增 `beta_loop_enabled`、`beta_loop_max_rounds`、`beta_loop_role_mode: "web_readonly"`、`beta_loop_command: "wincontrol loop"`；
+    - 新增独立 `wincontrol-loop` 技能模板与 `loop_trigger_syntax_for_agent()`（Codex `$wincontrol-loop`，其余四端 `/wincontrol-loop`）；`install-rule` / `uninstall-rule` 新增 `--beta-loop` 仅操作 `wincontrol-loop/` 目录，保持既有 `SKILL_VERSION = "0.4.10"` 不变。
+  - **`tray_app.py` / `ui_state.py` / `config.example.json`**：
+    - `config.example.json` 增加默认关闭的 `delegate.beta_loop_*` 配置项；
+    - 控制台「系统设置 → 省额委派」新增 `[Beta] 双脑闭环协作模式（热生效 · 默认关）` 卡片（总开关、轮数、补证据轮数、测试通过门禁、一键「安装/更新 Beta 技能」与「卸载 Beta 技能」）；
+    - 实时活动流支持 `[Beta 闭环 · R2/3]` 徽章与条件显示的「中止闭环」按钮。
+- **验证与说明**：
+  - 新增 `test_v050_beta_loop.py`（5 组测试：提前收敛/Exit Gate、双因子与 `k-2` 熔断、会话锁与异常 JSON 回退、`403` 硬开关与 6 类写工具 `web_readonly` 拦截、五端触发语法隔离与 UI 徽章，并做好 `_PROFILE_CACHE` 还原防止跨测试污染）；
+  - 全量 **`22 / 22` 离线回归测试套件全部通过**（`py_compile` 全过）；组合连跑 `test_v050_beta_loop` + `test_v0410_refactor_p2` 实测 `10/10 OK`。
+  - *注：本次 `SKILL_VERSION` 保持 `0.4.10`，原有全局 `wincontrol` / `wincontrol-resume` 无需重装；Beta 技能需用户在开启 Beta 开关后按需点击安装。发布时本机 Chrome CDP `:9223` 离线，真机端到端 3 轮闭环演练待浏览器登录后补验；另有顶栏 `MCP (8767)` 与 `隧道` 间距微调留待下版小修。*
+
+---
+
 ## [v0.4.10] - 2026-12-24
 
 ### 巨型函数模块拆分、静默异常收敛与 Web Skills 智能轮询试点 (`server.py`, `tray_app.py`, `delegate_cli.py`, `cdp_driver.py`, `gemini_skills.py`, `bundle_fallback.py`, `task_bus.py`, `desktop_remote.py`, `media_store.py`)

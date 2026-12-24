@@ -8,8 +8,10 @@ Mode 2B: Explicit Bundle Fallback with mandatory downgrade disclosure).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import difflib
+import io
 import json
 import os
 import re
@@ -26,10 +28,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.4.10"
+APP_VERSION = "0.5.0"
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
 SKILL_VERSION = "0.4.10"
+BETA_LOOP_SKILL_NAME = "wincontrol-loop"
+BETA_LOOP_SKILL_VERSION = "0.5.0"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 DEFAULT_MODEL_CANDIDATES: list[str] = ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"]
 
@@ -490,6 +494,32 @@ class GatewayClient:
             {"account_id": account_id, "visible": bool(visible), "open_url": str(open_url or "")},
             timeout=20.0,
         )
+
+    def loop_list(self, *, limit: int = 20) -> tuple[bool, Any]:
+        return self._req("GET", f"/_internal/loop/list?limit={int(limit)}", timeout=6.0)
+
+    def loop_get(self, loop_id: str, *, cwd: str = "") -> tuple[bool, Any]:
+        q_id = urllib.parse.quote(str(loop_id or ""))
+        q_cwd = urllib.parse.quote(str(cwd or ""))
+        return self._req("GET", f"/_internal/loop/get?id={q_id}&cwd={q_cwd}", timeout=6.0)
+
+    def loop_create(self, payload: dict[str, Any]) -> tuple[bool, Any]:
+        return self._req("POST", "/_internal/loop/create", payload, timeout=8.0)
+
+    def loop_update(self, payload: dict[str, Any]) -> tuple[bool, Any]:
+        return self._req("POST", "/_internal/loop/update", payload, timeout=8.0)
+
+    def loop_sync(self, loop_id: str, *, task_id: str = "") -> tuple[bool, Any]:
+        return self._req("POST", "/_internal/loop/sync", {"loop_id": loop_id, "task_id": task_id}, timeout=8.0)
+
+    def loop_record(self, payload: dict[str, Any]) -> tuple[bool, Any]:
+        return self._req("POST", "/_internal/loop/record", payload, timeout=8.0)
+
+    def loop_resume(self, loop_id: str) -> tuple[bool, Any]:
+        return self._req("POST", "/_internal/loop/resume", {"loop_id": loop_id}, timeout=8.0)
+
+    def loop_stop(self, loop_id: str, *, reason: str = "user_stopped") -> tuple[bool, Any]:
+        return self._req("POST", "/_internal/loop/stop", {"loop_id": loop_id, "reason": reason}, timeout=8.0)
 
 
 def _ensure_account_chrome(
@@ -1724,6 +1754,8 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         "style": str(getattr(args, "style", "") or "").strip(),
         "no_text": bool(getattr(args, "no_text", False)),
         "no_manifest": bool(getattr(args, "no_manifest", False)),
+        "loop_id": str(getattr(args, "loop_id", "") or "").strip(),
+        "loop_readonly": bool(getattr(args, "loop_readonly", False)),
         "worker_pid": os.getpid(),
     })
     if not ok_c or not isinstance(c_res, dict) or not c_res.get("task"):
@@ -2312,6 +2344,13 @@ def resume_trigger_syntax_for_agent(agent: str) -> str:
     return f"/{RESUME_SKILL_NAME}"
 
 
+def loop_trigger_syntax_for_agent(agent: str) -> str:
+    ag = (agent or "").strip().lower()
+    if ag == "codex":
+        return f"${BETA_LOOP_SKILL_NAME}"
+    return f"/{BETA_LOOP_SKILL_NAME}"
+
+
 def detect_host_installed(agent: str) -> bool:
     ag = (agent or "").strip().lower()
     home = Path.home()
@@ -2456,6 +2495,10 @@ def cmd_ping(args: argparse.Namespace) -> int:
                 "caption_video(action=\"burn\")",
                 "export_project",
             ],
+            "beta_loop_enabled": bool(dcfg.get("beta_loop_enabled", False)),
+            "beta_loop_max_rounds": max(1, min(int(dcfg.get("beta_loop_max_rounds", 3) or 3), 8)),
+            "beta_loop_role_mode": "web_readonly",
+            "beta_loop_command": "wincontrol loop",
         },
         "verified_at": verify_rec["last_verified_at"] if verify_rec else 0.0,
         "note": (
@@ -2487,6 +2530,91 @@ def _render_codex_resume_openai_yaml() -> str:
         f'  default_prompt: "使用 ${RESUME_SKILL_NAME} 零额度拾取最近一次 WinControl 委派结果。"\n'
         "policy:\n"
         "  allow_implicit_invocation: true\n"
+    )
+
+
+def _render_codex_beta_loop_openai_yaml() -> str:
+    return (
+        "interface:\n"
+        '  display_name: "WinControl [Beta] 双脑闭环"\n'
+        '  short_description: "本地唯一写者 + Gemini Web 只读参谋多轮闭环（达标提前退出/熔断）"\n'
+        f'  default_prompt: "使用 ${BETA_LOOP_SKILL_NAME} 检查 Beta 闭环开关状态并汇报当前可续跑进度。"\n'
+        "policy:\n"
+        "  allow_implicit_invocation: true\n"
+    )
+
+
+def _render_beta_loop_skill(agent: str, cli_bat: Path) -> str:
+    ag = (agent or "antigravity").strip().lower()
+    cli_str = str(cli_bat)
+    ltrig = loop_trigger_syntax_for_agent(ag)
+    wb_frontmatter = (
+        'display_name: "WinControl [Beta] 双脑闭环协作"\n'
+        'display_name_en: "WinControl Beta Dual-Brain Loop"\n'
+        'description_zh: "本地 Agent 与 Gemini Web（只读参谋）围绕同一目标多轮闭环协作，支持断点续跑、提前收敛与防打转熔断。"\n'
+        'description_en: "Host-driven multi-round closed-loop collaboration with Gemini Web (read-only advisor), with persistence, early exit, and stagnation breakers."\n'
+        if ag == "workbuddy"
+        else ""
+    )
+    trae_cmd_tip = (
+        "\n- **TRAE 终端提示**：cmd/bash 终端去掉前导 `& ` 直接执行 `\"<cli_path>\" ...`，不要拼接 `;` / `&&`。\n"
+        if ag == "trae"
+        else ""
+    )
+    return (
+        "---\n"
+        f"name: {BETA_LOOP_SKILL_NAME}\n"
+        f"{wb_frontmatter}"
+        "description: >-\n"
+        f"  {ltrig} / [Beta] WinControl 双脑闭环协作：当用户输入 {ltrig}、要求“开个双脑闭环 / 和 Gemini 网页端多轮闭环开发或审查 / 跑通测试就停 / 续跑上次闭环”时激活。\n"
+        "  默认 Web 只读参谋 + 本地唯一写者，支持最大轮数硬控、达标提前收敛与可存续断点续跑。\n"
+        "metadata:\n"
+        f'  version: "{BETA_LOOP_SKILL_VERSION}"\n'
+        f'  managed-by: "{SKILL_MANAGED_BY}"\n'
+        f'  host-agent: "{ag}"\n'
+        '  channel: "beta"\n'
+        "---\n"
+        f"# WinControl v{BETA_LOOP_SKILL_VERSION} [Beta] 双脑闭环协作技能 ({ag})\n\n"
+        "## 1. 先检查总开关（免重启秒停）\n"
+        "执行只读自检，确认 `capabilities.beta_loop_enabled` 为 `true`：\n"
+        "```powershell\n"
+        f'& "{cli_str}" ping --host-agent {ag} --format json\n'
+        "```\n"
+        "- 若返回 `beta_loop_enabled: false` 或 HTTP `403 beta_loop_disabled`，**立刻停止**并提示用户在 WinControl 控制台「系统设置 → 省额委派 → [Beta] 双脑闭环协作模式」开启开关，严禁重试或绕过。\n\n"
+        "## 2. 发起 / 续跑 / 中止\n"
+        "1. **新开闭环**：将目标写入 UTF-8 文件 `goal.md`，然后建档（可选 `--verify` 与 `--max-rounds`）：\n"
+        "```powershell\n"
+        f'& "{cli_str}" loop start --host-agent {ag} --cwd "<工作区>" --goal-file "<goal.md>" --max-rounds 3 --format json\n'
+        "```\n"
+        "2. **下发给 Gemini Web 只读思考**（第 1 轮自动新开，第 2 轮起强制锁定原会话；0-Token-Wait 勿轮询）：\n"
+        "```powershell\n"
+        f'& "{cli_str}" loop step <loop_id|last> --summary "<本轮思考或改动摘要>" --format json\n'
+        "```\n"
+        "3. **本地执行后记录客观结果**（有验收命令必须传真实 `--verify-exit-code`）：\n"
+        "```powershell\n"
+        "# 若 Web 返回 need_evidence（不耗开发轮）：\n"
+        f'& "{cli_str}" loop record <loop_id|last> --kind evidence --summary "<补齐的证据摘要>" --format json\n'
+        "# 若完成本地修改与测试：\n"
+        f'& "{cli_str}" loop record <loop_id|last> --kind round --summary "<本地改动摘要>" --verify-exit-code <code> --failed-checks <n> --error-tail "<失败尾部>" --format json\n'
+        "```\n"
+        "4. **可存续续跑（`/compact` / 新窗口 / 超时 / 人工验证后）**：\n"
+        "```powershell\n"
+        f'& "{cli_str}" loop status last --format json\n'
+        "# 若上次超时且网页已答完：\n"
+        f'& "{cli_str}" harvest <last_task_id> --format json\n'
+        f'& "{cli_str}" loop sync last --format json\n'
+        "# 若上次因人工验证/限流停在 halted_needs_human：\n"
+        f'& "{cli_str}" loop resume last --format json\n'
+        "```\n"
+        "5. **随时中止**：\n"
+        "```powershell\n"
+        f'& "{cli_str}" loop stop last --reason "user_requested" --format json\n'
+        "```\n\n"
+        "## 3. 铁律\n"
+        "- **单写者纪律**：Web 端已由网关硬锁定为 `web_readonly`；所有代码编辑、测试运行一律由你在本地完成。\n"
+        "- **严禁硬撑超轮**：只要状态机返回 `converged` / `halted_stagnant` / `halted_max_rounds` / `halted_session_lost` / `stopped`，立刻停止并向用户汇报每轮证据链、最终结论或已排除假设。\n"
+        "- **零污染既有入口**：普通 `/wincontrol` 保持单次委派，不默认触发闭环。"
+        f"{trae_cmd_tip}"
     )
 
 
@@ -2809,6 +2937,354 @@ def is_global_skill_installed(agent: str) -> bool:
     return False
 
 
+def _companion_beta_loop_skill_path(agent: str, main_rule_path: Path, scope: str = "project") -> Path | None:
+    """Return sibling `wincontrol-loop/SKILL.md` path for skill_dir hosts."""
+    if _rule_kind(agent, scope=scope, path=main_rule_path) != "skill_dir":
+        return None
+    if main_rule_path.name != "SKILL.md" or main_rule_path.parent.name != SKILL_NAME:
+        return None
+    return main_rule_path.parent.parent / BETA_LOOP_SKILL_NAME / "SKILL.md"
+
+
+def install_beta_loop_skill(agent: str, cli_bat: Path, *, scope: str = "global") -> dict[str, Any]:
+    """Install ONLY the standalone `wincontrol-loop` Beta skill (never touches `wincontrol` / `wincontrol-resume`)."""
+    ag = (agent or "antigravity").strip().lower()
+    sc = (scope or "global").strip().lower()
+    if sc != "global":
+        return {"ok": False, "agent": ag, "error": "Beta 闭环技能当前仅支持 --scope global 安装。"}
+    gt = global_rule_target(ag)
+    if gt is None:
+        return {"ok": False, "agent": ag, "error": f"Agent '{ag}' 不支持全局技能目录。"}
+    main_out = gt[1].resolve()
+    loop_path = _companion_beta_loop_skill_path(ag, main_out, scope="global")
+    if loop_path is None:
+        return {"ok": False, "agent": ag, "error": f"Agent '{ag}' 尚不支持 skill_dir 独立 Beta 技能安装。"}
+    extra_files: list[str] = []
+    _write_text_atomic_lf(loop_path, _render_beta_loop_skill(ag, cli_bat))
+    if ag == "codex":
+        yaml_p = loop_path.parent / "agents" / "openai.yaml"
+        _write_text_atomic_lf(yaml_p, _render_codex_beta_loop_openai_yaml())
+        extra_files.append(str(yaml_p))
+    trig = loop_trigger_syntax_for_agent(ag)
+    return {
+        "ok": True,
+        "agent": ag,
+        "scope": "global",
+        "beta_loop": True,
+        "skill_version": BETA_LOOP_SKILL_VERSION,
+        "rule_path": str(loop_path),
+        "extra_files": extra_files,
+        "trigger_syntax": trig,
+        "note": f"已独立安装 Beta 闭环技能，新对话输入「{trig} <目标>」即可触发（不影响原有 wincontrol 技能）。",
+    }
+
+
+def uninstall_beta_loop_skill(agent: str, *, scope: str = "global") -> dict[str, Any]:
+    """Remove ONLY the standalone `wincontrol-loop` Beta skill directory."""
+    ag = (agent or "antigravity").strip().lower()
+    gt = global_rule_target(ag)
+    if gt is None:
+        return {"ok": True, "agent": ag, "beta_loop": True, "removed": False}
+    loop_path = _companion_beta_loop_skill_path(ag, gt[1].resolve(), scope="global")
+    if loop_path is None:
+        return {"ok": True, "agent": ag, "beta_loop": True, "removed": False}
+    removed = False
+    if loop_path.parent.is_dir() and loop_path.parent.name == BETA_LOOP_SKILL_NAME:
+        shutil.rmtree(loop_path.parent, ignore_errors=True)
+        removed = True
+    return {"ok": True, "agent": ag, "beta_loop": True, "removed": removed, "rule_path": str(loop_path)}
+
+
+def _probe_baseline_git(cwd: Path) -> dict[str, Any]:
+    info: dict[str, Any] = {"is_repo": False, "head": "", "dirty_files": []}
+    if not cwd.is_dir():
+        return info
+    try:
+        r_head = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=4,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if r_head.returncode != 0:
+            return info
+        info["is_repo"] = True
+        info["head"] = r_head.stdout.strip()
+        r_st = subprocess.run(
+            ["git", "status", "--short"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=4,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if r_st.returncode == 0:
+            dirty = [ln.strip() for ln in r_st.stdout.splitlines() if ln.strip()][:20]
+            info["dirty_files"] = dirty
+    except Exception:
+        pass
+    return info
+
+
+def _build_loop_web_prompt(lp: dict[str, Any], summary: str, evidence_text: str = "") -> str:
+    r_idx = int(lp.get("round_index", 0) or 0) + 1
+    r_max = int(lp.get("max_rounds", 3) or 3)
+    e_idx = int(lp.get("evidence_index", 0) or 0)
+    e_max = int(lp.get("max_evidence_rounds", 2) or 2)
+    verify_cmd = str(lp.get("verify_cmd", "") or "").strip()
+    parts = [
+        f"[WinControl Beta 双脑闭环 · 第 {r_idx}/{r_max} 轮 | 补证据 {e_idx}/{e_max} | 角色：只读参谋 web_readonly]",
+        f"工作区：{lp.get('cwd', '')}",
+        f"总目标：{lp.get('goal', '')}",
+    ]
+    if verify_cmd:
+        parts.append(f"验收命令（由本地 Agent 实际执行）：`{verify_cmd}`")
+    if summary:
+        parts.append(f"本地本轮进展/思考：\n{summary.strip()[:2500]}")
+    if evidence_text:
+        parts.append(f"补充客观证据：\n{evidence_text.strip()[:3500]}")
+    parts.append(
+        "硬约束：\n"
+        "1. 你当前处于 `web_readonly` 只读参谋模式，网关已拦截写盘/删除/执行工具；请仅使用只读工具查看代码与 Git 状态，给出精确分析与修改建议。\n"
+        "2. 请勿盲目宣称已修复；如果缺少关键文件或运行输出，请把 verdict 设为 `need_evidence` 并列出 `need_files`。\n"
+        "3. 回复末尾**必须**附上如下 JSON 代码块：\n"
+        "```wincontrol-loop\n"
+        '{"verdict":"continue|converged|need_evidence|blocked","has_p0":false,"summary":"一句话结论","next_actions":["下一步建议1"],"need_files":[]}\n'
+        "```"
+    )
+    return "\n\n".join(parts)
+
+
+def cmd_loop(args: argparse.Namespace) -> int:
+    """Beta host-driven dual-brain closed-loop orchestrator (`wincontrol loop ...`)."""
+    import loop_bus
+
+    sub_cmd = str(getattr(args, "loop_cmd", "") or "").strip().lower()
+    fmt = getattr(args, "format", "json") or "json"
+    cfg = load_config()
+    gw = GatewayClient(cfg)
+
+    if sub_cmd == "status":
+        target_id = str(getattr(args, "loop_id", "") or "").strip()
+        cwd_hint = str(getattr(args, "cwd", "") or os.getcwd())
+        if not target_id:
+            ok, res = gw.loop_list(limit=int(getattr(args, "limit", 15) or 15))
+            if not ok:
+                _print_result({"ok": False, "error": res.get("error", str(res)) if isinstance(res, dict) else str(res)}, fmt)
+                return 1
+            _print_result(res, fmt)
+            return 0
+        ok, res = gw.loop_get(target_id, cwd=cwd_hint if target_id.lower() == "last" else "")
+        if not ok or not isinstance(res, dict):
+            _print_result({"ok": False, "error": res.get("error", str(res)) if isinstance(res, dict) else str(res)}, fmt)
+            return 1
+        view = res.get("view") or loop_bus.build_compact_loop_view(res.get("loop") or {})
+        _print_result(view, fmt)
+        return 0
+
+    if sub_cmd == "start":
+        goal = str(getattr(args, "goal", "") or "").strip()
+        if getattr(args, "goal_file", ""):
+            goal = Path(args.goal_file).read_text(encoding="utf-8").strip()
+        if not goal:
+            _print_result({"ok": False, "error": "必须提供 --goal 或 --goal-file", "exit_code": 2}, fmt)
+            return 2
+        target_cwd = Path(getattr(args, "cwd", "") or os.getcwd()).resolve()
+        baseline_git = _probe_baseline_git(target_cwd)
+        model_cands = [x.strip() for x in str(getattr(args, "model", "") or "").split(",") if x.strip()]
+        payload: dict[str, Any] = {
+            "goal": goal,
+            "cwd": str(target_cwd),
+            "host_agent": str(getattr(args, "host_agent", "cli") or "cli"),
+            "verify_cmd": str(getattr(args, "verify", "") or ""),
+            "auto_accept_on_pass": bool(getattr(args, "auto_accept_on_pass", False)),
+            "account_id": str(getattr(args, "account", "auto") or "auto"),
+            "model_candidates": model_cands,
+            "baseline_git": baseline_git,
+        }
+        if getattr(args, "max_rounds", None) is not None:
+            payload["max_rounds"] = int(args.max_rounds)
+        if getattr(args, "max_evidence_rounds", None) is not None:
+            payload["max_evidence_rounds"] = int(args.max_evidence_rounds)
+        ok, res = gw.loop_create(payload)
+        if not ok or not isinstance(res, dict):
+            err_code = str(res.get("error", "") or "") if isinstance(res, dict) else ""
+            err_msg = str(res.get("message") or err_code or res) if isinstance(res, dict) else str(res)
+            _print_result({"ok": False, "error_code": err_code, "error": err_msg, "exit_code": 2}, fmt)
+            return 2
+        view = res.get("view") or loop_bus.build_compact_loop_view(res.get("loop") or {})
+        _print_result(view, fmt)
+        return 0
+
+    target_id = str(getattr(args, "loop_id", "") or "last").strip()
+    cwd_hint = str(getattr(args, "cwd", "") or os.getcwd())
+    ok_g, res_g = gw.loop_get(target_id, cwd=cwd_hint if target_id.lower() == "last" else "")
+    if not ok_g or not isinstance(res_g, dict) or not isinstance(res_g.get("loop"), dict):
+        _print_result({"ok": False, "error": "未找到对应的 Beta 闭环档案", "exit_code": 1}, fmt)
+        return 1
+    lp = res_g["loop"]
+    lid = str(lp.get("loop_id", ""))
+
+    if sub_cmd == "stop":
+        ok, res = gw.loop_stop(lid, reason=str(getattr(args, "reason", "user_stopped") or "user_stopped"))
+        if not ok or not isinstance(res, dict):
+            _print_result({"ok": False, "error": str(res)}, fmt)
+            return 1
+        _print_result(res.get("view") or loop_bus.build_compact_loop_view(res.get("loop") or {}), fmt)
+        return 0
+
+    if sub_cmd == "resume":
+        ok, res = gw.loop_resume(lid)
+        if not ok or not isinstance(res, dict):
+            _print_result({"ok": False, "error": res.get("error", str(res)) if isinstance(res, dict) else str(res)}, fmt)
+            return 1
+        _print_result(res.get("view") or loop_bus.build_compact_loop_view(res.get("loop") or {}), fmt)
+        return 0
+
+    if sub_cmd == "sync":
+        tid = str(getattr(args, "task_id", "") or lp.get("last_task_id") or "").strip()
+        ok, res = gw.loop_sync(lid, task_id=tid)
+        if not ok or not isinstance(res, dict):
+            _print_result({"ok": False, "error": res.get("error", str(res)) if isinstance(res, dict) else str(res)}, fmt)
+            return 1
+        _print_result(res.get("view") or loop_bus.build_compact_loop_view(res.get("loop") or {}), fmt)
+        return 0
+
+    if sub_cmd == "record":
+        summary = str(getattr(args, "summary", "") or "").strip()
+        if getattr(args, "summary_file", ""):
+            summary = Path(args.summary_file).read_text(encoding="utf-8").strip()
+        err_tail = str(getattr(args, "error_tail", "") or "")
+        if getattr(args, "error_file", ""):
+            err_tail = Path(args.error_file).read_text(encoding="utf-8", errors="replace").strip()
+        ok, res = gw.loop_record({
+            "loop_id": lid,
+            "kind": str(getattr(args, "kind", "round") or "round"),
+            "summary": summary,
+            "files_changed": list(getattr(args, "changed_file", None) or []),
+            "verify_exit_code": getattr(args, "verify_exit_code", None),
+            "failed_checks": getattr(args, "failed_checks", None),
+            "error_tail": err_tail,
+            "local_passed": bool(getattr(args, "local_passed", False)),
+        })
+        if not ok or not isinstance(res, dict):
+            _print_result({"ok": False, "error": res.get("error", str(res)) if isinstance(res, dict) else str(res)}, fmt)
+            return 1
+        _print_result(res.get("view") or loop_bus.build_compact_loop_view(res.get("loop") or {}), fmt)
+        return 0
+
+    if sub_cmd == "step":
+        dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+        if not bool(dcfg.get("enabled", False)):
+            _print_result({"ok": False, "error_code": "delegate_disabled", "error": "省额委派总开关已关闭。", "exit_code": 2}, fmt)
+            return 2
+        if not bool(dcfg.get("beta_loop_enabled", False)):
+            _print_result({"ok": False, "error_code": "beta_loop_disabled", "error": "Beta 双脑闭环开关未开启。", "exit_code": 2}, fmt)
+            return 2
+        st = str(lp.get("status", "") or "")
+        if st in loop_bus.LOOP_TERMINAL_STATES:
+            view = loop_bus.build_compact_loop_view(lp)
+            view["ok"] = False
+            view["error"] = f"闭环已处于终态 ({st})，不可继续 step。"
+            _print_result(view, fmt)
+            return 2
+        summary = str(getattr(args, "summary", "") or "").strip()
+        if getattr(args, "summary_file", ""):
+            summary = Path(args.summary_file).read_text(encoding="utf-8").strip()
+        ev_text = ""
+        if getattr(args, "evidence_file", ""):
+            ev_text = Path(args.evidence_file).read_text(encoding="utf-8", errors="replace").strip()
+
+        web_prompt = _build_loop_web_prompt(lp, summary, ev_text)
+        locked_url = str(lp.get("conversation_url", "") or "").strip()
+        locked_acc = str(lp.get("account_id", "") or lp.get("requested_account", "auto") or "auto").strip()
+        resume_ref = str(lp.get("last_task_id", "") or "").strip() if locked_url else ""
+
+        gw.loop_update({"loop_id": lid, "action": "waiting_web"})
+        dl_args = argparse.Namespace(
+            task=web_prompt,
+            task_file="",
+            cwd=str(lp.get("cwd", "") or os.getcwd()),
+            host_agent=str(getattr(args, "host_agent", "") or lp.get("host_agent") or "cli"),
+            mode="auto",
+            account=locked_acc,
+            model=",".join(lp.get("model_candidates") or []) if lp.get("model_candidates") else "",
+            preset="inherit",
+            ui_mode="inherit",
+            thinking_level="inherit",
+            skill=[],
+            attach=list(getattr(args, "attach", None) or []),
+            attach_any=False,
+            context_file=[],
+            isolate=False,
+            base_ref="HEAD",
+            export_patch_only=False,
+            allow_write=[],
+            forbid_write=["**"],
+            verify="",
+            output_dir="",
+            filename="",
+            aspect="",
+            style="",
+            no_text=False,
+            no_manifest=True,
+            loop_id=lid,
+            loop_readonly=True,
+            detach=False,
+            max_wait_sec=getattr(args, "max_wait_sec", None),
+            idle_timeout_sec=getattr(args, "idle_timeout_sec", None),
+            resume=resume_ref,
+            resume_url="",
+            format="json",
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cmd_delegate(dl_args)
+        raw_out = buf.getvalue().strip()
+        dl_res: dict[str, Any] = {}
+        try:
+            parsed = json.loads(raw_out) if raw_out else {}
+            if isinstance(parsed, dict):
+                dl_res = parsed
+        except Exception:
+            dl_res = {}
+        tid = str(dl_res.get("task_id") or "").strip()
+        if rc in (4, 15):
+            gw.loop_update({
+                "loop_id": lid,
+                "action": "needs_human",
+                "task_id": tid,
+                "reason": str(dl_res.get("error") or f"delegate returned exit_code={rc}"),
+            })
+            _, g2 = gw.loop_get(lid)
+            view = (g2.get("view") if isinstance(g2, dict) else None) or {"ok": False, "loop_id": lid, "status": "halted_needs_human"}
+            view["exit_code"] = rc
+            _print_result(view, fmt)
+            return rc
+        if rc != 0:
+            err_m = str(dl_res.get("error") or f"delegate failed (rc={rc})")
+            _print_result({
+                "ok": False,
+                "loop_id": lid,
+                "task_id": tid,
+                "exit_code": rc,
+                "error": err_m,
+                "hint": f"若网页已生成回答，可执行 `wincontrol harvest {tid}` 后再 `wincontrol loop sync {lid}` 零额度续接。" if tid else "",
+            }, fmt)
+            return rc
+
+        ok_s, res_s = gw.loop_sync(lid, task_id=tid)
+        if not ok_s or not isinstance(res_s, dict):
+            _print_result({"ok": False, "loop_id": lid, "task_id": tid, "error": str(res_s)}, fmt)
+            return 1
+        view = res_s.get("view") or loop_bus.build_compact_loop_view(res_s.get("loop") or {})
+        _print_result(view, fmt)
+        return 0
+
+    _print_result({"ok": False, "error": f"未知 loop 子命令: {sub_cmd}", "exit_code": 2}, fmt)
+    return 2
 def _companion_resume_skill_path(agent: str, main_rule_path: Path, scope: str = "project") -> Path | None:
     """Return sibling wincontrol-resume/SKILL.md path for skill_dir hosts (global 5 hosts + TRAE project)."""
     if _rule_kind(agent, scope=scope, path=main_rule_path) != "skill_dir":
@@ -3275,6 +3751,11 @@ def remove_host_rule(agent: str, target_dir: str | Path, scope: str = "project")
 def cmd_install_rule(args: argparse.Namespace) -> int:
     agent = (args.agent or "antigravity").strip().lower()
     scope = (getattr(args, "scope", "project") or "project").strip().lower()
+    if bool(getattr(args, "beta_loop", False)):
+        cli_bat = (BASE_DIR / "wincontrol.bat").resolve()
+        res_b = install_beta_loop_skill(agent, cli_bat, scope=scope)
+        _print_result(res_b, args.format)
+        return 0 if res_b.get("ok") else 2
     if scope == "global":
         gt = global_rule_target(agent)
         if gt is None:
@@ -3352,6 +3833,10 @@ def cmd_install_rule(args: argparse.Namespace) -> int:
 
 def cmd_uninstall_rule(args: argparse.Namespace) -> int:
     scope = (getattr(args, "scope", "project") or "project").strip().lower()
+    if bool(getattr(args, "beta_loop", False)):
+        res_b = uninstall_beta_loop_skill(args.agent, scope=scope)
+        _print_result(res_b, args.format)
+        return 0
     res = remove_host_rule(args.agent, args.target or os.getcwd(), scope=scope)
     _print_result(res, args.format)
     return 0
@@ -3652,6 +4137,7 @@ def build_parser() -> argparse.ArgumentParser:
     pir.add_argument("--agent", choices=["antigravity", "codex", "claude", "trae", "workbuddy", "cursor", "generic"], required=True)
     pir.add_argument("--scope", choices=["global", "project"], default="project", help="global (native Skill for all projects) or project (single folder)")
     pir.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")
+    pir.add_argument("--beta-loop", action="store_true", help="Install ONLY standalone Beta `wincontrol-loop` skill")
     pir.add_argument("--format", choices=["json", "text"], default="json")
     pir.set_defaults(func=cmd_install_rule)
 
@@ -3660,8 +4146,82 @@ def build_parser() -> argparse.ArgumentParser:
     pur.add_argument("--agent", choices=["antigravity", "codex", "claude", "trae", "workbuddy", "cursor", "generic"], required=True)
     pur.add_argument("--scope", choices=["global", "project"], default="project", help="global or project")
     pur.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")
+    pur.add_argument("--beta-loop", action="store_true", help="Remove ONLY standalone Beta `wincontrol-loop` skill")
     pur.add_argument("--format", choices=["json", "text"], default="json")
     pur.set_defaults(func=cmd_uninstall_rule)
+
+    # loop (v0.5.0 Beta host-driven dual-brain closed-loop orchestrator)
+    plp = sub.add_parser("loop", help="[Beta] Persistent host-driven dual-brain closed-loop workflow")
+    lp_sub = plp.add_subparsers(dest="loop_cmd", required=True)
+
+    lp_start = lp_sub.add_parser("start", help="Start a new Beta dual-brain closed loop")
+    lp_start.add_argument("--goal", default="")
+    lp_start.add_argument("--goal-file", default="")
+    lp_start.add_argument("--cwd", default="")
+    lp_start.add_argument("--host-agent", default="cli")
+    lp_start.add_argument("--verify", default="")
+    lp_start.add_argument("--max-rounds", type=int, default=None)
+    lp_start.add_argument("--max-evidence-rounds", type=int, default=None)
+    lp_start.add_argument("--auto-accept-on-pass", action="store_true")
+    lp_start.add_argument("--account", default="auto")
+    lp_start.add_argument("--model", default="")
+    lp_start.add_argument("--format", choices=["json", "text"], default="json")
+    lp_start.set_defaults(func=cmd_loop)
+
+    lp_step = lp_sub.add_parser("step", help="Send the next read-only thinking turn to Gemini Web (locks same conversation)")
+    lp_step.add_argument("loop_id", nargs="?", default="last")
+    lp_step.add_argument("--cwd", default="")
+    lp_step.add_argument("--host-agent", default="")
+    lp_step.add_argument("--summary", default="")
+    lp_step.add_argument("--summary-file", default="")
+    lp_step.add_argument("--evidence-file", default="")
+    lp_step.add_argument("--attach", action="append", default=[])
+    lp_step.add_argument("--max-wait-sec", type=int, default=None)
+    lp_step.add_argument("--idle-timeout-sec", type=int, default=None)
+    lp_step.add_argument("--format", choices=["json", "text"], default="json")
+    lp_step.set_defaults(func=cmd_loop)
+
+    lp_sync = lp_sub.add_parser("sync", help="Sync a harvested/completed task reply back into the loop state machine")
+    lp_sync.add_argument("loop_id", nargs="?", default="last")
+    lp_sync.add_argument("--task-id", default="")
+    lp_sync.add_argument("--cwd", default="")
+    lp_sync.add_argument("--format", choices=["json", "text"], default="json")
+    lp_sync.set_defaults(func=cmd_loop)
+
+    lp_rec = lp_sub.add_parser("record", help="Record local execution/verification evidence and evaluate Exit Gate / breakers")
+    lp_rec.add_argument("loop_id", nargs="?", default="last")
+    lp_rec.add_argument("--cwd", default="")
+    lp_rec.add_argument("--kind", choices=["round", "evidence"], default="round")
+    lp_rec.add_argument("--summary", default="")
+    lp_rec.add_argument("--summary-file", default="")
+    lp_rec.add_argument("--changed-file", action="append", default=[])
+    lp_rec.add_argument("--verify-exit-code", type=int, default=None)
+    lp_rec.add_argument("--failed-checks", type=int, default=None)
+    lp_rec.add_argument("--error-tail", default="")
+    lp_rec.add_argument("--error-file", default="")
+    lp_rec.add_argument("--local-passed", action="store_true")
+    lp_rec.add_argument("--format", choices=["json", "text"], default="json")
+    lp_rec.set_defaults(func=cmd_loop)
+
+    lp_st = lp_sub.add_parser("status", help="List loops or inspect a single loop view for resume/recovery")
+    lp_st.add_argument("loop_id", nargs="?", default="")
+    lp_st.add_argument("--cwd", default="")
+    lp_st.add_argument("--limit", type=int, default=15)
+    lp_st.add_argument("--format", choices=["json", "text"], default="json")
+    lp_st.set_defaults(func=cmd_loop)
+
+    lp_res = lp_sub.add_parser("resume", help="Resume a loop paused in halted_needs_human without resetting round counts")
+    lp_res.add_argument("loop_id", nargs="?", default="last")
+    lp_res.add_argument("--cwd", default="")
+    lp_res.add_argument("--format", choices=["json", "text"], default="json")
+    lp_res.set_defaults(func=cmd_loop)
+
+    lp_stop = lp_sub.add_parser("stop", help="Safely stop a loop and preserve its history")
+    lp_stop.add_argument("loop_id", nargs="?", default="last")
+    lp_stop.add_argument("--cwd", default="")
+    lp_stop.add_argument("--reason", default="user_stopped")
+    lp_stop.add_argument("--format", choices=["json", "text"], default="json")
+    lp_stop.set_defaults(func=cmd_loop)
 
     # skills (v0.3.5 Gemini Web native Skills management)
     psk = sub.add_parser("skills", help="Manage Gemini Web native Skills & WinControl preset library")
