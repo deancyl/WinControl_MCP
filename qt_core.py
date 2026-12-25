@@ -33,6 +33,7 @@ from PySide6.QtGui import QIcon, QPixmap
 
 import fs_atomic
 import settings_presets
+import tunnel_manager
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -590,9 +591,19 @@ def invalidate_cloudflared_cache() -> None:
         _CF_CACHE_GEN += 1
         _CF_PROC_CACHE = []
         _CF_LAST_SCAN_MONO = 0.0
+    try:
+        tunnel_manager.invalidate_tunnel_cache()
+    except Exception:
+        pass
 
 
-def find_cloudflared_pids() -> list[int]:
+def find_cloudflared_pids(kind: str = "all") -> list[int]:
+    norm_kind = str(kind or "all").strip().lower()
+    if norm_kind not in ("all", "named", "quick"):
+        norm_kind = "all"
+    if norm_kind != "all":
+        return tunnel_manager.find_cloudflared_pids_by_kind(BASE_DIR, kind=norm_kind)
+
     global _CF_PROC_CACHE, _CF_LAST_SCAN_MONO
     now_mono = time.monotonic()
     with _CF_CACHE_LOCK:
@@ -619,12 +630,11 @@ def find_cloudflared_pids() -> list[int]:
         return []
 
     found: list[tuple[int, float]] = []
-    base_low = str(BASE_DIR).lower()
     for p in psutil.process_iter(["pid", "name", "create_time"]):
         try:
             if (p.info.get("name") or "").lower() == "cloudflared.exe":
-                cmd = " ".join(p.cmdline() or []).lower()
-                if base_low in cmd or "wincontrol_mcp" in cmd:
+                cmd = " ".join(p.cmdline() or [])
+                if tunnel_manager.classify_cloudflared_cmdline(cmd, base_dir=BASE_DIR) in ("named", "quick"):
                     found.append((int(p.info["pid"]), float(p.info.get("create_time") or 0.0)))
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
@@ -635,26 +645,11 @@ def find_cloudflared_pids() -> list[int]:
     return [pid for pid, _ in found]
 
 
-def kill_cloudflared_processes() -> list[int]:
-    pids = find_cloudflared_pids()
-    killed: list[int] = []
-    procs: list[psutil.Process] = []
-    for pid in pids:
-        try:
-            proc = psutil.Process(pid)
-            if proc.is_running() and proc.name().lower() == "cloudflared.exe":
-                proc.terminate()
-                procs.append(proc)
-                killed.append(pid)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    if procs:
-        _, alive = psutil.wait_procs(procs, timeout=2.5)
-        for proc in alive:
-            try:
-                proc.kill()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
+def kill_cloudflared_processes(kind: str = "all") -> list[int]:
+    norm_kind = str(kind or "all").strip().lower()
+    if norm_kind not in ("all", "named", "quick"):
+        norm_kind = "all"
+    killed = tunnel_manager.kill_cloudflared_by_kind(BASE_DIR, kind=norm_kind)
     invalidate_cloudflared_cache()
     return killed
 
@@ -740,12 +735,15 @@ def probe_runtime(
         except (OSError, ValueError):
             pass
 
-    cf_pids = find_cloudflared_pids()
+    tunnel_st = tunnel_manager.probe_tunnel_status(cfg, BASE_DIR, bind_port=port)
+    cf_pids = list(tunnel_st.get("cf_pids") or [])
+    cf_ok = bool(tunnel_st.get("cf_ok", False))
     return {
         "cfg": cfg,
         "mcp_ok": mcp_ok,
-        "cf_ok": len(cf_pids) > 0,
+        "cf_ok": cf_ok,
         "cf_pids": cf_pids,
+        "tunnel": tunnel_st,
         "autostart": autostart_cached,
         "profile": get_profile(cfg),
         "ui_mode": get_ui_mode(cfg),

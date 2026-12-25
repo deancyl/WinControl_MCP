@@ -49,8 +49,10 @@ import cdp_driver
 import delegate_cli
 import qt_core
 import qt_dialogs
+import qt_tunnel_wizards
 import settings_presets
 import skills_dialog
+import tunnel_manager
 import tunnel_watchdog
 import ui_state
 
@@ -155,7 +157,7 @@ class WinControlDesktopApp(QMainWindow):
         self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._tick_local_timers)
 
-        self.setWindowTitle("WinControl MCP 控制台 v0.5.3")
+        self.setWindowTitle("WinControl MCP 控制台 v0.5.4")
         self.setWindowIcon(qt_core.load_app_icon())
         self.resize(1000, 740)
         self.setMinimumSize(900, 660)
@@ -278,8 +280,8 @@ class WinControlDesktopApp(QMainWindow):
         menu.addAction("重启服务").triggered.connect(lambda: self._bg_action("restart"))
         menu.addAction("停止服务").triggered.connect(lambda: self._bg_action("stop"))
         menu.addSeparator()
-        menu.addAction("复制 Gemini Endpoint URL").triggered.connect(lambda: self._copy(self.ent_endpoint.text()))
-        menu.addAction("复制 Bearer Token").triggered.connect(lambda: self._copy(self.ent_bearer.text()))
+        menu.addAction("复制 Gemini Endpoint URL").triggered.connect(self._copy_endpoint)
+        menu.addAction("复制 Bearer Token").triggered.connect(lambda: self._copy(self._current_bearer_token()))
         menu.addSeparator()
         menu.addAction("退出托盘").triggered.connect(self.quit_app)
 
@@ -337,7 +339,7 @@ class WinControlDesktopApp(QMainWindow):
         lbl_t = QLabel("WinControl MCP 原生控制台")
         lbl_t.setProperty("title", "true")
         title_col.addWidget(lbl_t)
-        self._default_subtitle = "统一双工桌面引擎 v0.5.3 · Qt 6 原生渲染 · 零拖影"
+        self._default_subtitle = "统一双工桌面引擎 v0.5.4 · Qt 6 原生渲染 · 零拖影"
         self._default_subtitle_color = "#94a3b8"
         self.lbl_sub = QLabel(self._default_subtitle)
         self.lbl_sub.setStyleSheet(f"color: {self._default_subtitle_color}; font-size: 11px;")
@@ -942,66 +944,486 @@ class WinControlDesktopApp(QMainWindow):
         lay.addWidget(footer)
 
     def _build_cat_conn(self, pl: QVBoxLayout) -> None:
+        self._conn_force_chooser = False
+        self.conn_stack = QStackedWidget()
+        pl.addWidget(self.conn_stack, 1)
+
+        # ---- View 0: Unconfigured / 3-Path Chooser ----
+        p_choose = QWidget()
+        p_choose.setProperty("role", "flat")
+        cl = QVBoxLayout(p_choose)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(10)
+
+        banner = QFrame()
+        banner.setProperty("role", "subcard")
+        bl = QHBoxLayout(banner)
+        bl.setContentsMargins(12, 10, 12, 10)
+        bl.setSpacing(8)
+        self.lbl_conn_chooser_hdr = QLabel(
+            "尚未打通公网连接 — Gemini 运行在云端，请任选下方一种免费方式把本机连出去（无需公网 IP，也不用改路由器）。"
+        )
+        self.lbl_conn_chooser_hdr.setWordWrap(True)
+        self.lbl_conn_chooser_hdr.setStyleSheet("color: #e2e8f0; font-weight: 600;")
+        bl.addWidget(self.lbl_conn_chooser_hdr, 1)
+        self.btn_conn_back_from_chooser = QPushButton("← 返回当前连接")
+        self.btn_conn_back_from_chooser.setVisible(False)
+        self.btn_conn_back_from_chooser.clicked.connect(self._exit_conn_chooser)
+        bl.addWidget(self.btn_conn_back_from_chooser)
+        cl.addWidget(banner)
+
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(10)
+
+        def _make_path_card(
+            title: str,
+            badge: str,
+            badge_col: str,
+            desc: str,
+            btn_text: str,
+            btn_variant: str,
+            cb: Any,
+        ) -> QFrame:
+            card = QFrame()
+            card.setProperty("role", "subcard")
+            vl = QVBoxLayout(card)
+            vl.setContentsMargins(12, 12, 12, 12)
+            vl.setSpacing(6)
+            lb = QLabel(badge)
+            lb.setStyleSheet(f"color: {badge_col}; font-size: 11px; font-weight: 700;")
+            vl.addWidget(lb)
+            lt = QLabel(title)
+            lt.setProperty("section", "true")
+            lt.setWordWrap(True)
+            vl.addWidget(lt)
+            ld = QLabel(desc)
+            ld.setProperty("muted", "true")
+            ld.setWordWrap(True)
+            vl.addWidget(ld, 1)
+            btn = QPushButton(btn_text)
+            btn.setProperty("variant", btn_variant)
+            btn.setMinimumHeight(30)
+            btn.clicked.connect(cb)
+            vl.addWidget(btn)
+            return card
+
+        cards_row.addWidget(
+            _make_path_card(
+                "Tailscale 免费永久地址",
+                "无域名推荐 · 永久固定",
+                "#38bdf8",
+                "官方免费送专属 https://xxx.ts.net 固定网址，重启电脑不变，程序自动检测引导。",
+                "开始向导 →",
+                "primary",
+                self._open_tailscale_wizard,
+            ),
+            1,
+        )
+        cards_row.addWidget(
+            _make_path_card(
+                "Cloudflare 临时体验",
+                "免注册 · 10 秒可用",
+                "#fbbf24",
+                "零账号立刻生成临时 HTTPS 网址试玩；电脑重启后地址会变，仅适合快速尝鲜。",
+                "10 秒开启体验",
+                "sky",
+                self._open_quick_tunnel_wizard,
+            ),
+            1,
+        )
+        cards_row.addWidget(
+            _make_path_card(
+                "Cloudflare 域名全自动",
+                "自有域名 · 零后台操作",
+                "#22c55e",
+                "浏览器点一下授权，程序自动创建隧道、绑定 DNS 并启动，不用进网页后台填表。",
+                "全自动配置 →",
+                "green",
+                self._open_cf_auto_wizard,
+            ),
+            1,
+        )
+        cl.addLayout(cards_row)
+
+        legacy_strip = QFrame()
+        legacy_strip.setProperty("role", "itemcard")
+        lsl = QHBoxLayout(legacy_strip)
+        lsl.setContentsMargins(12, 8, 12, 8)
+        lbl_ls = QLabel("已有旧版配置（Tunnel Token / 自定义反代域名）或想直接管理访问口令？")
+        lbl_ls.setProperty("muted", "true")
+        lsl.addWidget(lbl_ls, 1)
+        self.btn_open_manual_from_unconf = QPushButton("老配置 / 手动填写 ▸")
+        self.btn_open_manual_from_unconf.clicked.connect(lambda: self._show_conn_manual_view(True))
+        lsl.addWidget(self.btn_open_manual_from_unconf)
+        cl.addWidget(legacy_strip)
+        cl.addStretch(1)
+        self._conn_page_unconfigured = p_choose
+        self.conn_stack.addWidget(p_choose)
+
+        # ---- View 1: Configured Overview ----
+        p_conf = QWidget()
+        p_conf.setProperty("role", "flat")
+        fl = QVBoxLayout(p_conf)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setSpacing(10)
+
+        # Card A: Read-only Endpoint Result Card
+        ep_card = QFrame()
+        ep_card.setProperty("role", "subcard")
+        epl = QVBoxLayout(ep_card)
+        epl.setContentsMargins(12, 10, 12, 10)
+        epl.setSpacing(6)
+        ep_hdr = QHBoxLayout()
+        lbl_ep_t = QLabel("给 Gemini 填的连接地址")
+        lbl_ep_t.setProperty("section", "true")
+        ep_hdr.addWidget(lbl_ep_t)
+        lbl_ep_s = QLabel("（自动拼好 · 只读，直接复制填进 Gemini 即可）")
+        lbl_ep_s.setProperty("muted", "true")
+        ep_hdr.addWidget(lbl_ep_s, 1)
+        epl.addLayout(ep_hdr)
+
+        ep_row = QHBoxLayout()
+        ep_row.setSpacing(6)
+        self.ent_endpoint = QLineEdit()
+        self.ent_endpoint.setReadOnly(True)
+        self.ent_endpoint.setPlaceholderText("尚未配置公网地址")
+        self.ent_endpoint.setFont(QFont("Consolas", 10))
+        ep_row.addWidget(self.ent_endpoint, 1)
+        b_cp = QPushButton("复制地址")
+        b_cp.setProperty("variant", "sky")
+        b_cp.clicked.connect(self._copy_endpoint)
+        ep_row.addWidget(b_cp)
+        self.btn_test_conn = QPushButton("测试连通性")
+        self.btn_test_conn.clicked.connect(self._test_public_connectivity)
+        ep_row.addWidget(self.btn_test_conn)
+        epl.addLayout(ep_row)
+
+        self.lbl_conn_health = QLabel("")
+        self.lbl_conn_health.setProperty("muted", "true")
+        self.lbl_conn_health.setWordWrap(True)
+        self.lbl_conn_health.setVisible(False)
+        epl.addWidget(self.lbl_conn_health)
+
+        self.conn_quick_warn = QFrame()
+        self.conn_quick_warn.setProperty("role", "warnbanner")
+        qwl = QHBoxLayout(self.conn_quick_warn)
+        qwl.setContentsMargins(10, 6, 10, 6)
+        qwl.setSpacing(8)
+        lq = QLabel("⚠ 当前为临时体验地址：重启电脑后会变化，长期用建议切换永久方案。")
+        lq.setStyleSheet("color: #ffedd5; font-size: 11px; font-weight: 600;")
+        lq.setWordWrap(True)
+        qwl.addWidget(lq, 1)
+        b_up = QPushButton("升级为永久地址")
+        b_up.setProperty("variant", "amber")
+        b_up.clicked.connect(self._open_tailscale_wizard)
+        qwl.addWidget(b_up)
+        self.conn_quick_warn.setVisible(False)
+        epl.addWidget(self.conn_quick_warn)
+        fl.addWidget(ep_card)
+
+        # Card B: Active Mode Status & Watchdog
+        st_card = QFrame()
+        st_card.setProperty("role", "subcard")
+        stl = QVBoxLayout(st_card)
+        stl.setContentsMargins(12, 10, 12, 10)
+        stl.setSpacing(8)
+
+        sr1 = QHBoxLayout()
+        sr1.setSpacing(8)
+        self.lbl_conn_mode_badge = QLabel("当前方式：未配置")
+        self.lbl_conn_mode_badge.setProperty("section", "true")
+        sr1.addWidget(self.lbl_conn_mode_badge, 1)
+        self.lbl_conn_live_dot = QLabel("● 检测中")
+        self.lbl_conn_live_dot.setStyleSheet("color: #94a3b8; font-weight: 700; font-size: 12px;")
+        sr1.addWidget(self.lbl_conn_live_dot)
+        stl.addLayout(sr1)
+
+        sr2 = QHBoxLayout()
+        sr2.setSpacing(6)
+        b_sw = QPushButton("更换连接方式")
+        b_sw.clicked.connect(self._show_conn_chooser)
+        sr2.addWidget(b_sw)
+        self.btn_conn_action = QPushButton("重连隧道")
+        self.btn_conn_action.clicked.connect(self._reconnect_tunnel_manual)
+        sr2.addWidget(self.btn_conn_action)
+        b_disc = QPushButton("断开连接")
+        b_disc.setProperty("variant", "danger")
+        b_disc.clicked.connect(self._disconnect_current_tunnel)
+        sr2.addWidget(b_disc)
+        sr2.addStretch(1)
+        stl.addLayout(sr2)
+
+        self.chk_tunnel_watchdog = QCheckBox("网络断开时自动重连（立刻生效）")
+        self.chk_tunnel_watchdog.setStyleSheet("font-weight: 700;")
+        self.chk_tunnel_watchdog.clicked.connect(lambda: self._mark_dirty(restart=False))
+        stl.addWidget(self.chk_tunnel_watchdog)
+        self.lbl_conn_watchdog_note = QLabel(
+            "换网络或公网突然打不开时，后台会自动帮你重启隧道并重连，不用手动点按钮；电脑本地服务不受影响。"
+        )
+        self.lbl_conn_watchdog_note.setProperty("muted", "true")
+        self.lbl_conn_watchdog_note.setWordWrap(True)
+        stl.addWidget(self.lbl_conn_watchdog_note)
+        fl.addWidget(st_card)
+
+        # Card C: Compact Security & Legacy Manual Config Strip
+        sec_strip = QFrame()
+        sec_strip.setProperty("role", "itemcard")
+        scl = QHBoxLayout(sec_strip)
+        scl.setContentsMargins(12, 8, 12, 8)
+        scl.setSpacing(6)
+        self.lbl_conn_bearer_mask = QLabel("访问口令：已自动保护连接")
+        self.lbl_conn_bearer_mask.setProperty("muted", "true")
+        scl.addWidget(self.lbl_conn_bearer_mask, 1)
+        b_rg = QPushButton("换新口令")
+        b_rg.clicked.connect(self._regen_bearer)
+        scl.addWidget(b_rg)
+        self.btn_open_manual_from_conf = QPushButton("老配置 / 手动填写 ▸")
+        self.btn_open_manual_from_conf.clicked.connect(lambda: self._show_conn_manual_view(True))
+        scl.addWidget(self.btn_open_manual_from_conf)
+        fl.addWidget(sec_strip)
+        fl.addStretch(1)
+        self._conn_page_configured = p_conf
+        self.conn_stack.addWidget(p_conf)
+
+        # ---- View 2: Legacy / Manual Config Sub-View ----
+        p_man = QWidget()
+        p_man.setProperty("role", "flat")
+        ml = QVBoxLayout(p_man)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.setSpacing(10)
+
+        m_hdr = QHBoxLayout()
+        m_hdr.setSpacing(8)
+        self.btn_back_from_manual = QPushButton("← 返回连接概览")
+        self.btn_back_from_manual.clicked.connect(lambda: self._show_conn_manual_view(False))
+        m_hdr.addWidget(self.btn_back_from_manual)
+        lm_t = QLabel("老配置 / 手动填写（兼容旧版与自定义反代）")
+        lm_t.setProperty("section", "true")
+        m_hdr.addWidget(lm_t, 1)
+        self.lbl_manual_mode_hint = QLabel("")
+        self.lbl_manual_mode_hint.setProperty("muted", "true")
+        m_hdr.addWidget(self.lbl_manual_mode_hint)
+        ml.addLayout(m_hdr)
+
         g = QGridLayout()
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(10)
         g.setColumnStretch(1, 1)
 
-        g.addWidget(QLabel("给 Gemini 填的连接地址"), 0, 0)
-        self.ent_endpoint = QLineEdit()
-        g.addWidget(self.ent_endpoint, 0, 1)
-        b_cp = QPushButton("复制")
-        b_cp.setProperty("variant", "sky")
-        b_cp.clicked.connect(self._copy_endpoint)
-        g.addWidget(b_cp, 0, 2)
-
-        g.addWidget(QLabel("你的公网访问地址"), 1, 0)
+        g.addWidget(QLabel("你的公网访问地址"), 0, 0)
         self.ent_pub = QLineEdit()
         self.ent_pub.setPlaceholderText("https://your-host.example.com")
         self.ent_pub.textEdited.connect(lambda: self._mark_dirty(restart=True))
-        g.addWidget(self.ent_pub, 1, 1, 1, 2)
+        self.ent_pub.editingFinished.connect(self._normalize_pub_input)
+        g.addWidget(self.ent_pub, 0, 1, 1, 2)
 
-        g.addWidget(QLabel("访问口令"), 2, 0)
+        g.addWidget(QLabel("访问口令"), 1, 0)
         self.ent_bearer = QLineEdit()
         self.ent_bearer.setEchoMode(QLineEdit.EchoMode.Password)
         self.ent_bearer.textEdited.connect(lambda: self._mark_dirty(restart=True))
-        g.addWidget(self.ent_bearer, 2, 1)
+        g.addWidget(self.ent_bearer, 1, 1)
         br = QHBoxLayout()
         br.setSpacing(4)
         for text, cb in [("查看", self._toggle_bearer), ("复制", lambda: self._copy(self.ent_bearer.text())), ("换新", self._regen_bearer)]:
             b = QPushButton(text)
             b.clicked.connect(cb)
             br.addWidget(b)
-        g.addLayout(br, 2, 2)
+        g.addLayout(br, 1, 2)
 
-        g.addWidget(QLabel("隧道连接密钥"), 3, 0)
+        g.addWidget(QLabel("隧道连接密钥"), 2, 0)
         self.ent_cf = QLineEdit()
         self.ent_cf.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ent_cf.textEdited.connect(lambda: self._mark_dirty(restart=True))
-        g.addWidget(self.ent_cf, 3, 1)
+        self.ent_cf.setPlaceholderText("可粘贴 eyJ... 或完整 cloudflared service install 命令，自动提取")
+        self.ent_cf.textEdited.connect(self._on_cf_token_edited)
+        g.addWidget(self.ent_cf, 2, 1)
         b_cf = QPushButton("查看")
         b_cf.clicked.connect(self._toggle_cf)
-        g.addWidget(b_cf, 3, 2)
-        pl.addLayout(g)
+        g.addWidget(b_cf, 2, 2)
+        ml.addLayout(g)
 
-        tw_card = QFrame()
-        tw_card.setProperty("role", "subcard")
-        twl = QVBoxLayout(tw_card)
-        twl.setContentsMargins(12, 10, 12, 10)
-        self.chk_tunnel_watchdog = QCheckBox("网络断开时自动重连（立刻生效）")
-        self.chk_tunnel_watchdog.setStyleSheet("font-weight: 700;")
-        self.chk_tunnel_watchdog.clicked.connect(lambda: self._mark_dirty(restart=False))
-        twl.addWidget(self.chk_tunnel_watchdog)
-        td = QLabel("换网络或公网突然打不开时，后台会自动帮你重启隧道并重连，不用手动点按钮；电脑本地服务不受影响。")
-        td.setProperty("muted", "true")
-        td.setWordWrap(True)
-        twl.addWidget(td)
-        pl.addWidget(tw_card)
-
-        note = QLabel("提示：改了「公网访问地址」「访问口令」或「隧道连接密钥」后，记得点右下角「保存并重启」。")
+        note = QLabel(
+            "提示：支持直接粘贴完整的 cloudflared 安装命令，程序会自动提取密钥。\n"
+            "修改「公网访问地址」「访问口令」或「隧道连接密钥」后，点右下角「保存并重启」生效。"
+        )
         note.setProperty("subtle", "true")
-        pl.addWidget(note)
-        pl.addStretch(1)
+        note.setWordWrap(True)
+        ml.addWidget(note)
+        ml.addStretch(1)
+        self._conn_page_manual = p_man
+        self.conn_stack.addWidget(p_man)
+
+    def _show_conn_manual_view(self, show: bool) -> None:
+        if show:
+            self.conn_stack.setCurrentWidget(self._conn_page_manual)
+        else:
+            self._conn_force_chooser = False
+            self._sync_conn_view_from_cfg(qt_core.read_cfg(), force_leave_manual=True)
+
+    def _show_conn_chooser(self) -> None:
+        self._conn_force_chooser = True
+        self.btn_conn_back_from_chooser.setVisible(True)
+        self.lbl_conn_chooser_hdr.setText("选择一种新的公网连接方式（切换时会自动清理旧隧道）：")
+        self.conn_stack.setCurrentWidget(self._conn_page_unconfigured)
+
+    def _exit_conn_chooser(self) -> None:
+        self._conn_force_chooser = False
+        self._sync_conn_view_from_cfg(qt_core.read_cfg())
+
+    def _normalize_pub_input(self) -> None:
+        raw = self.ent_pub.text().strip()
+        if not raw:
+            return
+        norm = tunnel_manager.normalize_public_url(raw)
+        if norm and norm != raw:
+            self.ent_pub.setText(norm)
+
+    def _on_cf_token_edited(self, text: str) -> None:
+        cleaned = tunnel_manager.extract_cf_token(text)
+        if cleaned and cleaned != text and (" " in text or "--token" in text or "install" in text.lower()):
+            self.ent_cf.blockSignals(True)
+            self.ent_cf.setText(cleaned)
+            self.ent_cf.blockSignals(False)
+            self._set_subtitle_flash("已自动从粘贴命令中提取 Cloudflare 隧道密钥", color="#22c55e", auto_restore_sec=4.0)
+        self._mark_dirty(restart=True)
+
+    def _sync_conn_view_from_cfg(self, cfg: dict[str, Any], *, force_leave_manual: bool = False) -> None:
+        mode = tunnel_manager.infer_tunnel_mode(cfg)
+        pub = str(cfg.get("public_url", "") or "").strip()
+        tok = str(cfg.get("bearer_token", "") or "").strip()
+        ep = f"{pub.rstrip('/')}/s/{tok}/mcp" if (pub and tok) else ""
+
+        self.ent_endpoint.setText(ep)
+        mode_lbl = tunnel_manager.TUNNEL_MODE_LABELS.get(mode, mode)
+        self.lbl_manual_mode_hint.setText(f"当前模式：{mode_lbl}")
+        self.lbl_conn_mode_badge.setText(f"{mode_lbl} · {pub}" if pub else f"当前方式：{mode_lbl}")
+        self.conn_quick_warn.setVisible(mode == "cf_quick")
+
+        if tok:
+            masked = f"{tok[:6]}••••••{tok[-4:]}" if len(tok) > 12 else "••••••"
+            self.lbl_conn_bearer_mask.setText(f"访问口令：{masked}（已自动拼入上方连接地址）")
+        else:
+            self.lbl_conn_bearer_mask.setText("访问口令：未设置（点右侧换新自动生成）")
+
+        wd_supported = mode in ("cf_token", "cf_named_local")
+        self.chk_tunnel_watchdog.setEnabled(wd_supported)
+        if wd_supported:
+            self.lbl_conn_watchdog_note.setText(
+                "换网络或公网突然打不开时，后台会自动帮你重启隧道并重连，不用手动点按钮；电脑本地服务不受影响。"
+            )
+        elif mode == "tailscale_funnel":
+            self.lbl_conn_watchdog_note.setText("Tailscale Funnel 由系统服务后台常驻维护，无需本地重连守护。")
+        elif mode == "cf_quick":
+            self.lbl_conn_watchdog_note.setText("临时体验隧道不自动重启（重启会更换网址导致 Gemini 断连）。")
+        else:
+            self.lbl_conn_watchdog_note.setText("当前使用外部自定义公网地址，由外部反代自行维护。")
+
+        act_labels = {
+            "cf_token": "重连隧道",
+            "cf_named_local": "重连隧道",
+            "cf_quick": "重启临时隧道",
+            "tailscale_funnel": "检查 / 修复 Funnel",
+            "custom_external": "测试连通性",
+        }
+        self.btn_conn_action.setText(act_labels.get(mode, "重连隧道"))
+
+        if not force_leave_manual and self.conn_stack.currentWidget() is self._conn_page_manual:
+            return
+        if self._conn_force_chooser:
+            return
+        if mode == "unconfigured" or not pub:
+            self.btn_conn_back_from_chooser.setVisible(False)
+            self.lbl_conn_chooser_hdr.setText(
+                "尚未打通公网连接 — Gemini 运行在云端，请任选下方一种免费方式把本机连出去（无需公网 IP，也不用改路由器）。"
+            )
+            self.conn_stack.setCurrentWidget(self._conn_page_unconfigured)
+        else:
+            self.conn_stack.setCurrentWidget(self._conn_page_configured)
+
+    def _on_wizard_applied(self, _payload: dict[str, Any]) -> None:
+        self._conn_force_chooser = False
+        self._user_stopped = False
+        self.lbl_conn_health.setVisible(False)
+        self._load_cfg_to_ui()
+        self.conn_stack.setCurrentWidget(self._conn_page_configured)
+        threading.Thread(target=self._refresh_once, daemon=True).start()
+
+    def _open_tailscale_wizard(self) -> None:
+        dlg = qt_tunnel_wizards.TailscaleWizardDialog(self, self._ui, base_dir=BASE_DIR, on_applied=self._on_wizard_applied)
+        dlg.exec()
+
+    def _open_cf_auto_wizard(self) -> None:
+        dlg = qt_tunnel_wizards.CloudflareAutoWizardDialog(self, self._ui, base_dir=BASE_DIR, on_applied=self._on_wizard_applied)
+        dlg.exec()
+
+    def _open_quick_tunnel_wizard(self) -> None:
+        dlg = qt_tunnel_wizards.QuickTunnelDialog(self, self._ui, base_dir=BASE_DIR, on_applied=self._on_wizard_applied)
+        dlg.exec()
+        if getattr(dlg, "switch_to_tailscale", False):
+            self._open_tailscale_wizard()
+
+    def _test_public_connectivity(self) -> None:
+        cfg = qt_core.read_cfg()
+        pub = str(cfg.get("public_url", "") or "").strip()
+        if not pub:
+            self._set_subtitle_flash("尚未配置公网访问地址", color="#fbbf24")
+            return
+        self.btn_test_conn.setEnabled(False)
+        self.btn_test_conn.setText("检测中...")
+        self.lbl_conn_health.setVisible(True)
+        self.lbl_conn_health.setStyleSheet("color: #38bdf8; font-size: 11px;")
+        self.lbl_conn_health.setText(f"正在从公网探测 {pub}/health ...")
+
+        def _worker() -> None:
+            res = tunnel_manager.check_public_health(pub, timeout=8.0)
+            ok = bool(res.get("ok"))
+            msg = str(res.get("message_cn") or "")
+
+            def _done() -> None:
+                self.btn_test_conn.setEnabled(True)
+                self.btn_test_conn.setText("测试连通性")
+                col = "#22c55e" if ok else "#fbbf24"
+                self.lbl_conn_health.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 600;")
+                self.lbl_conn_health.setText(f"{'✓' if ok else '⚠'} {msg}")
+                self._set_subtitle_flash(msg, color=col, auto_restore_sec=6.0)
+
+            self._ui.call(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _disconnect_current_tunnel(self) -> None:
+        cfg = qt_core.read_cfg()
+        mode = tunnel_manager.infer_tunnel_mode(cfg)
+        if mode == "unconfigured":
+            return
+        mode_lbl = tunnel_manager.TUNNEL_MODE_LABELS.get(mode, mode)
+        ans = QMessageBox.question(
+            self,
+            "确认断开公网连接",
+            f"确定断开当前的「{mode_lbl}」连接吗？\n断开后将停止对应的公网映射并回到连接方式选择页（本地 8767 服务不受影响）。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        def _worker() -> None:
+            tunnel_manager.switch_tunnel_mode_cleanup(mode, "unconfigured", BASE_DIR)
+            c = qt_core.read_cfg()
+            c["tunnel_mode"] = "unconfigured"
+            c["public_url"] = ""
+            qt_core.write_cfg(c)
+            qt_core.invalidate_cloudflared_cache()
+            tunnel_manager.invalidate_tunnel_cache()
+
+            def _done() -> None:
+                self._conn_force_chooser = False
+                self._load_cfg_to_ui()
+                self._set_subtitle_flash("已断开公网连接，可随时重新选择连接方式", color="#fbbf24", auto_restore_sec=5.0)
+                threading.Thread(target=self._refresh_once, daemon=True).start()
+
+            self._ui.call(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _build_cat_safety(self, pl: QVBoxLayout) -> None:
         r0 = QHBoxLayout()
@@ -1707,13 +2129,12 @@ class WinControlDesktopApp(QMainWindow):
             tok = str(cfg.get("bearer_token", ""))
             host = str(cfg.get("bind_host", "127.0.0.1"))
             port = int(cfg.get("bind_port", 8767))
-            ep = f"{pub.rstrip('/')}/s/{tok}/mcp" if (pub and tok) else f"http://{host}:{port}/mcp"
 
-            self.ent_endpoint.setText(ep)
             self.ent_bearer.setText(tok)
             self.ent_pub.setText(pub)
             self.ent_cf.setText(str(cfg.get("cloudflare_tunnel_token", "")))
             self.chk_tunnel_watchdog.setChecked(bool(cfg.get("tunnel_watchdog_enabled", True)))
+            self._sync_conn_view_from_cfg(cfg)
 
             roots = cfg.get("allowed_roots", [str(cfg.get("default_root", r"D:\Google\Gemini_Web"))])
             self.txt_roots.setPlainText("\n".join(str(r) for r in roots))
@@ -1794,12 +2215,23 @@ class WinControlDesktopApp(QMainWindow):
 
     def _save_cfg(self, restart: bool = False) -> None:
         cfg = qt_core.read_cfg()
-        cfg["public_url"] = self.ent_pub.text().strip().rstrip("/")
+        old_mode = tunnel_manager.infer_tunnel_mode(cfg)
+        pub_norm = tunnel_manager.normalize_public_url(self.ent_pub.text())
+        cf_tok = tunnel_manager.extract_cf_token(self.ent_cf.text())
+        cfg["public_url"] = pub_norm
         tok = self.ent_bearer.text().strip()
         if tok:
             cfg["bearer_token"] = tok
-        cfg["cloudflare_tunnel_token"] = self.ent_cf.text().strip()
+        cfg["cloudflare_tunnel_token"] = cf_tok
         cfg["tunnel_watchdog_enabled"] = bool(self.chk_tunnel_watchdog.isChecked())
+
+        # Keep tunnel_mode consistent when user edits legacy/manual fields
+        if len(cf_tok) > 10 and old_mode in ("unconfigured", "custom_external", "cf_token"):
+            cfg["tunnel_mode"] = "cf_token"
+        elif not cf_tok and pub_norm and old_mode in ("unconfigured", "cf_token"):
+            cfg["tunnel_mode"] = "custom_external"
+        elif not cf_tok and not pub_norm and old_mode in ("cf_token", "custom_external"):
+            cfg["tunnel_mode"] = "unconfigured"
 
         roots = [x.strip() for x in self.txt_roots.toPlainText().splitlines() if x.strip()]
         if roots:
@@ -1964,8 +2396,23 @@ class WinControlDesktopApp(QMainWindow):
         QApplication.clipboard().setText(text)
         self._set_subtitle_flash("已复制到剪贴板")
 
+    def _current_endpoint_url(self) -> str:
+        cfg = qt_core.read_cfg()
+        pub = str(cfg.get("public_url", "") or "").strip().rstrip("/")
+        tok = str(cfg.get("bearer_token", "") or "").strip()
+        if pub and tok:
+            return f"{pub}/s/{tok}/mcp"
+        return ""
+
+    def _current_bearer_token(self) -> str:
+        return str(qt_core.read_cfg().get("bearer_token", "") or "").strip()
+
     def _copy_endpoint(self) -> None:
-        QApplication.clipboard().setText(self.ent_endpoint.text())
+        ep = self.ent_endpoint.text().strip() or self._current_endpoint_url()
+        if not ep:
+            self._set_subtitle_flash("尚未打通公网连接，请先在「系统设置 → 连接与密码」中配置", color="#fbbf24", auto_restore_sec=6.0)
+            return
+        QApplication.clipboard().setText(ep)
         if self._dirty_restart:
             self._set_subtitle_flash("已复制旧地址；你有未保存修改，请先点「保存并重启」！", color="#fbbf24")
         else:
@@ -2216,8 +2663,22 @@ class WinControlDesktopApp(QMainWindow):
             self._set_subtitle_flash("隧道正在重连中，请稍候...", color="#fbbf24", auto_restore_sec=4.0)
             return
         cfg = qt_core.read_cfg()
-        if len(str(cfg.get("cloudflare_tunnel_token", "")).strip()) <= 10:
-            self._set_subtitle_flash("尚未配置隧道连接密钥，请先在「系统设置」中填写", color="#fbbf24", auto_restore_sec=6.0)
+        mode = tunnel_manager.infer_tunnel_mode(cfg)
+        if mode == "unconfigured":
+            self._jump_to_settings_category("conn")
+            self._set_subtitle_flash("请先在「连接与密码」选择一种公网连接方式", color="#38bdf8", auto_restore_sec=5.0)
+            return
+        if mode == "cf_quick":
+            self._open_quick_tunnel_wizard()
+            return
+        if mode == "tailscale_funnel":
+            self._open_tailscale_wizard()
+            return
+        if mode == "custom_external":
+            self._test_public_connectivity()
+            return
+        if mode == "cf_token" and len(str(cfg.get("cloudflare_tunnel_token", "")).strip()) <= 10:
+            self._set_subtitle_flash("尚未配置隧道连接密钥，请先在「连接与密码」中配置", color="#fbbf24", auto_restore_sec=6.0)
             return
         self._user_stopped = False
         self._cf_healing = True
@@ -2231,7 +2692,7 @@ class WinControlDesktopApp(QMainWindow):
             detail = ""
             try:
                 qt_core.append_tunnel_heal_log("manual reconnect triggered from GUI")
-                killed = qt_core.kill_cloudflared_processes()
+                killed = qt_core.kill_cloudflared_processes(kind="named")
                 qt_core.append_tunnel_heal_log(f"manual reconnect terminated cloudflared pids={killed}")
                 self._tunnel_watchdog.reset_backoff()
                 time.sleep(0.8)
@@ -3012,24 +3473,55 @@ class WinControlDesktopApp(QMainWindow):
         self.lbl_mcp.setText("MCP (8767): ● 在线" if st["mcp_ok"] else "MCP (8767): ● 离线")
         self.lbl_mcp.setStyleSheet(f"color: {'#22c55e' if st['mcp_ok'] else '#ef4444'}; font-weight: 700; font-size: 12px;")
 
+        tst = st.get("tunnel") if isinstance(st.get("tunnel"), dict) else {}
+        t_mode = str(tst.get("mode") or ("cf_token" if st.get("cf_ok") else "unconfigured"))
+        t_online = bool(tst.get("online", st.get("cf_ok", False)))
+        t_pids = list(tst.get("pid_list") or st.get("cf_pids") or [])
+
         if st.get("cf_degraded"):
             cf_txt = f"隧道: ● {st.get('cf_degraded_label') or '异常自愈中'}"
             cf_col = "#f59e0b"
-        elif st["cf_ok"]:
-            cf_txt = f"隧道: ● 已连接 (PID {','.join(map(str, st['cf_pids']))})"
+        elif t_mode in ("cf_token", "cf_named_local"):
+            if t_online:
+                pid_s = f" (PID {','.join(map(str, t_pids))})" if t_pids else ""
+                cf_txt = f"CF 隧道: ● 已连接{pid_s}"
+                cf_col = "#22c55e"
+            else:
+                cf_txt = "CF 隧道: ● 未连接"
+                cf_col = "#f59e0b"
+        elif t_mode == "cf_quick":
+            cf_txt = "CF 临时: ● 临时在线" if t_online else "CF 临时: ● 已断开"
+            cf_col = "#38bdf8" if t_online else "#f59e0b"
+        elif t_mode == "tailscale_funnel":
+            cf_txt = "Tailscale: ● 已连接" if t_online else "Tailscale: ● 未就绪"
+            cf_col = "#22c55e" if t_online else "#f59e0b"
+        elif t_mode == "custom_external":
+            cf_txt = "外部域名: ● 已配置"
             cf_col = "#22c55e"
         else:
-            cf_txt = "隧道: ● 未连接"
+            cf_txt = "公网隧道: ● 未配置"
             cf_col = "#f59e0b"
+
         self.lbl_cf.setText(cf_txt)
         self.lbl_cf.setStyleSheet(f"color: {cf_col}; font-weight: 700; font-size: 12px;")
+        if hasattr(self, "lbl_conn_live_dot"):
+            self.lbl_conn_live_dot.setText(cf_txt)
+            self.lbl_conn_live_dot.setStyleSheet(f"color: {cf_col}; font-weight: 700; font-size: 12px;")
 
         if not self._cf_healing:
-            need_attn = bool(st.get("cf_degraded")) or (not bool(st["cf_ok"]))
+            need_attn = bool(st.get("cf_degraded")) or (not t_online)
+            top_btn_labels = {
+                "cf_token": "重连隧道",
+                "cf_named_local": "重连隧道",
+                "cf_quick": "重启临时隧道",
+                "tailscale_funnel": "检查 Funnel",
+                "custom_external": "测试连通性",
+                "unconfigured": "立即配置",
+            }
             qt_core.set_btn_variant(self.btn_reconnect_tunnel, "amber" if need_attn else "")
-            self.btn_reconnect_tunnel.setText("重连隧道")
+            self.btn_reconnect_tunnel.setText(top_btn_labels.get(t_mode, "重连隧道"))
 
-        self.btn_auto.setText("开机自启: 已开启" if st["autostart"] else "开机自启: 未开启")
+        self.btn_auto.setText("开机自启: 已开启" if st.get("autostart") else "开机自启: 未开启")
         paused = bool(st.get("writes_paused", False))
         self.btn_pause_writes.setText("已冻结写入" if paused else "暂停写入")
         qt_core.set_btn_variant(self.btn_pause_writes, "danger" if paused else "")
@@ -3038,7 +3530,7 @@ class WinControlDesktopApp(QMainWindow):
         self.btn_checkpoints.setText(f"文件撤回 / 快照 ({cp_cnt})" if cp_cnt > 0 else "文件撤回 / 快照")
 
         cur_cfg = st.get("cfg") or qt_core.read_cfg()
-        self._highlight_profile_ui(st["profile"])
+        self._highlight_profile_ui(str(st.get("profile") or qt_core.get_profile(cur_cfg)))
         self._highlight_ui_mode_ui(st.get("ui_mode", "off"))
 
         now_m = time.monotonic()
@@ -3109,29 +3601,37 @@ class WinControlDesktopApp(QMainWindow):
             except Exception as exc:
                 qt_core.log_warn("refresh_delegate_snap", exc)
 
+        tst = st.get("tunnel") if isinstance(st.get("tunnel"), dict) else {}
+        t_online = bool(tst.get("online", st.get("cf_ok", False)))
+        t_wd_supported = bool(tst.get("watchdog_supported", False))
         now_m = time.monotonic()
         if (self._current_tab == "账号与接入") or (not self._delegate_probe) or ((now_m - self._last_cdp_probe_mono) >= 10.0):
             self._last_cdp_probe_mono = now_m
-            tunnel_ok = bool(st.get("cf_ok")) and bool(str(cfg.get("public_url", "")).strip())
             pub_url = str(cfg.get("public_url", "") or "")
+            tunnel_ok = t_online and bool(pub_url.strip())
             self._delegate_probe = [
                 cdp_driver.probe_account_readiness(a, tunnel_online=tunnel_ok, public_url=pub_url)
                 for a in delegate_cli.get_accounts(cfg)
             ]
             self._delegate_hosts = delegate_cli.scan_connected_hosts(cfg)
 
-        tw_decision = self._tunnel_watchdog.evaluate(
-            mcp_ok=bool(st["mcp_ok"]),
-            cf_ok=bool(st["cf_ok"]),
-            cf_token_configured=len(str(cfg.get("cloudflare_tunnel_token", "")).strip()) > 10,
-            public_url=str(cfg.get("public_url", "") or "").strip(),
-            log_path=LOG_DIR / "cloudflared.log",
-            enabled=bool(cfg.get("tunnel_watchdog_enabled", True)),
-            user_stopped=bool(self._user_stopped),
-            healing=bool(self._cf_healing),
-        )
-        st["cf_degraded"] = bool(tw_decision.degraded or self._cf_healing)
-        st["cf_degraded_label"] = tw_decision.degraded_label or ("假死自愈中..." if self._cf_healing else "")
+        if t_wd_supported:
+            tw_decision = self._tunnel_watchdog.evaluate(
+                mcp_ok=bool(st["mcp_ok"]),
+                cf_ok=t_online,
+                cf_token_configured=True,
+                public_url=str(cfg.get("public_url", "") or "").strip(),
+                log_path=LOG_DIR / "cloudflared.log",
+                enabled=bool(cfg.get("tunnel_watchdog_enabled", True)),
+                user_stopped=bool(self._user_stopped),
+                healing=bool(self._cf_healing),
+            )
+            st["cf_degraded"] = bool(tw_decision.degraded or self._cf_healing)
+            st["cf_degraded_label"] = tw_decision.degraded_label or ("假死自愈中..." if self._cf_healing else "")
+        else:
+            tw_decision = tunnel_watchdog.WatchdogDecision(action="none", reason="mode_watchdog_skipped", degraded=False, degraded_label="", summary_cn="")
+            st["cf_degraded"] = False
+            st["cf_degraded_label"] = ""
 
         probes_now = list(self._delegate_probe)
         hosts_now = list(self._delegate_hosts)
@@ -3152,7 +3652,7 @@ class WinControlDesktopApp(QMainWindow):
                     if heal_summary:
                         self._ui.call(lambda m=heal_summary: self._set_subtitle_flash(m, color="#fbbf24", auto_restore_sec=0))
                     if heal_action == "restart_tunnel":
-                        killed = qt_core.kill_cloudflared_processes()
+                        killed = qt_core.kill_cloudflared_processes(kind="named")
                         qt_core.append_tunnel_heal_log(f"terminated stale cloudflared pids={killed}")
                         time.sleep(1.0)
                     rc, _ = qt_core.run_ps("start-all.ps1", timeout=120)

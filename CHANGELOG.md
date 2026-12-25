@@ -4,6 +4,34 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.5.4] - 2026-12-25
+
+### 「连接与密码」新手零门槛重设计 + 三条内置一键向导 + 统一隧道后端引擎（保留老配置入口） (`tunnel_manager.py`, `qt_tunnel_wizards.py`, `tray_app.py`, `qt_core.py`, `settings_presets.py`, `server.py`, `start-all.ps1`, `stop-all.ps1`, `status.ps1`, `docs/manual/02-tunnel-cloudflare-tailscale.md`)
+- **告别“不知道该填什么、误改本地地址”的新手劝退体验（大白话）**：
+  - 重做了纯 Qt 6 原生 **「连接与密码」** 页面，用页内切换代替层层弹窗：
+    - **未配置态**：隐藏会误导人的 `http://127.0.0.1:8767/mcp`，直接展示清爽的三选一卡片（**Tailscale 免费永久地址** / **Cloudflare 10 秒临时体验** / **Cloudflare 域名全自动配置**），并在底部保留清晰的 **「老配置 / 手动填写 ▸」** 入口。
+    - **已配置态**：置顶高亮 **只读**「给 Gemini 填的连接地址」卡片（`复制地址` + `测试连通性`），配合当前连接方式状态卡（`更换连接方式` / 模式自适应重连或检查 / `断开连接` / 条件启用的断网自动重连开关）以及安全口令卡；点击「老配置 / 手动填写 ▸」随时进入完整手动配置视图。
+- **三条内置向导，把原本复杂的命令行和后台操作全自动化（大白话）**：
+  1. **Tailscale 免费永久地址（无域名首选）**：自动检测安装 → 登录态 → MagicDNS & HTTPS → 一键开启 Funnel，若首次未开 ACL 自动抓取官方确认链接并弹出浏览器按钮。
+  2. **Cloudflare 10 秒临时体验（免注册）**：一键生成临时 `trycloudflare.com` 公网地址，明确提示“重启后会变”并提供升级入口；实测遇到共享 IP 的 `HTTP 429` 限流时自动快速失败并引导切到 Tailscale。
+  3. **Cloudflare 域名全自动配置（零 Zero Trust 后台点击）**：采用本地托管 `--config .runtime\cf\config.yml` 模式，依次完成浏览器授权 → 输入域名 → 自动创建/复用隧道 → 绑定 DNS（遇冲突先弹窗确认再覆盖）→ 生成并校验 YAML → 后台拉起隧道并测通 `/health`。
+- **老用户零回归 & 完整隔离防护**：
+  - 旧版 `config.json` 无需迁移，运行时自动推断 `tunnel_mode`（有 `cloudflare_tunnel_token` → `cf_token`，仅有 `public_url` → `custom_external`，否则 `unconfigured`）。
+  - 保留「老配置 / 手动填写 ▸」子视图与全部原有字段，并新增智能粘贴清洗（支持从 `cloudflared service install eyJ...` 自动提取 Token、`public_url` 自动补齐/去尾斜杠）和 `← 返回连接概览`。
+- **技术细节**：
+  - **`tunnel_manager.py`（新增）**：统一抽象 6 种模式（`unconfigured` / `cf_named_local` / `cf_token` / `cf_quick` / `tailscale_funnel` / `custom_external`），提供 Tailscale 状态/Funnel 解析与 12s TTL 线程安全缓存、Cloudflare 本地 YAML 渲染与 `ingress validate`、Quick Tunnel URL/429 解析、公网 `/health` 诊断、Named/Quick PID 精准隔离（`classify_cloudflared_cmdline` / `find_cloudflared_pids_by_kind` / `kill_cloudflared_by_kind`）、模式切换清理与统一 `probe_tunnel_status()`。
+  - **`qt_tunnel_wizards.py`（新增）**：纯 `PySide6` Qt 6 原生向导（`QuickTunnelDialog`、`TailscaleWizardDialog`、`CloudflareAutoWizardDialog`），后台线程 + `UiDispatcher` 安全刷新，全程支持取消并回收子进程。
+  - **`tray_app.py`**：重写 `_build_cat_conn`（页内 `QStackedWidget` 三视图）；`ent_endpoint` 设为严格 `setReadOnly(True)`；顶部状态灯与按钮文案按模式自适应；`TunnelWatchdog` 仅在 `cf_token` / `cf_named_local` 下自动重启（`cf_quick` 禁用自动重启防域名漂移，`tailscale_funnel` / `custom_external` 跳过进程重启）；托盘菜单改走 `_current_endpoint_url()`，账号探活改读统一 `st["tunnel"]["online"]`；窗口标题与副标题同步为 `v0.5.4`。
+  - **`qt_core.py`**：`probe_runtime()` 接入 `tunnel_manager.probe_tunnel_status()` 输出 `st["tunnel"]` 并保留 `cf_ok` / `cf_pids` 兼容字段；`find_cloudflared_pids(kind=...)` / `kill_cloudflared_processes(kind=...)` 委托隔离实现。
+  - **`settings_presets.py` & `server.py`**：`FORBIDDEN_SCENE_KEYS` 增补 `tunnel_mode` / `tunnel_meta`（切换习惯预设绝不改动隧道配置）；`SENSITIVE_DIRS` 增补 `.runtime` 阻断 `.runtime/cf/`。
+  - **`start-all.ps1` / `stop-all.ps1` / `status.ps1`**：按 `tunnel_mode`（含旧配置推断）分发启动与状态展示，支持 `cf_token`、`cf_named_local`（兼容读取 `cf_config_path`/`cf_tunnel_id` 与 `config_path`/`tunnel_id`）、`tailscale_funnel`（常规停服不关闭系统级 Funnel）、`cf_quick`（开机不自启以免域名旋转）；`docs/manual/02-tunnel-cloudflare-tailscale.md` 新增置顶内置向导指引。
+  - **版本同步**：`delegate_cli.py` `APP_VERSION` 与 `tray_app.py` 标题/副标题同步至 `0.5.4`（`SKILL_VERSION` 保持 `0.4.10`，`BETA_LOOP_SKILL_VERSION` 保持 `0.5.3`）。
+  - **实测验证**：
+    - 离线回归 **129 项全绿**：`py_compile` 全过；`test_v054_tunnel_ux` **20/20 OK**（含实调 `cloudflared.exe ingress validate` 与 headless Qt 6 三视图校验）、`test_v050_beta_loop` **9/9 OK**、`test_v044_tunnel_watchdog` **6/6 OK**、`test_v051_settings_ux` **43/43 PASS**、`QT_QPA_PLATFORM=offscreen test_v052_qt_gui` **51/51 PASS**。
+    - 真机闭环 **5/5 全绿（零配置/进程冲突，测后完整还原）**：① 存量 `cf_token` 公网 `/health` HTTP 200 OK；② 1120×740 原生 Qt 6 三视图截图目检无裁切/重叠/溢出；③ Quick Tunnel HTTP 429 快速失败且不波及存量 Named Tunnel PID；④ Tailscale 探针与 12s 缓存命中（`168.1 ms → 0.006 ms`）；⑤ Tailscale Funnel 临时启用 → 公网 HTTPS `/health` HTTP 200 OK（与存量 CF 隧道共存无冲突）→ 自动 `disable_tailscale_funnel(443)` 完整还原。
+
+---
+
 ## [v0.5.3] - 2026-12-25
 
 ### 闭环状态机根治防绕过 + 反草率收敛（告别“两轮草草收口”）+ 桌面与浏览器输入焦点安全加固 (`loop_bus.py`, `delegate_cli.py`, `desktop_remote.py`, `cdp_driver.py`, `tray_app.py`)

@@ -131,6 +131,7 @@ SENSITIVE_DIRS = {
     ".gnupg",
     ".cloudflared",
     ".checkpoints",
+    ".runtime",
 }
 
 IGNORE_DIRS = {

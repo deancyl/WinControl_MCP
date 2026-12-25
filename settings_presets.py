@@ -10,6 +10,8 @@ SCENE_CUSTOM_LABEL = "我自己调"
 # Hard safety contract: scene presets may NEVER touch credentials, domains,
 # whitelisted folders, or machine-specific executable/output paths.
 FORBIDDEN_SCENE_KEYS: frozenset[str] = frozenset({
+    "tunnel_mode",
+    "tunnel_meta",
     "public_url",
     "bearer_token",
     "cloudflare_tunnel_token",
