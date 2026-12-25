@@ -1047,18 +1047,14 @@ def _normalize_cli_report(report: dict[str, Any], task: dict[str, Any] | None) -
     """Backfill Flow/billing metadata from task record and strip stale harvest_cmd even if server.py is older."""
     out = dict(report or {})
     if isinstance(task, dict):
-        for k in ("engine_used", "error_code", "submit_state", "charged", "next_action", "fallback_reason"):
-            if not out.get(k) and task.get(k):
-                out[k] = str(task[k])
-        for nk in ("quoted_credits", "credit_balance"):
-            if out.get(nk) is None and task.get(nk) is not None:
-                out[nk] = task[nk]
+        if not out.get("error_code") and task.get("error_code"):
+            out["error_code"] = str(task["error_code"])
+        task_bus.merge_media_meta(out, task, overwrite=False, include_baseline=False)
         if not out.get("videos") and isinstance(task.get("videos"), list) and task.get("videos"):
             out["videos"] = list(task["videos"])[:12]
     if out.get("status") != "completed":
-        sub_st = str(out.get("submit_state") or "")
-        err_cd = str(out.get("error_code") or "")
-        if sub_st in task_bus.NON_HARVESTABLE_SUBMIT_STATES or err_cd in task_bus.NON_HARVESTABLE_ERROR_CODES:
+        ok_hv, _ = task_bus.is_task_harvestable(out)
+        if not ok_hv:
             out.pop("harvest_cmd", None)
     return out
 
@@ -1155,12 +1151,41 @@ def cmd_harvest(args: argparse.Namespace) -> int:
         _print_result({"ok": False, "task_id": req_tid, "error": "该任务未记录 conversation_url，无法执行零额度拾取"}, args.format)
         return 2
 
-    sub_st = str(task.get("submit_state") or "").strip()
-    err_cd = str(task.get("error_code") or "").strip()
-    if str(task.get("status") or "") != "completed" and (
-        sub_st in task_bus.NON_HARVESTABLE_SUBMIT_STATES
-        or err_cd in task_bus.NON_HARVESTABLE_ERROR_CODES
-    ):
+    force_harvest = bool(getattr(args, "force", False))
+    if str(task.get("status") or "") == "completed" and not force_harvest:
+        has_intact_output = False
+        existing_media = list(task.get("videos") or []) + list(task.get("images") or [])
+        if existing_media:
+            for m in existing_media:
+                mp = str(m.get("path") or "") if isinstance(m, dict) else ""
+                if mp and Path(mp).is_file():
+                    has_intact_output = True
+                    break
+        elif str(task.get("report_path") or "") and Path(str(task.get("report_path"))).is_file():
+            has_intact_output = True
+        elif str(task.get("summary") or "").strip():
+            has_intact_output = True
+        if has_intact_output:
+            base_rep = (t_res.get("report") if req_tid and isinstance(t_res, dict) and isinstance(t_res.get("report"), dict) else None) or {
+                "ok": True,
+                "task_id": req_tid,
+                "status": "completed",
+                "exit_code": 0,
+                "summary": str(task.get("summary") or ""),
+                "images": list(task.get("images") or []),
+                "videos": list(task.get("videos") or []),
+                "files_changed": list(task.get("files_changed") or []),
+                "report_path": str(task.get("report_path") or ""),
+            }
+            rep_out = _normalize_cli_report(base_rep, task)
+            rep_out["ok"] = True
+            rep_out["already_completed"] = True
+            rep_out["exit_code"] = 0
+            _print_result(rep_out, args.format)
+            return 0
+
+    ok_hv, hv_reason = task_bus.is_task_harvestable(task)
+    if str(task.get("status") or "") != "completed" and not ok_hv:
         _print_result(
             {
                 "ok": False,
@@ -1168,12 +1193,51 @@ def cmd_harvest(args: argparse.Namespace) -> int:
                 "status": "failed",
                 "exit_code": 2,
                 "error_code": "harvest_not_submitted",
-                "submit_state": sub_st or "NotSent",
-                "error": "该任务从未成功提交生成（未发送/已拦截），禁止拾取以防误抓历史旧图，请直接重新发起生成。",
+                "submit_state": str(task.get("submit_state") or "NotSent"),
+                "reason": hv_reason,
+                "error": "该任务从未成功提交生成（未发送/已拦截/状态不可拾取），禁止拾取以防误抓历史旧图，请直接重新发起生成。",
             },
             args.format,
         )
         return 2
+
+    import cdp_flow
+
+    is_flow_harvest = (
+        cdp_flow._is_flow_url(conv_url)
+        or str(task.get("engine_used") or "").strip().lower() == "flow"
+    )
+    flow_rec: dict[str, Any] | None = None
+    flow_baseline_urls: list[str] = []
+    if is_flow_harvest:
+        flow_rec = receipt_store.get_receipt(req_tid)
+        task_has_baseline_key = "baseline_media_urls" in task
+        rec_has_baseline_key = isinstance(flow_rec, dict) and "baseline_media_urls" in flow_rec
+        baseline_missing = (
+            task.get("baseline_captured") is False
+            or (isinstance(flow_rec, dict) and flow_rec.get("baseline_captured") is False)
+            or (
+                bool(str(task.get("submit_state") or "").strip())
+                and not task_has_baseline_key
+                and not rec_has_baseline_key
+            )
+        )
+        if baseline_missing and not force_harvest:
+            _print_result(
+                {
+                    "ok": False,
+                    "task_id": req_tid,
+                    "status": "failed",
+                    "exit_code": 2,
+                    "error_code": "harvest_baseline_missing",
+                    "error": "该 Flow 任务缺少提交前的历史产物 baseline 快照，盲抓可能把旧图/其他任务产物串入当前任务（如需强制拾取请显式传 --force）。",
+                },
+                args.format,
+            )
+            return 2
+        flow_baseline_urls = list(task.get("baseline_media_urls") or [])
+        if not flow_baseline_urls and isinstance(flow_rec, dict) and isinstance(flow_rec.get("baseline_media_urls"), list):
+            flow_baseline_urls = list(flow_rec["baseline_media_urls"])
 
     acc_id = str(task.get("resolved_account") or task.get("account_id") or "")
     accounts = get_accounts(cfg)
@@ -1207,18 +1271,9 @@ def cmd_harvest(args: argparse.Namespace) -> int:
         if not is_safe_output_dir(hv_out_dir, app_dir=BASE_DIR):
             hv_out_dir = (hv_cwd / "outputs" / default_sub).resolve(strict=False)
 
-    import cdp_flow
-
-    is_flow_harvest = (
-        cdp_flow._is_flow_url(conv_url)
-        or str(task.get("engine_used") or "").strip().lower() == "flow"
-    )
     if is_flow_harvest:
-        baseline_urls = list(task.get("baseline_media_urls") or [])
-        if not baseline_urls:
-            rec = receipt_store.get_receipt(req_tid)
-            if isinstance(rec, dict) and isinstance(rec.get("baseline_media_urls"), list):
-                baseline_urls = list(rec["baseline_media_urls"])
+        claimed_other = receipt_store.get_claimed_asset_keys(conversation_url=conv_url, exclude_task_id=req_tid)
+        exclude_combined = {str(u) for u in flow_baseline_urls if u} | claimed_other
         tab = cdp_flow.open_or_reuse_flow_tab(port, project_url=conv_url)
         flow_out_dir = hv_out_dir or (hv_cwd / "outputs" / ("wincontrol_videos" if is_video_task else "wincontrol_images")).resolve(strict=False)
         hv = cdp_flow.harvest_flow_media(
@@ -1229,7 +1284,8 @@ def cmd_harvest(args: argparse.Namespace) -> int:
             cwd=hv_cwd,
             expected_aspect=str(task.get("aspect") or ""),
             wait_finish_sec=float(getattr(args, "wait_finish_sec", 30) or 30),
-            exclude_urls=set(str(u) for u in baseline_urls if u),
+            exclude_urls=exclude_combined,
+            expected_project_url=conv_url,
         )
     else:
         tab = cdp_driver.open_or_attach_conversation_tab(port, conv_url)
@@ -1273,7 +1329,13 @@ def cmd_harvest(args: argparse.Namespace) -> int:
             except Exception:
                 manifest_path_str = ""
         try:
-            receipt_store.mark_harvested(req_tid, images=hv_vids)
+            receipt_store.mark_harvested(
+                req_tid,
+                videos=hv_vids,
+                claimed_asset_keys=hv.get("claimed_media_urls"),
+                conversation_url=hv_conv_final,
+                media_kind="video",
+            )
         except Exception as exc:
             _stderr_warn("harvest_mark_harvested", exc)
     elif hv_imgs:
@@ -1294,7 +1356,13 @@ def cmd_harvest(args: argparse.Namespace) -> int:
             except Exception:
                 manifest_path_str = ""
         try:
-            receipt_store.mark_harvested(req_tid, images=hv_imgs)
+            receipt_store.mark_harvested(
+                req_tid,
+                images=hv_imgs,
+                claimed_asset_keys=hv.get("claimed_media_urls"),
+                conversation_url=hv_conv_final,
+                media_kind="image",
+            )
         except Exception as exc:
             _stderr_warn("harvest_mark_harvested", exc)
 
@@ -1907,6 +1975,7 @@ def build_parser() -> argparse.ArgumentParser:
     phv.add_argument("--list-pending", action="store_true", help="List 7-day pending media receipts awaiting zero-quota harvest")
     phv.add_argument("--clear-receipt", default="", help="Clear a local pending media receipt by task_id or 'all'")
     phv.add_argument("--no-manifest", action="store_true", help="Skip updating storyboard_manifest.json when harvesting images")
+    phv.add_argument("--force", action="store_true", help="Force re-harvest even if task is already completed or baseline snapshot is missing")
     phv.add_argument("--format", choices=["json", "text"], default="json")
     phv.set_defaults(func=cmd_harvest)
 

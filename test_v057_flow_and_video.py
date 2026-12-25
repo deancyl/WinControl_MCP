@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import os
 import sys
@@ -33,6 +34,8 @@ if str(BASE_DIR) not in sys.path:
 import cdp_flow
 import cdp_media
 import delegate_cli
+import redaction
+import task_bus
 import media_store
 import settings_presets
 import worker_executor
@@ -675,16 +678,13 @@ class TestFlowRootCauseFixesV057(unittest.TestCase):
         pressed = [p for m, p in events if m == "Input.dispatchMouseEvent" and isinstance(p, dict) and p.get("type") == "mousePressed"]
         self.assertEqual(len(pressed), 1)
         self.assertEqual(pressed[0].get("buttons"), 1)
+        released = [p for m, p in events if m == "Input.dispatchMouseEvent" and isinstance(p, dict) and p.get("type") == "mouseReleased"]
+        self.assertEqual(len(released), 1)
+        self.assertEqual(released[0].get("buttons"), 0)
 
-        # Even with legacy alias force_dom_click=True, still uses trusted mouse events and never b.click()
-        events.clear()
-        with mock.patch.object(cdp_flow, "dismiss_flow_overlays", return_value=False), \
-             mock.patch.object(cdp_flow, "_probe_flow_start_button", side_effect=_fake_probe):
-            ok_c2, err2 = cdp_flow._click_flow_start_generation(fake, force_dom_click=True, sleep_fn=lambda _: None)
-        self.assertTrue(ok_c2, err2)
-        for m, payload in events:
-            if m == "eval_js":
-                self.assertNotIn("b.click()", str(payload))
+        # Deprecated force_dom_click parameter must be removed from _click_flow_start_generation
+        import inspect
+        self.assertNotIn("force_dom_click", inspect.signature(cdp_flow._click_flow_start_generation).parameters)
 
     def test_run_flow_image_turn_rescue_uses_enter_then_direct_click_and_emits_baseline(self) -> None:
         fake = _FakeCdp()
@@ -692,8 +692,8 @@ class TestFlowRootCauseFixesV057(unittest.TestCase):
         seen_baseline: list[list[str]] = []
         click_modes: list[bool] = []
 
-        def _fake_click(_cdp, *, direct_center_click: bool = False, force_dom_click: bool = False, sleep_fn=None):
-            click_modes.append(bool(direct_center_click or force_dom_click))
+        def _fake_click(_cdp, *, direct_center_click: bool = False, sleep_fn=None):
+            click_modes.append(bool(direct_center_click))
             return True, ""
 
         with mock.patch.object(cdp_flow, "_ensure_flow_workspace", return_value=(True, "", "https://flow.google.com/project/p1")), \
@@ -947,6 +947,461 @@ class TestMultiAgentSkillUpgradeV057(unittest.TestCase):
         a2 = parser.parse_args(["install-rule", "--agent", "all", "--force", "--format", "json"])
         self.assertEqual(a2.agent, "all")
         self.assertTrue(a2.force)
+
+
+class TestV059RootCauseHardening(unittest.TestCase):
+    def test_ensure_window_visible_restores_minimized_window(self) -> None:
+        calls: list[tuple[str, dict | None]] = []
+
+        class _MinWinCdp:
+            def send(self, method: str, params: dict | None = None, timeout: float = 4.0):
+                calls.append((method, params))
+                if method == "Browser.getWindowForTarget":
+                    return {"windowId": 42}
+                return {}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 4.0):
+                return {"vis": "hidden", "w": 0, "h": 0}
+
+        import cdp_protocol
+        cli = object.__new__(cdp_protocol.CdpClient)
+        cli.send = _MinWinCdp().send  # type: ignore[method-assign]
+        cli.eval_js = _MinWinCdp().eval_js  # type: ignore[method-assign]
+        ok = cli.ensure_window_visible(sleep_fn=lambda _: None)
+        self.assertTrue(ok)
+        self.assertIn(("Browser.getWindowForTarget", {}), calls)
+        self.assertIn(("Browser.setWindowBounds", {"windowId": 42, "bounds": {"windowState": "normal"}}), calls)
+
+    def test_wait_flow_start_button_ready_waits_for_disabled_to_enable(self) -> None:
+        probes = [
+            {"found": True, "disabled": True, "occluded": False, "x": 1, "y": 1, "boxX": 0, "boxY": 0, "width": 20, "height": 20},
+            {"found": True, "disabled": True, "occluded": False, "x": 1, "y": 1, "boxX": 0, "boxY": 0, "width": 20, "height": 20},
+            {"found": True, "disabled": False, "occluded": False, "x": 10, "y": 20, "boxX": 0, "boxY": 10, "width": 20, "height": 20},
+        ]
+        with mock.patch.object(cdp_flow, "_probe_flow_start_button", side_effect=probes):
+            btn = cdp_flow._wait_flow_start_button_ready(_FakeCdp(), timeout_sec=3.0, sleep_fn=lambda _: None)
+        self.assertTrue(btn["found"])
+        self.assertFalse(btn["disabled"])
+        self.assertEqual(btn["x"], 10)
+
+    def test_network_request_monitor_confirms_post_and_recaptcha(self) -> None:
+        class _NetCdp(_FakeCdp):
+            def __init__(self, events: list[dict]) -> None:
+                super().__init__()
+                self._events = list(events)
+
+            def drain_events(self, method: str) -> list[dict]:
+                if method == "Network.requestWillBeSent":
+                    out = list(self._events)
+                    self._events.clear()
+                    return out
+                return []
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                return {"edLen": 100, "btnDisabled": False, "hasProgress": False}
+
+        # Telemetry POST ignored; generation POST immediately confirms accepted
+        c_post = _NetCdp([
+            {"params": {"request": {"method": "POST", "url": "https://play.google.com/log?format=json"}}},
+            {"params": {"request": {"method": "POST", "url": "https://flow.google.com/api/v1/generate"}}},
+        ])
+        ok, sig = cdp_flow._check_flow_submit_accepted(
+            c_post, editor_len_before=100, baseline_media=set(), media_kind="image", wait_sec=2.0, sleep_fn=lambda _: None
+        )
+        self.assertTrue(ok)
+        self.assertEqual(sig, "network_post_dispatched")
+
+        # reCAPTCHA reload in flight also prevents premature double-submit
+        c_cap = _NetCdp([
+            {"params": {"request": {"method": "POST", "url": "https://www.google.com/recaptcha/enterprise/reload?k=abc"}}},
+        ])
+        with mock.patch.object(cdp_flow, "_snapshot_flow_media_srcs", return_value=[]):
+            ok2, sig2 = cdp_flow._check_flow_submit_accepted(
+                c_cap, editor_len_before=100, baseline_media=set(), media_kind="image", wait_sec=1.0, sleep_fn=lambda _: None
+            )
+        self.assertTrue(ok2)
+        self.assertEqual(sig2, "recaptcha_in_flight")
+
+    def test_paid_video_fast_fails_when_network_armed_and_zero_signals(self) -> None:
+        click_mock = mock.MagicMock(return_value=(True, ""))
+
+        class _IdleVideoCdp(_FakeCdp):
+            def drain_events(self, method: str) -> list[dict]:
+                return []
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                if "btnFound" in expr:
+                    return {"edLen": 50, "btnFound": True, "btnDisabled": False, "hasProgress": False}
+                return {"edLen": 50, "btnDisabled": False, "hasProgress": False}
+
+        with mock.patch.object(cdp_flow, "_ensure_flow_workspace", return_value=(True, "", "https://flow.google.com/project/p1")), \
+             mock.patch.object(cdp_flow, "read_flow_credit_balance", return_value=1050), \
+             mock.patch.object(cdp_flow, "configure_flow_composer", return_value={
+                 "ok": True, "resolved_model": "Veo 3.1 - Lite", "quoted_credits": 10, "count": 1,
+             }), \
+             mock.patch.object(cdp_flow, "_snapshot_flow_media_srcs", return_value=[]), \
+             mock.patch.object(cdp_flow, "_insert_flow_prompt", return_value=True), \
+             mock.patch.object(cdp_flow, "_read_flow_editor_len", return_value=50), \
+             mock.patch.object(cdp_flow, "_click_flow_start_generation", click_mock):
+            res = cdp_flow.run_flow_video_turn(
+                ws_url="ws://flow",
+                prompt="ocean waves",
+                max_credits=30,
+                confirm_credits=10,
+                confirm_before_spend=True,
+                cdp_factory=lambda _: _IdleVideoCdp(),
+                sleep_fn=lambda _: None,
+            )
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["error_code"], "flow_submit_not_accepted")
+        self.assertEqual(res["submit_state"], cdp_flow.SubmitState.NOT_SENT)
+        self.assertEqual(res["charged"], "no")
+        self.assertEqual(click_mock.call_count, 1)  # NEVER clicked twice!
+
+    def test_canonical_flow_media_key_normalizes_signatures_and_sizes(self) -> None:
+        k1 = cdp_flow.canonical_flow_media_key("https://lh3.googleusercontent.com/asb/abc123=s512?token=old&expires=1")
+        k2 = cdp_flow.canonical_flow_media_key("https://lh3.googleusercontent.com/asb/abc123=w2048-h2048-rj?token=new&expires=2")
+        self.assertEqual(k1, k2)
+        k_a = cdp_flow.canonical_flow_media_key("https://flow.google.com/media?id=asset_a&sig=111")
+        k_b = cdp_flow.canonical_flow_media_key("https://flow.google.com/media?id=asset_b&sig=111")
+        k_a2 = cdp_flow.canonical_flow_media_key("https://flow.google.com/media?sig=222&id=asset_a")
+        self.assertEqual(k_a, k_a2)
+        self.assertNotEqual(k_a, k_b)
+
+    def test_task_bus_whitelist_harvestability(self) -> None:
+        ok1, _ = task_bus.is_task_harvestable({"status": "failed", "submit_state": "Accepted"})
+        self.assertTrue(ok1)
+        ok2, _ = task_bus.is_task_harvestable({"status": "failed", "submit_state": "Indeterminate"})
+        self.assertTrue(ok2)
+        ok3, _ = task_bus.is_task_harvestable({"status": "failed", "submit_state": "UnknownFutureState"})
+        self.assertFalse(ok3)
+        ok4, _ = task_bus.is_task_harvestable({"status": "failed", "error_code": "flow_ui_unavailable"})
+        self.assertFalse(ok4)
+        ok5, _ = task_bus.is_task_harvestable({"status": "rate_limited", "error_code": "gemini_5h_rate_limited"})
+        self.assertFalse(ok5)
+        ok6, _ = task_bus.is_task_harvestable({"status": "failed"})  # legacy task without submit_state
+        self.assertTrue(ok6)
+
+    def test_cmd_harvest_baseline_missing_claimed_exclusion_and_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir = Path(td) / ".runtime"
+            out_dir = Path(td) / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            img_ok = out_dir / "done.png"
+            img_ok.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 512)
+            conv_url = "https://flow.google.com/project/shared_p1"
+            fake_cfg = {"bind_host": "127.0.0.1", "bind_port": 8767, "delegate": {"accounts": [{"id": "acc_test_isolated", "cdp_port": 19999}]}}
+
+            # 1) Already-completed task short-circuits idempotently without CDP
+            done_task = {
+                "task_id": "t_done",
+                "status": "completed",
+                "execution_mode": "image_gen",
+                "engine_used": "flow",
+                "conversation_url": conv_url,
+                "images": [{"path": str(img_ok)}],
+                "summary": "ok",
+            }
+            class _GwMap(_FakeGateway):
+                def __init__(self, m):
+                    super().__init__()
+                    self._m = m
+                def get_task(self, tid: str):
+                    return True, {"task": self._m[tid]}
+
+            out_buf = io.StringIO()
+            args_done = argparse.Namespace(task_id="t_done", list_pending=False, force=False, format="json")
+            with mock.patch.object(delegate_cli, "load_config", return_value=fake_cfg), \
+                 mock.patch.object(delegate_cli, "GatewayClient", return_value=_GwMap({"t_done": done_task})), \
+                 mock.patch.object(delegate_cli, "RUNTIME_DIR", rt_dir), \
+                 mock.patch.object(cdp_flow, "open_or_reuse_flow_tab") as tab_spy, \
+                 mock.patch("sys.stdout", out_buf):
+                rc = delegate_cli.cmd_harvest(args_done)
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(out_buf.getvalue())["already_completed"])
+            tab_spy.assert_not_called()
+
+            # 2) Missing baseline blocks blind harvest unless --force is passed
+            miss_task = {
+                "task_id": "t_miss",
+                "status": "failed",
+                "execution_mode": "image_gen",
+                "engine_used": "flow",
+                "submit_state": "Indeterminate",
+                "baseline_captured": False,
+                "conversation_url": conv_url,
+                "cwd": td,
+            }
+            out_buf2 = io.StringIO()
+            args_miss = argparse.Namespace(task_id="t_miss", list_pending=False, force=False, format="json")
+            with mock.patch.object(delegate_cli, "load_config", return_value=fake_cfg), \
+                 mock.patch.object(delegate_cli, "GatewayClient", return_value=_GwMap({"t_miss": miss_task})), \
+                 mock.patch.object(delegate_cli, "RUNTIME_DIR", rt_dir), \
+                 mock.patch.object(delegate_cli, "_ensure_account_chrome") as chrome_spy, \
+                 mock.patch("sys.stdout", out_buf2):
+                rc2 = delegate_cli.cmd_harvest(args_miss)
+            self.assertEqual(rc2, 2)
+            self.assertEqual(json.loads(out_buf2.getvalue())["error_code"], "harvest_baseline_missing")
+            chrome_spy.assert_not_called()
+
+            # 3) Assets claimed by another task in the same Flow project are excluded from harvest_flow_media
+            rs = media_store.MediaReceiptStore(rt_dir)
+            rs.mark_harvested(
+                "t_other",
+                images=[{"path": str(img_ok)}],
+                claimed_asset_keys=["https://lh3.googleusercontent.com/asb/claimed_by_b"],
+                conversation_url=conv_url,
+                media_kind="image",
+            )
+            hv_task = {
+                "task_id": "t_a",
+                "status": "failed",
+                "resolved_account": "acc1",
+                "execution_mode": "image_gen",
+                "engine_used": "flow",
+                "submit_state": "Indeterminate",
+                "baseline_captured": True,
+                "baseline_media_urls": ["https://lh3.googleusercontent.com/asb/old_0"],
+                "conversation_url": conv_url,
+                "cwd": td,
+                "output_dir": str(out_dir),
+            }
+            hv_spy = mock.MagicMock(return_value={"ok": False, "exit_code": 1, "error_code": "no_new_media_found"})
+            args_hv = argparse.Namespace(task_id="t_a", list_pending=False, force=False, no_manifest=True, wait_finish_sec=5, format="json")
+            with mock.patch.object(delegate_cli, "load_config", return_value=fake_cfg), \
+                 mock.patch.object(delegate_cli, "GatewayClient", return_value=_GwMap({"t_a": hv_task})), \
+                 mock.patch.object(delegate_cli, "RUNTIME_DIR", rt_dir), \
+                 mock.patch.object(delegate_cli, "_ensure_account_chrome", return_value=(True, "ok")), \
+                 mock.patch.object(cdp_flow, "open_or_reuse_flow_tab", return_value={"webSocketDebuggerUrl": "ws://flow"}), \
+                 mock.patch.object(cdp_flow, "harvest_flow_media", hv_spy), \
+                 mock.patch("sys.stdout", io.StringIO()):
+                delegate_cli.cmd_harvest(args_hv)
+            passed_excl = hv_spy.call_args.kwargs["exclude_urls"]
+            self.assertIn("https://lh3.googleusercontent.com/asb/old_0", passed_excl)
+            self.assertIn("https://lh3.googleusercontent.com/asb/claimed_by_b", passed_excl)
+
+    def test_video_receipt_parity_dry_run_roundtrip_and_video_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir = Path(td) / ".runtime"
+            # 1) Flow video branch records pending receipt visible in list_pending
+            ctx = TestWorkerRoutingAndCliV057()._make_ctx(
+                Path(td), task_id="t_vid_rec", exec_mode="video_gen", video_engine_policy="flow_only"
+            )
+            gw = _FakeGateway()
+
+            def _fake_flow_vid(**kwargs):
+                kwargs["on_conversation_url"]("https://flow.google.com/project/vp1")
+                kwargs["on_baseline_media"](["https://flow.google.com/vid/old1"])
+                kwargs["on_submit_state"]("Indeterminate")
+                return {
+                    "status": "failed",
+                    "exit_code": 1,
+                    "error_code": "hard_timeout",
+                    "engine_used": "flow",
+                    "submit_state": "Indeterminate",
+                    "charged": "maybe",
+                    "quoted_credits": 10,
+                    "credit_balance": 1050,
+                    "next_action": "reconcile",
+                    "error": "timeout",
+                }
+
+            with mock.patch.object(delegate_cli, "RUNTIME_DIR", rt_dir), \
+                 mock.patch.object(cdp_flow, "open_or_reuse_flow_tab", return_value={"webSocketDebuggerUrl": "ws://flow"}), \
+                 mock.patch.object(cdp_flow, "run_flow_video_turn", side_effect=_fake_flow_vid):
+                rc = worker_executor._execute_video_gen_branch(
+                    ctx, {"prompt": "sea", "output_dir": str(Path(td) / "vout")},
+                    argparse.Namespace(max_wait_sec=30), {}, gw, [], lambda _: None
+                )
+            self.assertEqual(rc, 1)
+            pending = media_store.MediaReceiptStore(rt_dir).list_pending()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["task_id"], "t_vid_rec")
+            self.assertEqual(pending[0]["media_kind"], "video")
+            self.assertTrue(pending[0]["baseline_captured"])
+
+            # 2) dry_run survives TaskBus.report_task_done -> build_compact_report -> _normalize_cli_report
+            #    and videos[] metadata is redacted
+            tb = task_bus.TaskBus(rt_dir, redaction.SecretRedactor())
+            t = tb.create_task(prompt="quote", cwd=td, host_agent="cli")
+            tid = t["task_id"]
+            tb.report_task_done(
+                tid,
+                status="completed",
+                summary="dry run",
+                engine_used="flow",
+                dry_run=True,
+                quoted_credits=10,
+                videos=[{"path": "out/v.mp4", "note": "Bearer sk-1234567890abcdefghijklmnop"}],
+            )
+            t_after = tb.get_task(tid)
+            self.assertIsNotNone(t_after)
+            self.assertTrue(t_after["dry_run"])
+            self.assertNotIn("sk-1234567890abcdefghijklmnop", json.dumps(t_after["videos"]))
+            rep = tb.build_compact_report(t_after)
+            self.assertTrue(rep.get("dry_run"))
+            norm_rep = delegate_cli._normalize_cli_report({}, t_after)
+            self.assertTrue(norm_rep.get("dry_run"))
+
+    def test_detect_flow_page_blocker_catches_localized_service_login_link(self) -> None:
+        class _AboutCdp(_FakeCdp):
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 6.0):
+                return {
+                    "url": "https://flow.google.com/about",
+                    "text": "Google Flow 您的专属 AI 创意工作室 使用 Google Flow 创建",
+                    "hasServiceLoginLink": True,
+                }
+
+        code, msg = cdp_flow._detect_flow_page_blocker(_AboutCdp())
+        self.assertEqual(code, "flow_auth_required")
+        self.assertIn("登录", msg)
+
+    def test_dedicated_flow_workspace_store_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt = Path(td) / ".runtime"
+            self.assertEqual(cdp_flow.load_dedicated_flow_project_url(rt, "acc_a"), "")
+            url_a = "https://flow.google.com/project/11111111-aaaa-bbbb-cccc-222222222222"
+            cdp_flow.save_dedicated_flow_project_url(rt, "acc_a", url_a)
+            self.assertEqual(cdp_flow.load_dedicated_flow_project_url(rt, "acc_a"), url_a)
+            self.assertEqual(cdp_flow.load_dedicated_flow_project_url(rt, "acc_b"), "")
+            cdp_flow.clear_dedicated_flow_project_url(rt, "acc_a")
+            self.assertEqual(cdp_flow.load_dedicated_flow_project_url(rt, "acc_a"), "")
+
+    def test_ensure_flow_workspace_never_reuses_personal_project_and_creates_dedicated(self) -> None:
+        state = {"url": "https://flow.google.com/project/user-personal-proj", "navs": [], "clicked_new": False}
+
+        class _FlowWsCdp(_FakeCdp):
+            def send(self, method: str, params: dict | None = None, timeout: float = 5.0):
+                if method == "Page.navigate":
+                    target = str((params or {}).get("url") or "")
+                    state["navs"].append(target)
+                    state["url"] = target
+                return {}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                if "location.href || ''" in expr:
+                    return state["url"]
+                if "hasServiceLoginLink" in expr:
+                    return {"url": state["url"], "text": "", "hasServiceLoginLink": False}
+                if "document.title" in expr:
+                    return "Jan 01 - 00:00 | Flow"
+                if "ProseMirror" in expr and "Settings trigger" in expr:
+                    return True
+                if "wantTitle" in expr:
+                    state["clicked_new"] = True
+                    state["url"] = "https://flow.google.com/project/new-wincontrol-uuid"
+                    return {"action": "clicked_new"}
+                return {}
+
+        with mock.patch.object(cdp_flow, "dismiss_flow_overlays", return_value=False), \
+             mock.patch.object(cdp_flow, "_try_rename_flow_project", return_value=True) as ren_spy:
+            ok, err, url = cdp_flow._ensure_flow_workspace(
+                _FlowWsCdp(),
+                dedicated_project_url="",
+                create_dedicated=True,
+                sleep_fn=lambda _: None,
+            )
+        self.assertTrue(ok, err)
+        self.assertEqual(url, "https://flow.google.com/project/new-wincontrol-uuid")
+        self.assertTrue(state["clicked_new"])
+        self.assertIn("https://flow.google.com/", state["navs"])
+        ren_spy.assert_called_once()
+
+    def test_ensure_flow_workspace_navigates_to_saved_dedicated_project(self) -> None:
+        saved_url = "https://flow.google.com/project/wc-saved-uuid"
+        state = {"url": "https://flow.google.com/project/user-personal-proj", "navs": []}
+
+        class _SavedWsCdp(_FakeCdp):
+            def send(self, method: str, params: dict | None = None, timeout: float = 5.0):
+                if method == "Page.navigate":
+                    target = str((params or {}).get("url") or "")
+                    state["navs"].append(target)
+                    state["url"] = target
+                return {}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                if "location.href || ''" in expr:
+                    return state["url"]
+                if "hasServiceLoginLink" in expr:
+                    return {"url": state["url"], "text": "", "hasServiceLoginLink": False}
+                if "ProseMirror" in expr and "Settings trigger" in expr:
+                    return True
+                return {}
+
+        with mock.patch.object(cdp_flow, "dismiss_flow_overlays", return_value=False):
+            ok, err, url = cdp_flow._ensure_flow_workspace(
+                _SavedWsCdp(),
+                dedicated_project_url=saved_url,
+                create_dedicated=True,
+                sleep_fn=lambda _: None,
+            )
+        self.assertTrue(ok, err)
+        self.assertEqual(url, saved_url)
+        self.assertEqual(state["navs"], [saved_url])
+
+    def test_ensure_flow_workspace_reuses_existing_titled_card_on_home(self) -> None:
+        wc_url = "https://flow.google.com/project/wc-existing-uuid"
+        state = {"url": "https://flow.google.com/", "navs": []}
+
+        class _HomeCardCdp(_FakeCdp):
+            def send(self, method: str, params: dict | None = None, timeout: float = 5.0):
+                if method == "Page.navigate":
+                    target = str((params or {}).get("url") or "")
+                    state["navs"].append(target)
+                    state["url"] = target
+                return {}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                if "location.href || ''" in expr:
+                    return state["url"]
+                if "hasServiceLoginLink" in expr:
+                    return {"url": state["url"], "text": "", "hasServiceLoginLink": False}
+                if "wantTitle" in expr:
+                    return {"action": "nav_dedicated", "url": wc_url}
+                if "ProseMirror" in expr and "Settings trigger" in expr:
+                    return True
+                return {}
+
+        with mock.patch.object(cdp_flow, "dismiss_flow_overlays", return_value=False):
+            ok, err, url = cdp_flow._ensure_flow_workspace(
+                _HomeCardCdp(),
+                dedicated_project_url="",
+                create_dedicated=True,
+                sleep_fn=lambda _: None,
+            )
+        self.assertTrue(ok, err)
+        self.assertEqual(url, wc_url)
+        self.assertEqual(state["navs"], [wc_url])
+
+    def test_try_flow_image_turn_persists_and_reuses_dedicated_project_url(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir = Path(td) / ".runtime"
+            dedicated = "https://flow.google.com/project/wc-persisted-01"
+            seen_ded: list[str] = []
+            ctx = TestWorkerRoutingAndCliV057()._make_ctx(Path(td), task_id="t_ded_1", image_engine_policy="flow_only")
+            gw = _FakeGateway()
+
+            def _fake_turn(**kwargs):
+                seen_ded.append(str(kwargs.get("dedicated_project_url") or ""))
+                kwargs["on_conversation_url"](dedicated)
+                return {
+                    "status": "completed",
+                    "exit_code": 0,
+                    "engine_used": "flow",
+                    "submit_state": "Accepted",
+                    "images": [],
+                    "conversation_url": dedicated,
+                }
+
+            with mock.patch.object(delegate_cli, "RUNTIME_DIR", rt_dir), \
+                 mock.patch.object(cdp_flow, "open_or_reuse_flow_tab", return_value={"webSocketDebuggerUrl": "ws://flow"}) as tab_spy, \
+                 mock.patch.object(cdp_flow, "run_flow_image_turn", side_effect=_fake_turn):
+                worker_executor._try_flow_image_turn(ctx, {"prompt": "cat"}, gw, lambda _: None, lambda _: None)
+                self.assertEqual(cdp_flow.load_dedicated_flow_project_url(rt_dir, ctx.acc_id), dedicated)
+                worker_executor._try_flow_image_turn(ctx, {"prompt": "dog"}, gw, lambda _: None, lambda _: None)
+
+            self.assertEqual(seen_ded, ["", dedicated])
+            self.assertEqual(tab_spy.call_args_list[1].kwargs.get("project_url"), dedicated)
 
 
 if __name__ == "__main__":

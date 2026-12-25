@@ -60,6 +60,11 @@ ACTIVE_STATES: frozenset[str] = frozenset({
     "awaiting_human",
 })
 
+HARVESTABLE_SUBMIT_STATES: frozenset[str] = frozenset({
+    "Accepted",
+    "Indeterminate",
+})
+
 NON_HARVESTABLE_SUBMIT_STATES: frozenset[str] = frozenset({
     "NotSent",
     "RefusedNotBilled",
@@ -67,12 +72,93 @@ NON_HARVESTABLE_SUBMIT_STATES: frozenset[str] = frozenset({
 
 NON_HARVESTABLE_ERROR_CODES: frozenset[str] = frozenset({
     "flow_submit_not_accepted",
+    "flow_ui_unavailable",
     "credit_guard_blocked",
     "flow_auth_required",
     "flow_geo_blocked",
     "flow_quota_exhausted",
     "video_engine_disabled",
+    "gemini_5h_rate_limited",
 })
+
+# Single-source-of-truth media/billing metadata contract shared across worker, server, TaskBus, and CLI.
+MEDIA_STRING_META_KEYS: tuple[str, ...] = (
+    "engine_used",
+    "submit_state",
+    "charged",
+    "next_action",
+    "fallback_reason",
+)
+MEDIA_INT_META_KEYS: tuple[str, ...] = (
+    "quoted_credits",
+    "credit_balance",
+)
+MEDIA_BOOL_META_KEYS: tuple[str, ...] = (
+    "dry_run",
+    "baseline_captured",
+)
+MEDIA_LIST_META_KEYS: tuple[str, ...] = (
+    "baseline_media_urls",
+)
+BASELINE_MEDIA_MAX_ITEMS = 200
+
+
+def is_task_harvestable(task: dict[str, Any]) -> tuple[bool, str]:
+    """Fail-closed whitelist check for whether a task is eligible for zero-quota harvest."""
+    if str(task.get("status") or "").strip() == "completed":
+        return False, "already_completed"
+    sub_st = str(task.get("submit_state") or "").strip()
+    err_cd = str(task.get("error_code") or "").strip()
+    if sub_st:
+        if sub_st in HARVESTABLE_SUBMIT_STATES:
+            return True, ""
+        return False, f"submit_state:{sub_st}"
+    if err_cd in NON_HARVESTABLE_ERROR_CODES:
+        return False, f"error_code:{err_cd}"
+    return True, ""
+
+
+def extract_media_meta(src: dict[str, Any] | None, *, include_baseline: bool = True) -> dict[str, Any]:
+    """Extract normalized media/billing metadata keys from a turn, request body, or task dict."""
+    if not isinstance(src, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k in MEDIA_STRING_META_KEYS:
+        v = src.get(k)
+        if v is not None and str(v) != "":
+            out[k] = str(v)
+    for k in MEDIA_INT_META_KEYS:
+        if src.get(k) is not None:
+            out[k] = src[k]
+    for k in MEDIA_BOOL_META_KEYS:
+        if isinstance(src.get(k), bool):
+            out[k] = src[k]
+    if include_baseline:
+        for k in MEDIA_LIST_META_KEYS:
+            v = src.get(k)
+            if isinstance(v, list):
+                out[k] = [str(u) for u in v[:BASELINE_MEDIA_MAX_ITEMS] if u]
+    return out
+
+
+def merge_media_meta(
+    dst: dict[str, Any],
+    src: dict[str, Any] | None,
+    *,
+    overwrite: bool = False,
+    include_baseline: bool = False,
+) -> dict[str, Any]:
+    """Merge normalized media/billing metadata into `dst` without duplicating key lists."""
+    extracted = extract_media_meta(src, include_baseline=include_baseline)
+    for k, v in extracted.items():
+        if overwrite:
+            dst[k] = v
+        elif k in MEDIA_INT_META_KEYS or k in MEDIA_BOOL_META_KEYS or k in MEDIA_LIST_META_KEYS:
+            if dst.get(k) is None:
+                dst[k] = v
+        elif not dst.get(k):
+            dst[k] = v
+    return dst
 
 
 def _atomic_write_text(path: Path, raw: str, *, retries: int = 3) -> None:
@@ -498,6 +584,9 @@ class TaskBus:
         quoted_credits: int | None = None,
         credit_balance: int | None = None,
         fallback_reason: str = "",
+        dry_run: bool | None = None,
+        baseline_captured: bool | None = None,
+        baseline_media_urls: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Called by Gemini Web (`win_report_task_done`) or Bundle Fallback runner."""
         norm_status = status if status in TERMINAL_STATES else "completed"
@@ -514,6 +603,7 @@ class TaskBus:
         red_files, c5 = self.redactor.redact_json(list(files_changed or []))
         red_cmds, c6 = self.redactor.redact_json(list(commands_run or []))
         red_images, c7 = self.redactor.redact_json(list(images)) if images is not None else (None, 0)
+        red_videos, c8 = self.redactor.redact_json(list(videos)) if videos is not None else (None, 0)
 
         with self._lock:
             if task_id not in self._tasks:
@@ -553,31 +643,34 @@ class TaskBus:
                 t["error_code"] = ""
             if red_images is not None:
                 t["images"] = red_images
-            if videos is not None:
-                t["videos"] = list(videos)
+            if red_videos is not None:
+                t["videos"] = red_videos
             if manifest_path:
                 t["manifest_path"] = str(manifest_path)
             if image_tool_activated is not None:
                 t["image_tool_activated"] = bool(image_tool_activated)
-            if engine_used:
-                t["engine_used"] = str(engine_used)
-            if submit_state:
-                t["submit_state"] = str(submit_state)
-            if charged:
-                t["charged"] = str(charged)
-            if next_action:
-                t["next_action"] = str(next_action)
-            if quoted_credits is not None:
-                t["quoted_credits"] = quoted_credits
-            if credit_balance is not None:
-                t["credit_balance"] = credit_balance
-            if fallback_reason:
-                t["fallback_reason"] = str(fallback_reason)
+            merge_media_meta(
+                t,
+                {
+                    "engine_used": engine_used,
+                    "submit_state": submit_state,
+                    "charged": charged,
+                    "next_action": next_action,
+                    "quoted_credits": quoted_credits,
+                    "credit_balance": credit_balance,
+                    "fallback_reason": fallback_reason,
+                    "dry_run": dry_run,
+                    "baseline_captured": baseline_captured,
+                    "baseline_media_urls": baseline_media_urls,
+                },
+                overwrite=True,
+                include_baseline=True,
+            )
             t["exit_code"] = int(exit_code)
             t["human_event"] = None
             t["finished_at"] = now
             t["updated_at"] = now
-            t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + c1 + c2 + c3 + c4 + c5 + c6 + c7
+            t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8
             self._compact_terminal_task(t)
             self._last_hb_persist.pop(task_id, None)
             self._save_tasks_locked()
@@ -933,13 +1026,7 @@ class TaskBus:
             report["images"] = list(task["images"])[:12]
         if isinstance(task.get("videos"), list) and task.get("videos"):
             report["videos"] = list(task["videos"])[:12]
-        for meta_k in ("engine_used", "submit_state", "charged", "next_action", "fallback_reason"):
-            if task.get(meta_k):
-                report[meta_k] = str(task[meta_k])
-        if task.get("quoted_credits") is not None:
-            report["quoted_credits"] = task["quoted_credits"]
-        if task.get("credit_balance") is not None:
-            report["credit_balance"] = task["credit_balance"]
+        merge_media_meta(report, task, overwrite=True, include_baseline=False)
         if task.get("manifest_path"):
             report["manifest_path"] = str(task["manifest_path"])
         if task.get("image_tool_activated") is not None:
@@ -958,14 +1045,7 @@ class TaskBus:
             report["next_steps"] = str(task["next_steps"])
         if task.get("conversation_url"):
             report["conversation_url"] = str(task["conversation_url"])
-            sub_st = str(task.get("submit_state") or "")
-            err_cd = str(task.get("error_code") or "")
-            if (
-                task.get("status") != "completed"
-                and task.get("task_id")
-                and sub_st not in NON_HARVESTABLE_SUBMIT_STATES
-                and err_cd not in NON_HARVESTABLE_ERROR_CODES
-            ):
+            if task.get("task_id") and is_task_harvestable(task)[0]:
                 report["harvest_cmd"] = f"wincontrol harvest {task['task_id']} --format json"
         if task.get("diag_path"):
             report["diag_path"] = str(task["diag_path"])

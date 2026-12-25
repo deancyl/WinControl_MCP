@@ -4,6 +4,45 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.5.9] - 2026-12-25
+
+### Google Flow 专属项目隔离（不污染个人项目） (`cdp_flow.py`, `worker_executor.py`, `delegate_cli.py`)
+- **白话**：自动在 Flow 中新建并长期复用专属项目（默认 `WinControl MCP`），不再把自动生成的图片/视频放进用户已有的个人项目；如果专属项目被删除会自动重建，拾取时也会精准切回对应项目。
+- **技术细节**：
+  - 按账号在 `.runtime/flow_workspace.json` 持久化专属项目 URL（仅元数据、零凭据）：新增 `extract_flow_project_id`、`load_dedicated_flow_project_url`、`save_dedicated_flow_project_url`、`clear_dedicated_flow_project_url`；
+  - `_ensure_flow_workspace(..., create_dedicated=True, dedicated_title="WinControl MCP")` 遇个人项目自动退回 Flow 首页，优先复用标题含 `WinControl MCP` 的已有卡片，否则点击 `New project` / `新建项目` / `创建项目` 新建并尽力自动重命名（失败不阻塞出图）；
+  - `run_flow_image_turn` / `run_flow_video_turn` 默认开启 `create_dedicated=True`；`worker_executor.py` 在 `_on_conv` 回调中自动持久化新建项目 URL；
+  - `harvest_flow_media` 新增 `expected_project_url`，拾取前自动校验并切回对应项目。
+
+### Flow 提交可靠性根治：窗口自愈、按钮就绪等待与被动网络观测 (`cdp_protocol.py`, `cdp_flow.py`)
+- **白话**：即使后台浏览器被系统最小化或隐藏，也能自动恢复可见再操作；输完提示词或传完参考图会等按钮真正可点再提交；用只读方式观测浏览器自己发出的生成请求，既避免慢响应误判重发，也让付费视频在首击真被吞时几秒内快败而不用干等 6 分钟（付费视频仍严守绝不二次点击底线）；中文等多语言未登录落地页也能立刻识别提示登录。
+- **技术细节**：
+  - `cdp_protocol.py`：`mouseReleased` 补齐 `buttons: 0`；新增 `CdpClient.trusted_click(...)` 与 `CdpClient.ensure_window_visible(...)`（标准 CDP `Browser.getWindowForTarget` + `Browser.setWindowBounds(windowState="normal")`）；
+  - 移除废弃参数 `force_dom_click`；新增 `_wait_flow_start_button_ready`、`_insert_flow_prompt` 空写单次静默重试、`_submit_flow_prompt_via_enter` 按钮可用性校验与文末光标定位；
+  - 新增被动只读 `_arm_flow_network_monitor` / `_inspect_flow_network_submit_signal`（观测 `Network.requestWillBeSent` 生成 POST 与 `recaptcha/enterprise` 信号，无任何私有 RPC 重放或篡改），接入 `_check_flow_submit_accepted`（加 `max_polls` 上界）；
+  - 付费视频点击后在 `try:` 内增加 8s 被动只读观测（**零重试**），仅在监听就绪、零 POST、编辑器未清空且按钮仍空闲时快败返回 `NOT_SENT` / `flow_submit_not_accepted`；
+  - `_detect_flow_page_blocker` 补充检测非 `/project/` 页面上的 `a[href*='accounts.google.com/ServiceLogin']`；抽出 `_make_flow_result` 统一结果工厂收敛重复返回字典。
+
+### 防串图护栏闭环与跨任务隔离、视频回执对齐 (`cdp_flow.py`, `media_store.py`, `task_bus.py`, `worker_executor.py`, `delegate_cli.py`)
+- **白话**：彻底封堵 4 类串图与漏拾取死角——链接签名刷新照样能识别旧图、缺历史基线直接拒绝盲抓（且不再乱拉起浏览器）、同项目里其他任务已认领的成图绝不会被误抓、已完成任务重复点拾取直接复用本地结果；付费视频超时也能在 `--list-pending` 待取回列表中查到。
+- **技术细节**：
+  - 新增 `canonical_flow_media_key` 剥离易变签名 query 与 Google `=s512`/`=w2048-...` 尺寸后缀，保留稳定身份参数；基线快照上限提升至 200 并引入 `baseline_captured` 哨兵；
+  - `MediaReceiptStore` 补齐 `media_kind`、`baseline_captured`、`submit_state`、`claimed_asset_keys` 及 `get_claimed_asset_keys(conversation_url=..., exclude_task_id=...)`；`list_pending` 过滤 `NotSent`/`RefusedNotBilled`；
+  - `worker_executor.py` 抽出共享 `_make_flow_callbacks` 统一图片/视频双轨回执生命周期、提交态同步与外层异常状态保留；
+  - `delegate_cli.py` 新增 `harvest --force`、已完成且产物完好任务幂等短路（`already_completed: true`），并将 `harvest_baseline_missing` 拦截前移至 `_ensure_account_chrome` 之前；拾取排除集合合并 `baseline ∪ 其他任务已认领资产键`。
+
+### 跨层单一元数据契约与白名单可拾取状态机 (`task_bus.py`, `server_internal_api.py`, `worker_executor.py`, `delegate_cli.py`)
+- **白话**：把原先分散在 6 个文件里手工同步的引擎/扣费/状态字段收口到同一份契约定义，补齐视频干跑 `dry_run` 透传与 `videos` 脱敏，并把可拾取判断从黑名单反转为白名单防止以后漏网。
+- **技术细节**：
+  - `task_bus.py` 新增白名单 `HARVESTABLE_SUBMIT_STATES = {"Accepted", "Indeterminate"}` 与 `is_task_harvestable(task)`，`NON_HARVESTABLE_ERROR_CODES` 补入 `flow_ui_unavailable`、`gemini_5h_rate_limited`；
+  - 定义单一契约常量表及 `extract_media_meta` / `merge_media_meta`，`TaskBus.report_task_done`、`build_compact_report`、`server_internal_api.py` 与 `_normalize_cli_report` 全部共用同一份定义；
+  - `TaskBus.report_task_done` 支持 `dry_run`、`baseline_captured`、`baseline_media_urls`，并对 `videos` 执行 `SecretRedactor.redact_json`。
+
+### 回归测试验收 (`test_v057_flow_and_video.py`)
+- 离线回归全绿：`py_compile`（`-W error::DeprecationWarning`）零警告通过；`test_v057_flow_and_video.py` 扩至 **43/43 OK**，联合既有套件（`test_v040_image_mode` / `test_v042_craft_flow_bridge` / `test_v043_agent_image_routing` / `test_v054_scheme_a`）共 **70/70 OK**；`test_v033_cdp_resilience.py` **15/15 PASS**；`test_v052_qt_gui.py` **51/51 PASS**；合规扫描通过。
+
+---
+
 ## [v0.5.8] - 2026-12-25
 
 ### Google Flow 信任提交可靠性根治 (`cdp_protocol.py`, `cdp_flow.py`)

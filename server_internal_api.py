@@ -530,13 +530,7 @@ async def _handle_internal_delegate(
             videos=body.get("videos") if isinstance(body.get("videos"), list) else None,
             manifest_path=str(body.get("manifest_path", "") or ""),
             image_tool_activated=body.get("image_tool_activated") if isinstance(body.get("image_tool_activated"), bool) else None,
-            engine_used=str(body.get("engine_used", "") or ""),
-            submit_state=str(body.get("submit_state", "") or ""),
-            charged=str(body.get("charged", "") or ""),
-            next_action=str(body.get("next_action", "") or ""),
-            quoted_credits=body.get("quoted_credits"),
-            credit_balance=body.get("credit_balance"),
-            fallback_reason=str(body.get("fallback_reason", "") or ""),
+            **task_bus.extract_media_meta(body, include_baseline=True),
         )
         if not t:
             return JSONResponse({"ok": False, "error": "task_not_found"}, status_code=404)

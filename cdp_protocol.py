@@ -516,9 +516,71 @@ class CdpClient:
         sleep_fn(random.uniform(0.025, 0.055))
         self.send(
             "Input.dispatchMouseEvent",
-            {"type": "mouseReleased", "x": tx, "y": ty, "button": "left", "clickCount": 1},
+            {"type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1},
             timeout=10.0,
         )
+
+    def trusted_click(
+        self,
+        x: float,
+        y: float,
+        *,
+        human: bool = True,
+        box: dict[str, float] | None = None,
+        steps: int | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Dispatch a trusted left click (`buttons: 1` down, `buttons: 0` up)."""
+        if human:
+            self.human_move_and_click(x, y, box=box, steps=steps, sleep_fn=sleep_fn)
+            return
+        tx, ty = float(x), float(y)
+        self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": tx, "y": ty}, timeout=10.0)
+        sleep_fn(0.08)
+        self.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": tx, "y": ty, "button": "left", "buttons": 1, "clickCount": 1},
+            timeout=10.0,
+        )
+        sleep_fn(0.05)
+        self.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1},
+            timeout=10.0,
+        )
+        self._mouse_x, self._mouse_y = tx, ty
+        self._has_mouse_pos = True
+
+    def ensure_window_visible(self, *, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
+        """Bring tab to front and restore OS-minimized/tiny browser windows via standard CDP Browser domain."""
+        try:
+            self.send("Page.bringToFront", timeout=4.0)
+        except Exception as exc:
+            sys.stderr.write(f"[cdp_driver] WARN: Page.bringToFront failed: {exc}\n")
+        try:
+            vp = self.eval_js(
+                "(() => ({vis: document.visibilityState || '', w: window.innerWidth || 0, h: window.innerHeight || 0}))()",
+                await_promise=False,
+                timeout=4.0,
+            ) or {}
+            vis = str(vp.get("vis") or "")
+            w = int(vp.get("w") or 0)
+            h = int(vp.get("h") or 0)
+            if vis != "visible" or w < 300 or h < 300:
+                win = self.send("Browser.getWindowForTarget", {}, timeout=4.0) or {}
+                wid = win.get("windowId")
+                if wid is not None:
+                    self.send(
+                        "Browser.setWindowBounds",
+                        {"windowId": wid, "bounds": {"windowState": "normal"}},
+                        timeout=4.0,
+                    )
+                    sleep_fn(0.25)
+                    self.send("Page.bringToFront", timeout=4.0)
+            return True
+        except Exception as exc:
+            sys.stderr.write(f"[cdp_driver] WARN: ensure_window_visible failed: {exc}\n")
+            return False
 
     def mouse_click(self, x: float, y: float) -> None:
         """Trusted CDP mouse click using natural trajectory pacing."""

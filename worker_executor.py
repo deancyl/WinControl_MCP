@@ -69,6 +69,9 @@ class _WorkerRuntime:
     video_confirm_credits: int | None = None
     video_confirm_before_spend: bool = True
     video_no_spend: bool = False
+    last_engine_used: str = ""
+    last_submit_state: str = ""
+    last_charged: str = ""
 
 
 FLOW_FALLBACK_ERROR_CODES = frozenset({
@@ -582,17 +585,136 @@ def _finalize_image_gen_turn(
         "images": saved_imgs,
         "manifest_path": manifest_path_str,
         "image_tool_activated": turn.get("image_tool_activated"),
-        "engine_used": str(turn.get("engine_used") or "gemini_web"),
-        "fallback_reason": str(turn.get("fallback_reason") or ""),
-        "submit_state": str(turn.get("submit_state") or ""),
-        "charged": str(turn.get("charged") or ""),
-        "next_action": str(turn.get("next_action") or "none"),
-        "quoted_credits": turn.get("quoted_credits"),
-        "credit_balance": turn.get("credit_balance"),
+        **_cli().task_bus.extract_media_meta(
+            {**turn, "engine_used": str(turn.get("engine_used") or "gemini_web"), "next_action": str(turn.get("next_action") or "none")},
+            include_baseline=False,
+        ),
         "exit_code": 0,
     })
     stderr_fn(f"completed task={ctx.task_id} mode=image_gen engine={turn.get('engine_used', 'gemini_web')} images={len(saved_imgs)} elapsed={int(time.monotonic() - ctx.exec_started_mono)}s")
     return 0
+
+
+def _make_flow_callbacks(
+    ctx: _WorkerRuntime,
+    task: dict[str, Any],
+    gw: _cli().GatewayClient,
+    *,
+    media_kind: str,
+    out_dir: Path | None,
+    filename_stem: str,
+    default_model: str,
+    stderr_fn: Callable[[str], None],
+) -> tuple[
+    Callable[[], None],
+    Callable[[str], None],
+    Callable[[list[str]], None],
+    Callable[[str], None],
+    Callable[[dict[str, Any]], None],
+    Callable[[], None],
+]:
+    """Unified Flow lifecycle callbacks shared by both image and video branches."""
+    flow_conv_holder: list[str] = [""]
+    flow_baseline_holder: list[list[str] | None] = [None]
+    flow_baseline_captured: list[bool] = [False]
+    ctx.last_engine_used = "flow"
+    ctx.last_submit_state = "NotSent"
+    ctx.last_charged = "no"
+    gw.update_task({
+        "task_id": ctx.task_id,
+        "engine_used": "flow",
+        "submit_state": "NotSent",
+        "baseline_captured": False,
+    })
+
+    def _sync_pending_receipt() -> None:
+        url = flow_conv_holder[0]
+        if not url:
+            return
+        try:
+            _cli().media_store.MediaReceiptStore(_cli().RUNTIME_DIR).record_pending(
+                task_id=ctx.task_id,
+                account_id=ctx.acc_id,
+                conversation_url=url,
+                cwd=str(ctx.effective_cwd),
+                output_dir=str(out_dir or ""),
+                filename=filename_stem,
+                aspect=ctx.image_aspect,
+                prompt=str(task.get("prompt", "") or ""),
+                media_kind=media_kind,
+                baseline_media_urls=flow_baseline_holder[0],
+                baseline_captured=flow_baseline_captured[0],
+                submit_state=ctx.last_submit_state,
+                engine_used="flow",
+            )
+        except Exception as exc:
+            _cli()._stderr_warn(f"flow_{media_kind}_record_pending", exc)
+
+    def _on_hb() -> None:
+        gw.update_task({"task_id": ctx.task_id, "heartbeat": True})
+        now_m = time.monotonic()
+        if (now_m - float(ctx.live_prog.get("last_stderr_mono", 0.0))) >= 30.0:
+            ctx.live_prog["last_stderr_mono"] = now_m
+            elapsed = int(now_m - ctx.exec_started_mono)
+            mdl = str(ctx.live_prog.get("model") or default_model)
+            stderr_fn(f"running task={ctx.task_id} elapsed={elapsed}s engine=flow model={mdl}")
+
+    def _on_conv(url: str) -> None:
+        if not url:
+            return
+        flow_conv_holder[0] = url
+        gw.update_task({"task_id": ctx.task_id, "conversation_url": url, "engine_used": "flow"})
+        try:
+            import cdp_flow
+
+            if cdp_flow._is_flow_project_url(url):
+                cdp_flow.save_dedicated_flow_project_url(_cli().RUNTIME_DIR, ctx.acc_id, url)
+        except Exception as exc:
+            _cli()._stderr_warn("flow_save_dedicated_workspace", exc)
+        _sync_pending_receipt()
+
+    def _on_baseline(urls: list[str]) -> None:
+        clean = [str(u) for u in list(urls or [])[:200] if u]
+        flow_baseline_holder[0] = clean
+        flow_baseline_captured[0] = True
+        gw.update_task({"task_id": ctx.task_id, "baseline_media_urls": clean, "baseline_captured": True})
+        _sync_pending_receipt()
+
+    def _on_submit_state(st: str) -> None:
+        st_s = str(st or "").strip()
+        if not st_s:
+            return
+        ctx.last_submit_state = st_s
+        if st_s == "Indeterminate" and media_kind == "video":
+            ctx.last_charged = "maybe"
+        elif st_s in ("NotSent", "RefusedNotBilled"):
+            ctx.last_charged = "no"
+        gw.update_task({"task_id": ctx.task_id, "submit_state": st_s})
+        _sync_pending_receipt()
+
+    def _record_completed_claims(turn: dict[str, Any]) -> None:
+        keys = list(turn.get("claimed_media_urls") or [])
+        if not keys and not flow_conv_holder[0]:
+            return
+        try:
+            _cli().media_store.MediaReceiptStore(_cli().RUNTIME_DIR).mark_harvested(
+                ctx.task_id,
+                images=turn.get("images") if media_kind == "image" else None,
+                videos=turn.get("videos") if media_kind == "video" else None,
+                claimed_asset_keys=keys,
+                conversation_url=str(turn.get("conversation_url") or flow_conv_holder[0]),
+                media_kind=media_kind,
+            )
+        except Exception as exc:
+            _cli()._stderr_warn(f"flow_{media_kind}_mark_harvested", exc)
+
+    def _clear_pending_receipt() -> None:
+        try:
+            _cli().media_store.MediaReceiptStore(_cli().RUNTIME_DIR).clear_receipt(ctx.task_id)
+        except Exception as exc:
+            _cli()._stderr_warn(f"flow_{media_kind}_clear_pending", exc)
+
+    return _on_hb, _on_conv, _on_baseline, _on_submit_state, _record_completed_claims, _clear_pending_receipt
 
 
 def _try_flow_image_turn(
@@ -605,58 +727,20 @@ def _try_flow_image_turn(
     """Attempt Flow image generation. Returns (turn_dict, '') if terminal, or (None, fallback_reason) to fall back to Gemini Web."""
     import cdp_flow
 
-    flow_conv_holder: list[str] = [""]
-    flow_baseline_holder: list[list[str] | None] = [None]
-
-    def _sync_pending_receipt() -> None:
-        url = flow_conv_holder[0]
-        if not url:
-            return
-        try:
-            _cli().media_store.MediaReceiptStore(_cli().RUNTIME_DIR).record_pending(
-                task_id=ctx.task_id,
-                account_id=ctx.acc_id,
-                conversation_url=url,
-                cwd=str(ctx.effective_cwd),
-                output_dir=str(ctx.image_out_dir or ""),
-                filename=ctx.image_filename_stem,
-                aspect=ctx.image_aspect,
-                prompt=str(task.get("prompt", "") or ""),
-                baseline_media_urls=flow_baseline_holder[0],
-            )
-        except Exception as exc:
-            _cli()._stderr_warn("flow_media_record_pending", exc)
-
-    def _on_hb() -> None:
-        gw.update_task({"task_id": ctx.task_id, "heartbeat": True})
-        now_m = time.monotonic()
-        if (now_m - float(ctx.live_prog.get("last_stderr_mono", 0.0))) >= 30.0:
-            ctx.live_prog["last_stderr_mono"] = now_m
-            elapsed = int(now_m - ctx.exec_started_mono)
-            mdl = str(ctx.live_prog.get("model") or "Nano Banana 3")
-            stderr_fn(f"running task={ctx.task_id} elapsed={elapsed}s engine=flow model={mdl}")
-
-    def _on_conv(url: str) -> None:
-        if not url:
-            return
-        flow_conv_holder[0] = url
-        gw.update_task({"task_id": ctx.task_id, "conversation_url": url, "engine_used": "flow"})
-        _sync_pending_receipt()
-
-    def _on_baseline(urls: list[str]) -> None:
-        clean = [str(u) for u in list(urls or [])[:60] if u]
-        flow_baseline_holder[0] = clean
-        gw.update_task({"task_id": ctx.task_id, "baseline_media_urls": clean})
-        _sync_pending_receipt()
-
-    def _clear_pending_receipt() -> None:
-        try:
-            _cli().media_store.MediaReceiptStore(_cli().RUNTIME_DIR).clear_receipt(ctx.task_id)
-        except Exception as exc:
-            _cli()._stderr_warn("flow_media_clear_pending", exc)
+    _on_hb, _on_conv, _on_baseline, _on_submit_state, _record_claims, _clear_pending_receipt = _make_flow_callbacks(
+        ctx,
+        task,
+        gw,
+        media_kind="image",
+        out_dir=ctx.image_out_dir,
+        filename_stem=ctx.image_filename_stem,
+        default_model="Nano Banana 3",
+        stderr_fn=stderr_fn,
+    )
 
     try:
-        tab = cdp_flow.open_or_reuse_flow_tab(ctx.port)
+        dedicated_url = cdp_flow.load_dedicated_flow_project_url(_cli().RUNTIME_DIR, ctx.acc_id)
+        tab = cdp_flow.open_or_reuse_flow_tab(ctx.port, project_url=dedicated_url)
         ws_url = str(tab.get("webSocketDebuggerUrl") or "")
         if not ws_url:
             reason = "flow_ui_unavailable"
@@ -685,9 +769,12 @@ def _try_flow_image_turn(
             max_credits=0,
             timeout_sec=float(ctx.strategy.get("max_wait_sec", 240.0) or 240.0),
             task_id=ctx.task_id,
+            dedicated_project_url=dedicated_url,
+            create_dedicated=True,
             on_heartbeat=_on_hb,
             on_conversation_url=_on_conv,
             on_baseline_media=_on_baseline,
+            on_submit_state=_on_submit_state,
         )
     except Exception as exc:
         _clear_pending_receipt()
@@ -700,28 +787,33 @@ def _try_flow_image_turn(
             "exit_code": 1,
             "engine_used": "flow",
             "error_code": err_code,
-            "submit_state": "NotSent",
-            "charged": "no",
+            "submit_state": ctx.last_submit_state or "NotSent",
+            "charged": ctx.last_charged or "no",
             "next_action": "retry",
             "error": f"Google Flow 出图异常：{exc}",
         }, ""
 
     turn.setdefault("engine_used", "flow")
-    upd_flow: dict[str, Any] = {"task_id": ctx.task_id, "engine_used": "flow"}
+    ctx.last_engine_used = str(turn.get("engine_used") or "flow")
+    if turn.get("submit_state"):
+        _on_submit_state(str(turn["submit_state"]))
+    if turn.get("charged"):
+        ctx.last_charged = str(turn["charged"])
+    upd_flow: dict[str, Any] = {"task_id": ctx.task_id, **_cli().task_bus.extract_media_meta(turn, include_baseline=True)}
     if turn.get("resolved_model"):
         ctx.live_prog["model"] = str(turn["resolved_model"])
         upd_flow["resolved_model"] = str(turn["resolved_model"])
-    for fk in ("conversation_url", "submit_state", "error_code", "charged", "next_action"):
-        if turn.get(fk):
-            upd_flow[fk] = str(turn[fk])
-    for nk in ("quoted_credits", "credit_balance"):
-        if turn.get(nk) is not None:
-            upd_flow[nk] = turn[nk]
-    if turn.get("baseline_media_urls"):
-        upd_flow["baseline_media_urls"] = list(turn["baseline_media_urls"])[:60]
+    if turn.get("conversation_url"):
+        upd_flow["conversation_url"] = str(turn["conversation_url"])
+    if turn.get("error_code"):
+        upd_flow["error_code"] = str(turn["error_code"])
     gw.update_task(upd_flow)
 
     if turn.get("status") == "completed":
+        if not turn.get("dry_run"):
+            _record_claims(turn)
+        else:
+            _clear_pending_receipt()
         return turn, ""
 
     err_code = str(turn.get("error_code") or "").strip()
@@ -778,6 +870,7 @@ def _execute_video_gen_branch(
             "task_id": ctx.task_id,
             "status": "failed",
             "error_code": "video_engine_disabled",
+            "submit_state": "NotSent",
             "charged": "no",
             "next_action": "enable_video_engine",
             "error": msg,
@@ -792,6 +885,9 @@ def _execute_video_gen_branch(
         if url:
             gw.update_task({"task_id": ctx.task_id, "conversation_url": url})
 
+    flow_on_submit_state: Callable[[str], None] | None = None
+    flow_record_claims: Callable[[dict[str, Any]], None] | None = None
+    flow_clear_pending: Callable[[], None] | None = None
     prompt_txt = str(task.get("prompt") or "").strip()
     timeout_v = float(getattr(args, "max_wait_sec", None) or 360.0)
 
@@ -838,6 +934,7 @@ def _execute_video_gen_branch(
                 "status": "rate_limited",
                 "error_code": "gemini_5h_rate_limited",
                 "engine_used": "gemini_web",
+                "submit_state": "NotSent",
                 "quoted_credits": 0,
                 "charged": "no",
                 "next_action": "wait_or_switch_flow",
@@ -849,7 +946,18 @@ def _execute_video_gen_branch(
     else:
         import cdp_flow
 
-        tab = cdp_flow.open_or_reuse_flow_tab(ctx.port)
+        _v_hb, _v_conv, _v_base, flow_on_submit_state, flow_record_claims, flow_clear_pending = _make_flow_callbacks(
+            ctx,
+            task,
+            gw,
+            media_kind="video",
+            out_dir=ctx.video_out_dir,
+            filename_stem=ctx.video_filename_stem,
+            default_model=ctx.video_model,
+            stderr_fn=stderr_fn,
+        )
+        dedicated_url = cdp_flow.load_dedicated_flow_project_url(_cli().RUNTIME_DIR, ctx.acc_id)
+        tab = cdp_flow.open_or_reuse_flow_tab(ctx.port, project_url=dedicated_url)
         ws_url = str(tab.get("webSocketDebuggerUrl") or "")
         if not ws_url:
             raise RuntimeError("无法打开 Google Flow 标签页执行生视频")
@@ -872,23 +980,36 @@ def _execute_video_gen_branch(
             no_spend=ctx.video_no_spend,
             timeout_sec=timeout_v,
             task_id=ctx.task_id,
-            on_heartbeat=_on_hb,
-            on_conversation_url=_on_conv,
-            on_baseline_media=lambda urls: gw.update_task({"task_id": ctx.task_id, "baseline_media_urls": [str(u) for u in list(urls or [])[:60] if u]}),
+            dedicated_project_url=dedicated_url,
+            create_dedicated=True,
+            on_heartbeat=_v_hb,
+            on_conversation_url=_v_conv,
+            on_baseline_media=_v_base,
+            on_submit_state=flow_on_submit_state,
         )
 
-    # Persist metadata
-    upd_v: dict[str, Any] = {"task_id": ctx.task_id}
-    for k in ("conversation_url", "resolved_model", "engine_used", "quoted_credits", "credit_balance", "submit_state", "charged", "next_action"):
-        if turn.get(k) is not None and turn.get(k) != "":
-            upd_v[k] = turn[k]
-    if turn.get("baseline_media_urls"):
-        upd_v["baseline_media_urls"] = list(turn["baseline_media_urls"])[:60]
+    # Persist metadata via single-source-of-truth helper
+    if turn.get("submit_state"):
+        if flow_on_submit_state:
+            flow_on_submit_state(str(turn["submit_state"]))
+        else:
+            ctx.last_submit_state = str(turn["submit_state"])
+    if turn.get("charged"):
+        ctx.last_charged = str(turn["charged"])
+    if turn.get("engine_used"):
+        ctx.last_engine_used = str(turn["engine_used"])
+    upd_v: dict[str, Any] = {"task_id": ctx.task_id, **_cli().task_bus.extract_media_meta(turn, include_baseline=True)}
+    if turn.get("conversation_url"):
+        upd_v["conversation_url"] = str(turn["conversation_url"])
+    if turn.get("resolved_model"):
+        upd_v["resolved_model"] = str(turn["resolved_model"])
     if len(upd_v) > 1:
         gw.update_task(upd_v)
 
     # Dry-run quote (`--no-spend`)
     if turn.get("dry_run") and turn.get("status") == "completed":
+        if flow_clear_pending:
+            flow_clear_pending()
         q_val = turn.get("quoted_credits")
         bal_val = turn.get("credit_balance")
         summary = f"只读报价演练完成（未点击生成，0 扣费）：预计消耗 {q_val} 积分，当前余额 {bal_val}。"
@@ -896,12 +1017,10 @@ def _execute_video_gen_branch(
             "task_id": ctx.task_id,
             "status": "completed",
             "summary": summary,
-            "engine_used": turn.get("engine_used", "flow"),
-            "quoted_credits": q_val,
-            "credit_balance": bal_val,
-            "charged": "no",
-            "next_action": str(turn.get("next_action") or "confirm_or_run"),
-            "dry_run": True,
+            **_cli().task_bus.extract_media_meta(
+                {**turn, "engine_used": turn.get("engine_used", "flow"), "charged": "no", "next_action": str(turn.get("next_action") or "confirm_or_run"), "dry_run": True},
+                include_baseline=False,
+            ),
             "exit_code": 0,
         })
         return 0
@@ -911,21 +1030,30 @@ def _execute_video_gen_branch(
         err_code = str(turn.get("error_code") or "video_gen_failed")
         charged = str(turn.get("charged") or "no")
         submit_state = str(turn.get("submit_state") or "")
+        if flow_clear_pending and submit_state in ("NotSent", "RefusedNotBilled"):
+            flow_clear_pending()
         exit_c = 2 if err_code == "credit_guard_blocked" else int(turn.get("exit_code", 1) or 1)
         gw.report_done({
             "task_id": ctx.task_id,
             "status": "failed",
             "error_code": err_code,
-            "engine_used": turn.get("engine_used", policy),
-            "quoted_credits": turn.get("quoted_credits"),
-            "credit_balance": turn.get("credit_balance"),
-            "submit_state": submit_state,
-            "charged": charged,
-            "next_action": str(turn.get("next_action") or ("reconcile" if charged == "maybe" else "retry")),
+            **_cli().task_bus.extract_media_meta(
+                {
+                    **turn,
+                    "engine_used": turn.get("engine_used", policy),
+                    "submit_state": submit_state,
+                    "charged": charged,
+                    "next_action": str(turn.get("next_action") or ("reconcile" if charged == "maybe" else "retry")),
+                },
+                include_baseline=True,
+            ),
             "error": str(turn.get("error") or "视频生成失败"),
             "exit_code": exit_c,
         })
         return exit_c
+
+    if flow_record_claims:
+        flow_record_claims(turn)
 
     saved_vids = list(turn.get("videos") or [])
     manifest_path_str = ""
@@ -1315,12 +1443,7 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                 "status": "failed",
                 "error": str(turn.get("error", "委派执行失败")),
                 "error_code": str(turn.get("error_code") or ""),
-                "engine_used": str(turn.get("engine_used") or ""),
-                "submit_state": str(turn.get("submit_state") or ""),
-                "charged": str(turn.get("charged") or ""),
-                "next_action": str(turn.get("next_action") or ""),
-                "quoted_credits": turn.get("quoted_credits"),
-                "credit_balance": turn.get("credit_balance"),
+                **_cli().task_bus.extract_media_meta(turn, include_baseline=True),
                 "exit_code": fail_rc,
             })
             return fail_rc
@@ -1337,5 +1460,17 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                 _cli()._stderr_warn("abort_preserve_patch", wt_exc)
         if patch_saved:
             gw.update_task({"task_id": task_id, "patch_path": patch_saved})
-        gw.report_done({"task_id": task_id, "status": "failed", "error": str(exc), "exit_code": 1})
+        err_payload: dict[str, Any] = {
+            "task_id": task_id,
+            "status": "failed",
+            "error": str(exc),
+            "exit_code": 1,
+        }
+        if ctx.last_engine_used:
+            err_payload["engine_used"] = ctx.last_engine_used
+        if ctx.last_submit_state:
+            err_payload["submit_state"] = ctx.last_submit_state
+        if ctx.last_charged:
+            err_payload["charged"] = ctx.last_charged
+        gw.report_done(err_payload)
         return 1

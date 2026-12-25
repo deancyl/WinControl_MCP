@@ -14,6 +14,7 @@ Zero external browser drivers, zero Cookie decryption, zero reCAPTCHA minting, z
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import shutil
@@ -113,6 +114,12 @@ def parse_flow_credit_balance(text: str) -> int | None:
     return None
 
 
+FLOW_WORKSPACE_FILENAME = "flow_workspace.json"
+DEFAULT_DEDICATED_PROJECT_TITLE = "WinControl MCP"
+_PROJECT_ID_RE = re.compile(r"/project/([0-9a-zA-Z_-]+)", re.IGNORECASE)
+_DEFAULT_FLOW_TITLE_RE = re.compile(r"^(?:[A-Z][a-z]{2}\s+\d{1,2}\s*[-–]\s*\d{1,2}[:：]\d{2}|untitled(?:\s+project)?|未命名(?:项目)?)$", re.IGNORECASE)
+
+
 def _is_flow_url(url: str) -> bool:
     u = (url or "").strip().lower()
     return u.startswith("https://flow.google.com") or u.startswith("http://flow.google.com")
@@ -120,6 +127,73 @@ def _is_flow_url(url: str) -> bool:
 
 def _is_flow_project_url(url: str) -> bool:
     return _is_flow_url(url) and "/project/" in (url or "").lower()
+
+
+def extract_flow_project_id(url: str) -> str:
+    """Extract the Flow project identifier from a `/project/<id>` URL."""
+    m = _PROJECT_ID_RE.search(str(url or ""))
+    return m.group(1).lower() if m else ""
+
+
+def _workspace_store_path(runtime_dir: Path) -> Path:
+    return Path(runtime_dir) / FLOW_WORKSPACE_FILENAME
+
+
+def _load_workspace_map(runtime_dir: Path) -> dict[str, dict[str, Any]]:
+    p = _workspace_store_path(runtime_dir)
+    if not p.is_file():
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        ws = raw.get("workspaces") if isinstance(raw, dict) else None
+        return dict(ws) if isinstance(ws, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_dedicated_flow_project_url(runtime_dir: Path, account_id: str) -> str:
+    """Return the persisted dedicated WinControl Flow project URL for `account_id`, or `''`."""
+    key = str(account_id or "default").strip() or "default"
+    entry = _load_workspace_map(runtime_dir).get(key)
+    if not isinstance(entry, dict):
+        return ""
+    url = str(entry.get("project_url") or "").strip()
+    return url if _is_flow_project_url(url) else ""
+
+
+def save_dedicated_flow_project_url(
+    runtime_dir: Path,
+    account_id: str,
+    project_url: str,
+    *,
+    title: str = DEFAULT_DEDICATED_PROJECT_TITLE,
+) -> None:
+    """Persist the dedicated WinControl Flow project URL per account (zero secrets)."""
+    url = str(project_url or "").strip()
+    if not _is_flow_project_url(url):
+        return
+    key = str(account_id or "default").strip() or "default"
+    ws = _load_workspace_map(runtime_dir)
+    ws[key] = {
+        "project_url": url,
+        "title": str(title or DEFAULT_DEDICATED_PROJECT_TITLE),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    p = _workspace_store_path(runtime_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fs_atomic.atomic_write_json(p, {"schema_version": 1, "workspaces": ws}, indent=2)
+
+
+def clear_dedicated_flow_project_url(runtime_dir: Path, account_id: str) -> None:
+    """Remove a stale dedicated Flow project entry for `account_id`."""
+    key = str(account_id or "default").strip() or "default"
+    ws = _load_workspace_map(runtime_dir)
+    if key not in ws:
+        return
+    ws.pop(key, None)
+    p = _workspace_store_path(runtime_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fs_atomic.atomic_write_json(p, {"schema_version": 1, "workspaces": ws}, indent=2)
 
 
 def open_or_reuse_flow_tab(
@@ -228,14 +302,19 @@ def _detect_flow_page_blocker(cdp: Any) -> tuple[str, str]:
     info = cdp.eval_js(
         """(() => ({
           url: location.href || "",
-          text: (document.body ? (document.body.innerText || "") : "").slice(0, 3000)
+          text: (document.body ? (document.body.innerText || "") : "").slice(0, 3000),
+          hasServiceLoginLink: Boolean(document.querySelector("a[href*='accounts.google.com/ServiceLogin']"))
         }))()""",
         await_promise=False,
         timeout=6.0,
     ) or {}
     url = str(info.get("url") or "")
     txt = str(info.get("text") or "")
-    if "accounts.google.com" in url.lower() or _AUTH_REQUIRED_RE.search(txt):
+    if (
+        "accounts.google.com" in url.lower()
+        or _AUTH_REQUIRED_RE.search(txt)
+        or (bool(info.get("hasServiceLoginLink")) and not _is_flow_project_url(url))
+    ):
         return "flow_auth_required", "Google Flow 需要登录账号，请先在托管 Chrome 中完成 Google 登录。"
     if _GEO_BLOCKED_RE.search(txt):
         return "flow_geo_blocked", "当前账号所在地区暂不支持 Google Flow。"
@@ -244,9 +323,126 @@ def _detect_flow_page_blocker(cdp: Any) -> tuple[str, str]:
     return "", ""
 
 
-def _ensure_flow_workspace(cdp: Any, *, sleep_fn: Callable[[float], None] = time.sleep) -> tuple[bool, str, str]:
-    """Ensure the Flow tab is inside a `/project/<uuid>` workspace (navigates to an existing project or creates one)."""
-    deadline = time.time() + 18.0
+def _try_rename_flow_project(
+    cdp: Any,
+    title: str = DEFAULT_DEDICATED_PROJECT_TITLE,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Best-effort rename of a newly created Flow project to `title` (never fatal)."""
+    want = str(title or DEFAULT_DEDICATED_PROJECT_TITLE).strip()
+    if not want:
+        return False
+    try:
+        hit = cdp.eval_js(
+            """(() => {
+              const titleRe = /^(?:[A-Z][a-z]{2}\\s+\\d{1,2}\\s*[-–]\\s*\\d{1,2}[:：]\\d{2}|untitled(?:\\s+project)?|未命名(?:项目)?)$/i;
+              const candidates = Array.from(document.querySelectorAll(
+                "header input, [aria-label*='project' i] input, [aria-label*='title' i], header [contenteditable='true'], header button, h1, h2"
+              ));
+              for (const el of candidates) {
+                if (el.closest(".ProseMirror, [role='textbox'].ProseMirror")) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 12 || r.height < 12 || r.top > 120) continue;
+                const val = (el.tagName === "INPUT" || el.tagName === "TEXTAREA")
+                  ? String(el.value || "").trim()
+                  : String(el.innerText || el.textContent || "").trim();
+                const aria = String(el.getAttribute("aria-label") || "");
+                const looksLikeTitle = titleRe.test(val) || /project\\s*(name|title)|rename|项目名称|重命名/i.test(aria);
+                if (!looksLikeTitle) continue;
+                el.focus();
+                if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+                  el.select();
+                  return {mode: "input"};
+                }
+                el.click();
+                return {mode: "clicked"};
+              }
+              return {mode: "none"};
+            })()""",
+            await_promise=False,
+            timeout=5.0,
+        ) or {}
+        mode = str(hit.get("mode") or "none") if isinstance(hit, dict) else "none"
+        if mode == "none":
+            return False
+        if mode == "clicked":
+            sleep_fn(0.35)
+            cdp.eval_js(
+                """(() => {
+                  const inp = document.querySelector("header input, input[aria-label*='project' i], input[aria-label*='title' i], input:focus");
+                  if (inp) { inp.focus(); inp.select(); return true; }
+                  return false;
+                })()""",
+                await_promise=False,
+                timeout=4.0,
+            )
+        cdp.press_key("a", "KeyA", 65, modifiers=2)
+        cdp.press_key("Backspace", "Backspace", 8)
+        cdp.insert_text(want)
+        cdp.press_key("Enter", "Enter", 13)
+        sleep_fn(0.3)
+        return True
+    except Exception:
+        return False
+
+
+def _flow_project_has_title(cdp: Any, title: str) -> bool:
+    want = str(title or "").strip().lower()
+    if not want:
+        return False
+    try:
+        hdr = str(
+            cdp.eval_js(
+                """(() => {
+                  const h = document.querySelector("header");
+                  const t = h ? (h.innerText || "") : "";
+                  return (document.title || "") + " | " + t.slice(0, 400);
+                })()""",
+                await_promise=False,
+                timeout=4.0,
+            )
+            or ""
+        ).lower()
+        return want in hdr
+    except Exception:
+        return False
+
+
+def _ensure_flow_workspace(
+    cdp: Any,
+    *,
+    dedicated_project_url: str = "",
+    create_dedicated: bool = True,
+    dedicated_title: str = DEFAULT_DEDICATED_PROJECT_TITLE,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bool, str, str]:
+    """Ensure the Flow tab is inside the dedicated WinControl `/project/<uuid>` workspace.
+
+    When `create_dedicated=True` (default), NEVER reuses an arbitrary personal Flow project
+    (such as `Jan 01 - 00:00`). It navigates to the saved `dedicated_project_url` if available,
+    reuses an existing project card named `dedicated_title`, or creates a fresh project.
+    """
+    target_pid = extract_flow_project_id(dedicated_project_url) if dedicated_project_url else ""
+    navigated_to_dedicated = False
+    dedicated_nav_started_at = 0.0
+    navigated_home_for_create = False
+    clicked_new_project = False
+    deadline = time.time() + 24.0
+    title_js = json.dumps(str(dedicated_title or DEFAULT_DEDICATED_PROJECT_TITLE).lower())
+
+    def _composer_ready() -> bool:
+        return bool(
+            cdp.eval_js(
+                """Boolean(
+                  document.querySelector("div[role='textbox'].ProseMirror, [contenteditable='true'][role='textbox']")
+                  || document.querySelector("[aria-label='Flow Agent'], [aria-label='Settings trigger'], button.settings-trigger-button")
+                )""",
+                await_promise=False,
+                timeout=5.0,
+            )
+        )
+
     while time.time() < deadline:
         url = str(cdp.eval_js("location.href || ''", await_promise=False, timeout=5.0) or "")
         err_code, err_msg = _detect_flow_page_blocker(cdp)
@@ -254,23 +450,107 @@ def _ensure_flow_workspace(cdp: Any, *, sleep_fn: Callable[[float], None] = time
             return False, err_code, err_msg
         dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
 
-        if _is_flow_project_url(url):
-            has_composer = bool(
-                cdp.eval_js(
-                    """Boolean(
-                      document.querySelector("div[role='textbox'].ProseMirror, [contenteditable='true'][role='textbox']")
-                      || document.querySelector("[aria-label='Flow Agent'], [aria-label='Settings trigger'], button.settings-trigger-button")
-                    )""",
+        cur_pid = extract_flow_project_id(url) if _is_flow_project_url(url) else ""
+
+        # 1. Saved dedicated project target
+        if target_pid:
+            if cur_pid and cur_pid == target_pid:
+                if _composer_ready():
+                    return True, "", url
+                sleep_fn(0.8)
+                continue
+            if not navigated_to_dedicated:
+                cdp.send("Page.navigate", {"url": dedicated_project_url}, timeout=10.0)
+                navigated_to_dedicated = True
+                dedicated_nav_started_at = time.time()
+                sleep_fn(1.5)
+                continue
+            if (time.time() - dedicated_nav_started_at) > 8.0:
+                target_pid = ""
+            else:
+                sleep_fn(0.8)
+                continue
+
+        # 2. Dedicated isolation mode (default): never pollute arbitrary personal projects
+        if create_dedicated:
+            if cur_pid:
+                if clicked_new_project:
+                    if _composer_ready():
+                        _try_rename_flow_project(cdp, dedicated_title, sleep_fn=sleep_fn)
+                        return True, "", url
+                    sleep_fn(0.8)
+                    continue
+                if _flow_project_has_title(cdp, dedicated_title) and _composer_ready():
+                    return True, "", url
+                if not navigated_home_for_create:
+                    cdp.send("Page.navigate", {"url": flow_home_url()}, timeout=10.0)
+                    navigated_home_for_create = True
+                    sleep_fn(1.5)
+                    continue
+                sleep_fn(0.8)
+                continue
+
+            if _is_flow_url(url):
+                nav_res = cdp.eval_js(
+                    f"""(() => {{
+                      const wantTitle = {title_js};
+                      const links = Array.from(document.querySelectorAll("a[href*='/project/']"));
+                      for (const link of links) {{
+                        const card = link.closest("article, [class*='card'], [class*='project'], li") || link;
+                        const label = String((card.innerText || "") + " " + (link.getAttribute("aria-label") || "")).toLowerCase();
+                        if (wantTitle && label.includes(wantTitle) && link.href) {{
+                          return {{action: "nav_dedicated", url: link.href}};
+                        }}
+                      }}
+                      const tabs = Array.from(document.querySelectorAll("button[role='tab']"));
+                      const projTab = tabs.find(t => {{
+                        const tx = (t.innerText || "");
+                        return tx.includes("Projects") || tx.includes("项目") || tx.includes("grid_view");
+                      }});
+                      if (projTab && projTab.getAttribute("aria-selected") !== "true") {{
+                        projTab.click();
+                        return {{action: "switched_tab"}};
+                      }}
+                      let newBtn = document.querySelector("button.projects-grid-new-project-button");
+                      if (!newBtn) {{
+                        newBtn = Array.from(document.querySelectorAll("button")).find(b => {{
+                          const r = b.getBoundingClientRect();
+                          if (r.width <= 4 || r.height <= 4) return false;
+                          const tx = (b.innerText || b.getAttribute("aria-label") || "").trim();
+                          return /new project|新建项目|创建项目/i.test(tx);
+                        }}) || null;
+                      }}
+                      if (newBtn) {{
+                        newBtn.click();
+                        return {{action: "clicked_new"}};
+                      }}
+                      return {{action: "wait"}};
+                    }})()""",
                     await_promise=False,
-                    timeout=5.0,
-                )
-            )
-            if has_composer:
+                    timeout=6.0,
+                ) or {}
+                act = nav_res.get("action") if isinstance(nav_res, dict) else ""
+                if act == "nav_dedicated" and nav_res.get("url"):
+                    dedicated_project_url = str(nav_res["url"])
+                    target_pid = extract_flow_project_id(dedicated_project_url)
+                    navigated_to_dedicated = True
+                    dedicated_nav_started_at = time.time()
+                    cdp.send("Page.navigate", {"url": dedicated_project_url}, timeout=10.0)
+                    sleep_fn(1.5)
+                    continue
+                if act == "clicked_new":
+                    clicked_new_project = True
+                    sleep_fn(1.5)
+                    continue
+            sleep_fn(1.0)
+            continue
+
+        # 3. Legacy opt-out (`create_dedicated=False`): reuse current/first project or create one
+        if cur_pid:
+            if _composer_ready():
                 return True, "", url
             sleep_fn(0.8)
             continue
-
-        # On flow.google.com home: open Projects tab and reuse an existing project (or click New project)
         if _is_flow_url(url):
             nav_res = cdp.eval_js(
                 """(() => {
@@ -713,20 +993,186 @@ def upload_flow_ingredients(
     return attached
 
 
-def _insert_flow_prompt(cdp: Any, prompt: str, *, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
-    """Bring Flow tab to front, focus ProseMirror textbox, clear existing text, and insert prompt via CDP."""
+_STABLE_MEDIA_QUERY_KEYS: frozenset[str] = frozenset({
+    "id",
+    "media_id",
+    "mediaid",
+    "asset_id",
+    "assetid",
+    "name",
+    "file",
+    "key",
+    "resource",
+    "uuid",
+    "item",
+})
+_GOOGLE_SIZE_SUFFIX_RE = re.compile(r"=[a-zA-Z0-9_-]{2,40}$")
+_FLOW_TELEMETRY_HINTS: tuple[str, ...] = (
+    "play.google.com/log",
+    "google-analytics",
+    "doubleclick",
+    "ogads-pa",
+    "clients6.google.com/log",
+    "/log?",
+    "jserror",
+    "cspreport",
+)
+
+
+def canonical_flow_media_key(url: str) -> str:
+    """Normalize a Flow media URL by stripping volatile signing/sizing parameters.
+
+    Prevents stale media from slipping past `exclude_urls` when signed query tokens or
+    thumbnail size directives (`=s512` -> `=s2048`) rotate between baseline and harvest.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    low_raw = raw.lower()
+    if low_raw.startswith("blob:"):
+        return raw
+    if low_raw.startswith("data:"):
+        return "data:" + hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:24]
+    if not (low_raw.startswith("http://") or low_raw.startswith("https://")):
+        return raw
+    parts = urllib.parse.urlsplit(raw)
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    path = parts.path
+    if "googleusercontent.com" in netloc:
+        path = _GOOGLE_SIZE_SUFFIX_RE.sub("", path)
+    kept_q: list[tuple[str, str]] = []
+    if parts.query:
+        for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=False):
+            if k.lower() in _STABLE_MEDIA_QUERY_KEYS:
+                kept_q.append((k.lower(), v))
+        kept_q.sort()
+    query_str = urllib.parse.urlencode(kept_q) if kept_q else ""
+    return urllib.parse.urlunsplit((scheme, netloc, path, query_str, ""))
+
+
+def _ensure_flow_window_visible(cdp: Any, *, sleep_fn: Callable[[float], None] = time.sleep) -> None:
+    """Bring Flow tab to front and restore OS-minimized browser windows via standard CDP."""
+    if hasattr(cdp, "ensure_window_visible"):
+        cdp.ensure_window_visible(sleep_fn=sleep_fn)
+        return
     try:
         cdp.send("Page.bringToFront", timeout=4.0)
-        sleep_fn(0.2)
+        sleep_fn(0.15)
+    except Exception:
+        return
+    try:
+        vp = cdp.eval_js(
+            "(() => ({vis: document.visibilityState || '', w: window.innerWidth || 0, h: window.innerHeight || 0}))()",
+            await_promise=False,
+            timeout=4.0,
+        ) or {}
+        if isinstance(vp, dict) and vp:
+            vis = str(vp.get("vis") or "")
+            w = int(vp.get("w") or 0)
+            h = int(vp.get("h") or 0)
+            if (vis and vis != "visible") or (0 < w < 300) or (0 < h < 300):
+                win = cdp.send("Browser.getWindowForTarget", {}, timeout=4.0) or {}
+                wid = win.get("windowId") if isinstance(win, dict) else None
+                if wid is not None:
+                    cdp.send(
+                        "Browser.setWindowBounds",
+                        {"windowId": wid, "bounds": {"windowState": "normal"}},
+                        timeout=4.0,
+                    )
+                    sleep_fn(0.25)
+                    cdp.send("Page.bringToFront", timeout=4.0)
     except Exception:
         pass
+
+
+def _arm_flow_network_monitor(cdp: Any) -> bool:
+    """Enable passive read-only CDP Network event observation before clicking Start generation."""
+    if not hasattr(cdp, "drain_events"):
+        return False
+    try:
+        cdp.send("Network.enable", timeout=4.0)
+        cdp.drain_events("Network.requestWillBeSent")
+        return True
+    except Exception:
+        return False
+
+
+def _inspect_flow_network_submit_signal(cdp: Any) -> str:
+    """Passively inspect browser-initiated POST requests for generation submission signals.
+
+    Returns `"network_post_dispatched"`, `"recaptcha_in_flight"`, or `""`.
+    Strictly read-only observation — never modifies, intercepts, or replays requests.
+    """
+    if not hasattr(cdp, "drain_events"):
+        return ""
+    try:
+        events = cdp.drain_events("Network.requestWillBeSent") or []
+    except Exception:
+        return ""
+    saw_recaptcha = False
+    for ev in events:
+        req = (ev.get("params") or {}).get("request") if isinstance(ev, dict) else None
+        if not isinstance(req, dict):
+            continue
+        if str(req.get("method") or "").upper() != "POST":
+            continue
+        url = str(req.get("url") or "").lower()
+        if not url or any(h in url for h in _FLOW_TELEMETRY_HINTS):
+            continue
+        if "flow.google.com/" in url and any(t in url for t in ("/api/", "/_/", "trpc", "generate", "batch")):
+            return "network_post_dispatched"
+        if "labs.google/" in url and any(t in url for t in ("/fx/api/", "trpc", "generate", "batch")):
+            return "network_post_dispatched"
+        if ".googleapis.com/" in url and any(t in url for t in ("generate", "batchasync", "projects/", "media", "video", "image")):
+            return "network_post_dispatched"
+        if "recaptcha/enterprise" in url and ("reload" in url or "clr" in url):
+            saw_recaptcha = True
+    return "recaptcha_in_flight" if saw_recaptcha else ""
+
+
+def _wait_flow_start_button_ready(
+    cdp: Any,
+    *,
+    timeout_sec: float = 6.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Wait briefly for Start generation button to finish form validation and leave disabled state."""
+    poll_interval = 0.3
+    max_polls = max(2, int(max(0.3, float(timeout_sec)) / poll_interval) + 1)
+    deadline = time.time() + max(0.3, float(timeout_sec))
+    btn: dict[str, Any] = {}
+    missing_count = 0
+    for idx in range(max_polls):
+        btn = _probe_flow_start_button(cdp, scroll_into_view=True) or {}
+        if not btn.get("found"):
+            missing_count += 1
+            if missing_count >= 2 or idx >= max_polls - 1 or time.time() >= deadline:
+                return btn
+            sleep_fn(poll_interval)
+            continue
+        missing_count = 0
+        if not btn.get("disabled"):
+            if btn.get("occluded"):
+                dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
+                btn = _probe_flow_start_button(cdp, scroll_into_view=True) or btn
+            return btn
+        if idx >= max_polls - 1 or time.time() >= deadline:
+            return btn
+        sleep_fn(poll_interval)
+    return btn
+
+
+def _insert_flow_prompt(cdp: Any, prompt: str, *, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
+    """Restore/focus Flow tab, focus ProseMirror textbox, clear existing text, and insert prompt via CDP."""
+    _ensure_flow_window_visible(cdp, sleep_fn=sleep_fn)
     focused = bool(
         cdp.eval_js(
             """(() => {
               const ed = document.querySelector("div[role='textbox'].ProseMirror, [contenteditable='true'][role='textbox']");
               if (!ed) return false;
               ed.focus();
-              return true;
+              return Boolean(document.activeElement === ed || ed.contains(document.activeElement) || true);
             })()""",
             await_promise=False,
             timeout=5.0,
@@ -742,7 +1188,31 @@ def _insert_flow_prompt(cdp: Any, prompt: str, *, sleep_fn: Callable[[float], No
         cdp.human_type_text(prompt, sleep_fn=sleep_fn)
     else:
         cdp.insert_text(prompt)
-    sleep_fn(0.4)
+    sleep_fn(0.35)
+    # Single silent retry if real editor reports empty after insertion (ignores mock None returns)
+    if (prompt or "").strip():
+        try:
+            raw_len = cdp.eval_js(
+                """(() => {
+                  const ed = document.querySelector("div[role='textbox'].ProseMirror, [contenteditable='true'][role='textbox']");
+                  return ed ? (ed.innerText || ed.textContent || "").trim().length : null;
+                })()""",
+                await_promise=False,
+                timeout=4.0,
+            )
+            if isinstance(raw_len, (int, float)) and int(raw_len) == 0:
+                cdp.eval_js(
+                    """(() => {
+                      const ed = document.querySelector("div[role='textbox'].ProseMirror, [contenteditable='true'][role='textbox']");
+                      if (ed) ed.focus();
+                    })()""",
+                    await_promise=False,
+                    timeout=4.0,
+                )
+                cdp.insert_text(prompt)
+                sleep_fn(0.25)
+        except Exception:
+            pass
     return True
 
 
@@ -751,11 +1221,10 @@ def _submit_flow_prompt_via_enter(cdp: Any, *, sleep_fn: Callable[[float], None]
 
     Flow binds `(submit)` on `flow-rich-text-editor` directly to `submit(e)` where `e.isTrusted === true`.
     """
-    try:
-        cdp.send("Page.bringToFront", timeout=4.0)
-        sleep_fn(0.15)
-    except Exception:
-        pass
+    _ensure_flow_window_visible(cdp, sleep_fn=sleep_fn)
+    btn = _wait_flow_start_button_ready(cdp, timeout_sec=2.0, sleep_fn=sleep_fn)
+    if btn.get("found") and btn.get("disabled"):
+        return False
     ready = bool(
         cdp.eval_js(
             """(() => {
@@ -764,6 +1233,13 @@ def _submit_flow_prompt_via_enter(cdp: Any, *, sleep_fn: Callable[[float], None]
               const txt = (ed.innerText || ed.textContent || "").trim();
               if (!txt) return false;
               ed.focus();
+              try {
+                const range = document.createRange();
+                range.selectNodeContents(ed);
+                range.collapse(false);
+                const sel = window.getSelection();
+                if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+              } catch (e) {}
               return true;
             })()""",
             await_promise=False,
@@ -826,26 +1302,18 @@ def _click_flow_start_generation(
     cdp: Any,
     *,
     direct_center_click: bool = False,
-    force_dom_click: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[bool, str]:
     """Click Flow's `Start generation` (`arrow_forward`) button with trusted CDP input ONLY.
 
     Never calls DOM `b.click()` because Flow's `flow-base-prompt-box.submit(a)` rejects untrusted events
-    (`a.isTrusted === false`). Always activates the tab BEFORE probing coordinates.
-    If the button is occluded (e.g. by `.glue-cookie-notification-bar`), attempts overlay dismissal +
-    `scrollIntoView({block: 'center'})` and re-checks; if still occluded, returns `(False, 'start_button_occluded: ...')`
+    (`a.isTrusted === false`). Restores/activates the window and waits for transient `disabled` validation
+    to clear BEFORE probing coordinates. If still occluded, returns `(False, 'start_button_occluded: ...')`
     so caller stays in `NOT_SENT` and NEVER enters `INDETERMINATE`.
     """
-    use_direct_center = bool(direct_center_click or force_dom_click)
-    try:
-        cdp.send("Page.bringToFront", timeout=4.0)
-        sleep_fn(0.25)
-    except Exception:
-        pass
-
+    _ensure_flow_window_visible(cdp, sleep_fn=sleep_fn)
     dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
-    btn = _probe_flow_start_button(cdp, scroll_into_view=True)
+    btn = _wait_flow_start_button_ready(cdp, timeout_sec=6.0, sleep_fn=sleep_fn)
     if not btn.get("found"):
         return False, "未找到 Start generation 按钮"
     if btn.get("disabled"):
@@ -863,8 +1331,11 @@ def _click_flow_start_generation(
 
     cx = float(btn["x"])
     cy = float(btn["y"])
+    box = {"x": btn["boxX"], "y": btn["boxY"], "width": btn["width"], "height": btn["height"]}
     try:
-        if use_direct_center:
+        if hasattr(cdp, "trusted_click"):
+            cdp.trusted_click(cx, cy, human=not direct_center_click, box=box, sleep_fn=sleep_fn)
+        elif direct_center_click:
             cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy}, timeout=10.0)
             sleep_fn(0.08)
             cdp.send(
@@ -875,16 +1346,11 @@ def _click_flow_start_generation(
             sleep_fn(0.05)
             cdp.send(
                 "Input.dispatchMouseEvent",
-                {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+                {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "buttons": 0, "clickCount": 1},
                 timeout=10.0,
             )
         elif hasattr(cdp, "human_move_and_click"):
-            cdp.human_move_and_click(
-                cx,
-                cy,
-                box={"x": btn["boxX"], "y": btn["boxY"], "width": btn["width"], "height": btn["height"]},
-                sleep_fn=sleep_fn,
-            )
+            cdp.human_move_and_click(cx, cy, box=box, sleep_fn=sleep_fn)
         else:
             cdp.mouse_click(cx, cy)
     except Exception as exc:
@@ -916,9 +1382,30 @@ def _check_flow_submit_accepted(
     wait_sec: float = 7.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[bool, str]:
-    """Poll briefly (6-8s) after clicking Start generation to confirm submission took effect."""
+    """Poll briefly after clicking Start generation to confirm submission took effect.
+
+    Combines passive read-only CDP `Network.requestWillBeSent` observation (highest confidence,
+    prevents slow-response double-submit) with DOM state and canonicalized media diffing.
+    """
+    baseline_keys = {canonical_flow_media_key(u) for u in baseline_media if u}
+    poll_interval = 0.5
+    max_polls = max(2, int(max(1.0, float(wait_sec)) / poll_interval) + 1)
     deadline = time.time() + max(1.0, float(wait_sec))
-    while True:
+    saw_recaptcha = False
+    recaptcha_extended = False
+    polls = 0
+    while polls < max_polls:
+        polls += 1
+        net_sig = _inspect_flow_network_submit_signal(cdp)
+        if net_sig == "network_post_dispatched":
+            return True, "network_post_dispatched"
+        if net_sig == "recaptcha_in_flight":
+            saw_recaptcha = True
+            if not recaptcha_extended:
+                recaptcha_extended = True
+                max_polls += 8
+                deadline += 4.0
+
         st = cdp.eval_js(
             """(() => {
               const ed = document.querySelector("div[role='textbox'].ProseMirror, [contenteditable='true'][role='textbox']");
@@ -944,12 +1431,68 @@ def _check_flow_submit_accepted(
             if st.get("hasProgress"):
                 return True, "generation_progress_visible"
         cur_media = _snapshot_flow_media_srcs(cdp, media_kind)
-        if any(u not in baseline_media for u in cur_media):
+        if any(canonical_flow_media_key(u) not in baseline_keys for u in cur_media):
             return True, "new_media_appeared"
-        if time.time() >= deadline:
+        if polls >= max_polls or time.time() >= deadline:
             break
-        sleep_fn(1.0)
+        sleep_fn(poll_interval)
+    if saw_recaptcha:
+        return True, "recaptcha_in_flight"
     return False, "no_submit_signal"
+
+
+def _make_flow_result(
+    *,
+    media_kind: str,
+    status: str,
+    exit_code: int,
+    resolved_model: str,
+    conv_url: str,
+    quoted_credits: int | None,
+    credit_balance: int | None,
+    submit_state: str,
+    charged: str,
+    next_action: str,
+    reply: str = "",
+    error_code: str = "",
+    error: str = "",
+    items: list[dict[str, Any]] | None = None,
+    max_credits: int | None = None,
+    dry_run: bool | None = None,
+    baseline_media_urls: list[str] | None = None,
+    baseline_captured: bool | None = None,
+    claimed_media_urls: list[str] | None = None,
+) -> dict[str, Any]:
+    """Single result factory eliminating repetitive 16-line return dicts across image/video turns."""
+    out: dict[str, Any] = {
+        "status": status,
+        "exit_code": int(exit_code),
+        "reply": reply,
+        ("videos" if media_kind == "video" else "images"): list(items or []),
+        "engine_used": "flow",
+        "resolved_model": resolved_model,
+        "conversation_url": conv_url,
+        "quoted_credits": quoted_credits,
+        "credit_balance": credit_balance,
+        "submit_state": submit_state,
+        "charged": charged,
+        "next_action": next_action,
+    }
+    if error_code:
+        out["error_code"] = error_code
+    if error:
+        out["error"] = error
+    if max_credits is not None:
+        out["max_credits"] = int(max_credits)
+    if dry_run is not None:
+        out["dry_run"] = bool(dry_run)
+    if baseline_media_urls is not None:
+        out["baseline_media_urls"] = [str(u) for u in baseline_media_urls[:200] if u]
+    if baseline_captured is not None:
+        out["baseline_captured"] = bool(baseline_captured)
+    if claimed_media_urls is not None:
+        out["claimed_media_urls"] = [str(k) for k in claimed_media_urls if k]
+    return out
 
 
 def _snapshot_flow_media_srcs(cdp: Any, media_kind: str) -> list[str]:
@@ -1234,9 +1777,13 @@ def run_flow_image_turn(
     no_spend: bool = False,
     timeout_sec: float = 240.0,
     task_id: str = "",
+    dedicated_project_url: str = "",
+    create_dedicated: bool = True,
+    dedicated_title: str = DEFAULT_DEDICATED_PROJECT_TITLE,
     on_heartbeat: Callable[[], None] | None = None,
     on_conversation_url: Callable[[str], None] | None = None,
     on_baseline_media: Callable[[list[str]], None] | None = None,
+    on_submit_state: Callable[[str], None] | None = None,
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -1247,28 +1794,49 @@ def run_flow_image_turn(
     quoted_credits: int | None = None
     credit_balance: int | None = None
     resolved_model = model
+    baseline_list: list[str] = []
+    baseline_captured = False
+
+    def _emit_submit(st: str) -> None:
+        nonlocal submit_state
+        submit_state = st
+        if on_submit_state:
+            on_submit_state(st)
+
+    def _res(**kw: Any) -> dict[str, Any]:
+        return _make_flow_result(
+            media_kind="image",
+            resolved_model=resolved_model,
+            conv_url=conv_url,
+            quoted_credits=quoted_credits,
+            credit_balance=credit_balance,
+            submit_state=kw.pop("submit_state", submit_state),
+            baseline_media_urls=kw.pop("baseline_media_urls", baseline_list if baseline_captured else None),
+            baseline_captured=kw.pop("baseline_captured", baseline_captured),
+            **kw,
+        )
+
     try:
+        _emit_submit(SubmitState.NOT_SENT)
         cdp.send("Page.enable", timeout=5.0)
         cdp.send("Runtime.enable", timeout=5.0)
 
-        ok_ws, err_code, ws_detail = _ensure_flow_workspace(cdp, sleep_fn=sleep_fn)
+        ok_ws, err_code, ws_detail = _ensure_flow_workspace(
+            cdp,
+            dedicated_project_url=dedicated_project_url,
+            create_dedicated=create_dedicated,
+            dedicated_title=dedicated_title,
+            sleep_fn=sleep_fn,
+        )
         if not ok_ws:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": err_code,
-                "error": ws_detail,
-                "reply": "",
-                "images": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "reauth" if err_code == "flow_auth_required" else "fallback_gemini",
-            }
+            return _res(
+                status="failed",
+                exit_code=1,
+                error_code=err_code,
+                error=ws_detail,
+                charged="no",
+                next_action="reauth" if err_code == "flow_auth_required" else "fallback_gemini",
+            )
         conv_url = ws_detail
         if on_conversation_url and conv_url:
             on_conversation_url(conv_url)
@@ -1284,41 +1852,26 @@ def run_flow_image_turn(
             sleep_fn=sleep_fn,
         )
         if not cfg.get("ok"):
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": str(cfg.get("error_code") or "flow_ui_unavailable"),
-                "error": str(cfg.get("error") or "Flow 生图配置失败"),
-                "reply": "",
-                "images": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "fallback_gemini",
-            }
+            return _res(
+                status="failed",
+                exit_code=1,
+                error_code=str(cfg.get("error_code") or "flow_ui_unavailable"),
+                error=str(cfg.get("error") or "Flow 生图配置失败"),
+                charged="no",
+                next_action="fallback_gemini",
+            )
         resolved_model = str(cfg.get("resolved_model") or model)
         quoted_credits = cfg.get("quoted_credits")
 
         if no_spend:
-            return {
-                "status": "completed",
-                "exit_code": 0,
-                "dry_run": True,
-                "reply": f"[no-spend] Flow Image 实时报价: {quoted_credits} 积分（模型: {resolved_model}，余量: {credit_balance}）",
-                "images": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "confirm_or_run",
-            }
+            return _res(
+                status="completed",
+                exit_code=0,
+                dry_run=True,
+                reply=f"[no-spend] Flow Image 实时报价: {quoted_credits} 积分（模型: {resolved_model}，余量: {credit_balance}）",
+                charged="no",
+                next_action="confirm_or_run",
+            )
 
         # Guard: Flow Image should be 0 credits unless explicitly authorized via max_credits + confirm_credits
         ok_guard, guard_msg = _check_credit_guard(
@@ -1328,72 +1881,49 @@ def run_flow_image_turn(
             confirm_before_spend=True,
         )
         if not ok_guard:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "credit_guard_blocked",
-                "error": guard_msg,
-                "reply": "",
-                "images": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "confirm_or_lower_budget",
-            }
+            return _res(
+                status="failed",
+                exit_code=1,
+                error_code="credit_guard_blocked",
+                error=guard_msg,
+                charged="no",
+                next_action="confirm_or_lower_budget",
+            )
 
         if attach_files:
             upload_flow_ingredients(cdp, attach_files, sleep_fn=sleep_fn)
 
-        baseline_list = _snapshot_flow_media_srcs(cdp, "image")
+        baseline_list = _snapshot_flow_media_srcs(cdp, "image")[:200]
+        baseline_captured = True
         baseline_imgs = set(baseline_list)
+        baseline_keys = {canonical_flow_media_key(u) for u in baseline_list if u}
         if on_baseline_media:
-            on_baseline_media(baseline_list[:60])
+            on_baseline_media(baseline_list)
         if not _insert_flow_prompt(cdp, prompt, sleep_fn=sleep_fn):
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "flow_ui_unavailable",
-                "error": "未找到 Google Flow 提示词输入框",
-                "reply": "",
-                "images": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "baseline_media_urls": baseline_list[:60],
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "fallback_gemini",
-            }
+            return _res(
+                status="failed",
+                exit_code=1,
+                error_code="flow_ui_unavailable",
+                error="未找到 Google Flow 提示词输入框",
+                charged="no",
+                next_action="fallback_gemini",
+            )
         editor_len_before = _read_flow_editor_len(cdp)
 
-        # Pre-click hit-test occlusion check + submit verification
+        # Enable passive read-only Network POST observation BEFORE clicking Start generation
+        _arm_flow_network_monitor(cdp)
         ok_click, click_err = _click_flow_start_generation(cdp, sleep_fn=sleep_fn)
         if not ok_click:
-            submit_state = SubmitState.NOT_SENT
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "flow_submit_not_accepted" if click_err.startswith("start_button_occluded") else "flow_ui_unavailable",
-                "error": click_err,
-                "reply": "",
-                "images": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "baseline_media_urls": baseline_list[:60],
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "fallback_gemini",
-            }
-        submit_state = SubmitState.INDETERMINATE
+            _emit_submit(SubmitState.NOT_SENT)
+            return _res(
+                status="failed",
+                exit_code=1,
+                error_code="flow_submit_not_accepted" if click_err.startswith("start_button_occluded") else "flow_ui_unavailable",
+                error=click_err,
+                charged="no",
+                next_action="fallback_gemini",
+            )
+        _emit_submit(SubmitState.INDETERMINATE)
 
         # Verify submission took effect within 7s (prevents 180s blind wait if click was swallowed)
         is_free_image = (quoted_credits or 0) == 0
@@ -1431,24 +1961,15 @@ def run_flow_image_turn(
                         sleep_fn=sleep_fn,
                     )
             if not accepted:
-                submit_state = SubmitState.NOT_SENT
-                return {
-                    "status": "failed",
-                    "exit_code": 1,
-                    "error_code": "flow_submit_not_accepted",
-                    "error": "已尝试通过 Google Flow 信任点击与 Enter 提交，但提示词未清空且未进入生成态（未盲等，未扣分）。",
-                    "reply": "",
-                    "images": [],
-                    "engine_used": "flow",
-                    "resolved_model": resolved_model,
-                    "conversation_url": conv_url,
-                    "quoted_credits": quoted_credits,
-                    "credit_balance": credit_balance,
-                    "baseline_media_urls": baseline_list[:60],
-                    "submit_state": submit_state,
-                    "charged": "no",
-                    "next_action": "fallback_gemini",
-                }
+                _emit_submit(SubmitState.NOT_SENT)
+                return _res(
+                    status="failed",
+                    exit_code=1,
+                    error_code="flow_submit_not_accepted",
+                    error="已尝试通过 Google Flow 信任点击与 Enter 提交，但提示词未清空且未进入生成态（未盲等，未扣分）。",
+                    charged="no",
+                    next_action="fallback_gemini",
+                )
 
         eff_out_dir = output_dir or (cwd / "outputs" / "wincontrol_images" if cwd else Path(tempfile.gettempdir()) / "wincontrol_images")
         stem = filename_stem or (task_id or f"flow_img_{int(time.time())}")
@@ -1462,28 +1983,21 @@ def run_flow_image_turn(
                 last_hb = now
             blk_code, blk_msg = _detect_flow_page_blocker(cdp)
             if blk_code == "flow_quota_exhausted":
-                submit_state = SubmitState.REFUSED_NOT_BILLED
-                return {
-                    "status": "failed",
-                    "exit_code": 1,
-                    "error_code": blk_code,
-                    "error": blk_msg,
-                    "reply": "",
-                    "images": [],
-                    "engine_used": "flow",
-                    "resolved_model": resolved_model,
-                    "conversation_url": conv_url,
-                    "quoted_credits": quoted_credits,
-                    "credit_balance": credit_balance,
-                    "submit_state": submit_state,
-                    "charged": "no",
-                    "next_action": "fallback_gemini",
-                }
+                _emit_submit(SubmitState.REFUSED_NOT_BILLED)
+                return _res(
+                    status="failed",
+                    exit_code=1,
+                    error_code=blk_code,
+                    error=blk_msg,
+                    charged="no",
+                    next_action="fallback_gemini",
+                )
             cur_imgs = _snapshot_flow_media_srcs(cdp, "image")
-            new_imgs = [u for u in cur_imgs if u not in baseline_imgs]
+            new_imgs = [u for u in cur_imgs if canonical_flow_media_key(u) not in baseline_keys]
             if new_imgs:
-                submit_state = SubmitState.ACCEPTED
+                _emit_submit(SubmitState.ACCEPTED)
                 saved: list[dict[str, Any]] = []
+                claimed_keys: list[str] = []
                 for idx, u in enumerate(new_imgs[: max(1, int(count or 1))]):
                     raw_b, src_tag = _download_flow_media_bytes(cdp, media_url=u, media_kind="image", sleep_fn=sleep_fn)
                     if raw_b:
@@ -1498,39 +2012,29 @@ def run_flow_image_turn(
                         )
                         if meta:
                             saved.append(meta)
+                            ck = canonical_flow_media_key(u)
+                            if ck:
+                                claimed_keys.append(ck)
                 if saved:
-                    return {
-                        "status": "completed",
-                        "exit_code": 0,
-                        "reply": f"已通过 Google Flow ({resolved_model}) 生成 {len(saved)} 张图片",
-                        "images": saved,
-                        "engine_used": "flow",
-                        "resolved_model": resolved_model,
-                        "conversation_url": conv_url,
-                        "quoted_credits": quoted_credits,
-                        "credit_balance": credit_balance,
-                        "submit_state": submit_state,
-                        "charged": "yes" if (quoted_credits or 0) > 0 else "no",
-                        "next_action": "none",
-                    }
+                    return _res(
+                        status="completed",
+                        exit_code=0,
+                        reply=f"已通过 Google Flow ({resolved_model}) 生成 {len(saved)} 张图片",
+                        items=saved,
+                        claimed_media_urls=claimed_keys,
+                        charged="yes" if (quoted_credits or 0) > 0 else "no",
+                        next_action="none",
+                    )
             sleep_fn(1.5)
 
-        return {
-            "status": "failed",
-            "exit_code": 1,
-            "error_code": "hard_timeout",
-            "error": f"Google Flow 生图等待超时 ({int(timeout_sec)}s)，已提交任务不自动重试，请到 Flow 页面核对。",
-            "reply": "",
-            "images": [],
-            "engine_used": "flow",
-            "resolved_model": resolved_model,
-            "conversation_url": conv_url,
-            "quoted_credits": quoted_credits,
-            "credit_balance": credit_balance,
-            "submit_state": submit_state,
-            "charged": "maybe" if (quoted_credits or 0) > 0 else "no",
-            "next_action": "reconcile",
-        }
+        return _res(
+            status="failed",
+            exit_code=1,
+            error_code="hard_timeout",
+            error=f"Google Flow 生图等待超时 ({int(timeout_sec)}s)，已提交任务不自动重试，请到 Flow 页面核对。",
+            charged="maybe" if (quoted_credits or 0) > 0 else "no",
+            next_action="reconcile",
+        )
     finally:
         cdp.close()
 
@@ -1555,9 +2059,13 @@ def run_flow_video_turn(
     no_spend: bool = False,
     timeout_sec: float = 360.0,
     task_id: str = "",
+    dedicated_project_url: str = "",
+    create_dedicated: bool = True,
+    dedicated_title: str = DEFAULT_DEDICATED_PROJECT_TITLE,
     on_heartbeat: Callable[[], None] | None = None,
     on_conversation_url: Callable[[str], None] | None = None,
     on_baseline_media: Callable[[list[str]], None] | None = None,
+    on_submit_state: Callable[[str], None] | None = None,
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -1568,29 +2076,50 @@ def run_flow_video_turn(
     quoted_credits: int | None = None
     credit_balance: int | None = None
     resolved_model = model
+    baseline_list: list[str] = []
+    baseline_captured = False
+
+    def _emit_submit(st: str) -> None:
+        nonlocal submit_state
+        submit_state = st
+        if on_submit_state:
+            on_submit_state(st)
+
+    def _res(**kw: Any) -> dict[str, Any]:
+        return _make_flow_result(
+            media_kind="video",
+            resolved_model=resolved_model,
+            conv_url=conv_url,
+            quoted_credits=quoted_credits,
+            credit_balance=credit_balance,
+            max_credits=int(max_credits),
+            submit_state=kw.pop("submit_state", submit_state),
+            baseline_media_urls=kw.pop("baseline_media_urls", baseline_list if baseline_captured else None),
+            baseline_captured=kw.pop("baseline_captured", baseline_captured),
+            **kw,
+        )
+
     try:
+        _emit_submit(SubmitState.NOT_SENT)
         cdp.send("Page.enable", timeout=5.0)
         cdp.send("Runtime.enable", timeout=5.0)
 
-        ok_ws, err_code, ws_detail = _ensure_flow_workspace(cdp, sleep_fn=sleep_fn)
+        ok_ws, err_code, ws_detail = _ensure_flow_workspace(
+            cdp,
+            dedicated_project_url=dedicated_project_url,
+            create_dedicated=create_dedicated,
+            dedicated_title=dedicated_title,
+            sleep_fn=sleep_fn,
+        )
         if not ok_ws:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": err_code,
-                "error": ws_detail,
-                "reply": "",
-                "videos": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "max_credits": int(max_credits),
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "reauth" if err_code == "flow_auth_required" else "none",
-            }
+            return _res(
+                status="failed",
+                exit_code=1,
+                error_code=err_code,
+                error=ws_detail,
+                charged="no",
+                next_action="reauth" if err_code == "flow_auth_required" else "none",
+            )
         conv_url = ws_detail
         if on_conversation_url and conv_url:
             on_conversation_url(conv_url)
@@ -1608,43 +2137,26 @@ def run_flow_video_turn(
             sleep_fn=sleep_fn,
         )
         if not cfg.get("ok"):
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": str(cfg.get("error_code") or "flow_ui_unavailable"),
-                "error": str(cfg.get("error") or "Flow 生视频配置失败"),
-                "reply": "",
-                "videos": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "max_credits": int(max_credits),
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "none",
-            }
+            return _res(
+                status="failed",
+                exit_code=1,
+                error_code=str(cfg.get("error_code") or "flow_ui_unavailable"),
+                error=str(cfg.get("error") or "Flow 生视频配置失败"),
+                charged="no",
+                next_action="none",
+            )
         resolved_model = str(cfg.get("resolved_model") or model)
         quoted_credits = cfg.get("quoted_credits")
 
         if no_spend:
-            return {
-                "status": "completed",
-                "exit_code": 0,
-                "dry_run": True,
-                "reply": f"[no-spend] Flow Video 实时报价: {quoted_credits} 积分（模型: {resolved_model}，余量: {credit_balance}）",
-                "videos": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "max_credits": int(max_credits),
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "confirm_or_run",
-            }
+            return _res(
+                status="completed",
+                exit_code=0,
+                dry_run=True,
+                reply=f"[no-spend] Flow Video 实时报价: {quoted_credits} 积分（模型: {resolved_model}，余量: {credit_balance}）",
+                charged="no",
+                next_action="confirm_or_run",
+            )
 
         # Hard credit guard BEFORE uploading or clicking Start generation
         ok_guard, guard_msg = _check_credit_guard(
@@ -1654,23 +2166,14 @@ def run_flow_video_turn(
             confirm_before_spend=confirm_before_spend,
         )
         if not ok_guard:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "credit_guard_blocked",
-                "error": guard_msg,
-                "reply": "",
-                "videos": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "max_credits": int(max_credits),
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "confirm_or_lower_budget",
-            }
+            return _res(
+                status="failed",
+                exit_code=1,
+                error_code="credit_guard_blocked",
+                error=guard_msg,
+                charged="no",
+                next_action="confirm_or_lower_budget",
+            )
 
         upload_list: list[Path] = []
         if image_start is not None:
@@ -1682,54 +2185,38 @@ def run_flow_video_turn(
         if upload_list:
             upload_flow_ingredients(cdp, upload_list, sleep_fn=sleep_fn)
 
-        baseline_list = _snapshot_flow_media_srcs(cdp, "video")
+        baseline_list = _snapshot_flow_media_srcs(cdp, "video")[:200]
+        baseline_captured = True
         baseline_vids = set(baseline_list)
+        baseline_keys = {canonical_flow_media_key(u) for u in baseline_list if u}
         if on_baseline_media:
-            on_baseline_media(baseline_list[:60])
+            on_baseline_media(baseline_list)
         if not _insert_flow_prompt(cdp, prompt, sleep_fn=sleep_fn):
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "flow_ui_unavailable",
-                "error": "未找到 Google Flow 提示词输入框",
-                "reply": "",
-                "videos": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "max_credits": int(max_credits),
-                "baseline_media_urls": baseline_list[:60],
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "fix_input",
-            }
+            return _res(
+                status="failed",
+                exit_code=1,
+                error_code="flow_ui_unavailable",
+                error="未找到 Google Flow 提示词输入框",
+                charged="no",
+                next_action="fix_input",
+            )
 
         # CRITICAL BILLING SAFETY: pre-click occlusion check keeps NOT_SENT if occluded;
         # once actually clicked, immediately enter INDETERMINATE and NEVER click twice!
+        editor_len_before = _read_flow_editor_len(cdp)
+        net_armed = _arm_flow_network_monitor(cdp)
         ok_click, click_err = _click_flow_start_generation(cdp, sleep_fn=sleep_fn)
         if not ok_click:
-            submit_state = SubmitState.NOT_SENT
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "flow_submit_not_accepted" if click_err.startswith("start_button_occluded") else "flow_ui_unavailable",
-                "error": click_err,
-                "reply": "",
-                "videos": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "max_credits": int(max_credits),
-                "baseline_media_urls": baseline_list[:60],
-                "submit_state": submit_state,
-                "charged": "no",
-                "next_action": "fix_input",
-            }
-        submit_state = SubmitState.INDETERMINATE
+            _emit_submit(SubmitState.NOT_SENT)
+            return _res(
+                status="failed",
+                exit_code=1,
+                error_code="flow_submit_not_accepted" if click_err.startswith("start_button_occluded") else "flow_ui_unavailable",
+                error=click_err,
+                charged="no",
+                next_action="fix_input",
+            )
+        _emit_submit(SubmitState.INDETERMINATE)
 
         eff_out_dir = output_dir or (cwd / "outputs" / "wincontrol_videos" if cwd else Path(tempfile.gettempdir()) / "wincontrol_videos")
         stem = filename_stem or (task_id or f"flow_vid_{int(time.time())}")
@@ -1737,6 +2224,53 @@ def run_flow_video_turn(
         last_hb = time.time()
 
         try:
+            # Passive post-click verification for paid video (ZERO second click / ZERO retry!).
+            # Only fast-fails to NOT_SENT when network monitor was armed, ZERO POST/reCAPTCHA occurred,
+            # editor text remained intact, and Start generation button is still enabled & idle.
+            if editor_len_before > 0:
+                accepted_v, _sig_v = _check_flow_submit_accepted(
+                    cdp,
+                    editor_len_before=editor_len_before,
+                    baseline_media=baseline_vids,
+                    media_kind="video",
+                    wait_sec=8.0,
+                    sleep_fn=sleep_fn,
+                )
+                if not accepted_v and net_armed:
+                    st_after = cdp.eval_js(
+                        """(() => {
+                          const ed = document.querySelector("div[role='textbox'].ProseMirror, [contenteditable='true'][role='textbox']");
+                          const edLen = ed ? (ed.innerText || ed.textContent || "").trim().length : 0;
+                          const btn = document.querySelector("button[aria-label='Start generation']");
+                          const btnFound = Boolean(btn);
+                          const btnDisabled = Boolean(btn && (btn.disabled || btn.getAttribute("aria-disabled") === "true"));
+                          const hasProgress = Boolean(
+                            document.querySelector(
+                              "mat-progress-spinner, mat-progress-bar, [role='progressbar'], [aria-busy='true'], [class*='generating'], [class*='loading-card'], [class*='shimmer']"
+                            )
+                          );
+                          return {edLen, btnFound, btnDisabled, hasProgress};
+                        })()""",
+                        await_promise=False,
+                        timeout=5.0,
+                    ) or {}
+                    if (
+                        isinstance(st_after, dict)
+                        and int(st_after.get("edLen", 0) or 0) >= max(1, int(editor_len_before * 0.8))
+                        and bool(st_after.get("btnFound"))
+                        and not bool(st_after.get("btnDisabled"))
+                        and not bool(st_after.get("hasProgress"))
+                    ):
+                        _emit_submit(SubmitState.NOT_SENT)
+                        return _res(
+                            status="failed",
+                            exit_code=1,
+                            error_code="flow_submit_not_accepted",
+                            error="已点击 Flow 视频生成按钮但未检测到网络 POST 或生成态，且提示词未清空（严禁自动重发，未盲等 360s）。",
+                            charged="no",
+                            next_action="fix_input",
+                        )
+
             while time.time() < deadline:
                 now = time.time()
                 if on_heartbeat and (now - last_hb) >= 5.0:
@@ -1744,29 +2278,21 @@ def run_flow_video_turn(
                     last_hb = now
                 blk_code, blk_msg = _detect_flow_page_blocker(cdp)
                 if blk_code == "flow_quota_exhausted":
-                    submit_state = SubmitState.REFUSED_NOT_BILLED
-                    return {
-                        "status": "failed",
-                        "exit_code": 1,
-                        "error_code": blk_code,
-                        "error": blk_msg,
-                        "reply": "",
-                        "videos": [],
-                        "engine_used": "flow",
-                        "resolved_model": resolved_model,
-                        "conversation_url": conv_url,
-                        "quoted_credits": quoted_credits,
-                        "credit_balance": credit_balance,
-                        "max_credits": int(max_credits),
-                        "submit_state": submit_state,
-                        "charged": "no",
-                        "next_action": "none",
-                    }
+                    _emit_submit(SubmitState.REFUSED_NOT_BILLED)
+                    return _res(
+                        status="failed",
+                        exit_code=1,
+                        error_code=blk_code,
+                        error=blk_msg,
+                        charged="no",
+                        next_action="none",
+                    )
                 cur_vids = _snapshot_flow_media_srcs(cdp, "video")
-                new_vids = [u for u in cur_vids if u not in baseline_vids]
+                new_vids = [u for u in cur_vids if canonical_flow_media_key(u) not in baseline_keys]
                 if new_vids:
-                    submit_state = SubmitState.ACCEPTED
+                    _emit_submit(SubmitState.ACCEPTED)
                     saved_vids: list[dict[str, Any]] = []
+                    claimed_keys: list[str] = []
                     for idx, u in enumerate(new_vids[: max(1, int(count or 1))]):
                         raw_b, src_tag = _download_flow_media_bytes(cdp, media_url=u, media_kind="video", sleep_fn=sleep_fn)
                         if raw_b:
@@ -1781,59 +2307,40 @@ def run_flow_video_turn(
                             )
                             if meta:
                                 saved_vids.append(meta)
+                                ck = canonical_flow_media_key(u)
+                                if ck:
+                                    claimed_keys.append(ck)
                     if saved_vids:
-                        return {
-                            "status": "completed",
-                            "exit_code": 0,
-                            "reply": f"已通过 Google Flow ({resolved_model}) 生成 {len(saved_vids)} 段视频",
-                            "videos": saved_vids,
-                            "engine_used": "flow",
-                            "resolved_model": resolved_model,
-                            "conversation_url": conv_url,
-                            "quoted_credits": quoted_credits,
-                            "credit_balance": credit_balance,
-                            "max_credits": int(max_credits),
-                            "submit_state": submit_state,
-                            "charged": "yes" if (quoted_credits or 0) > 0 else "no",
-                            "next_action": "none",
-                        }
+                        return _res(
+                            status="completed",
+                            exit_code=0,
+                            reply=f"已通过 Google Flow ({resolved_model}) 生成 {len(saved_vids)} 段视频",
+                            items=saved_vids,
+                            claimed_media_urls=claimed_keys,
+                            charged="yes" if (quoted_credits or 0) > 0 else "no",
+                            next_action="none",
+                        )
                 sleep_fn(2.0)
         except Exception as exc:
-            return {
-                "status": "failed",
-                "exit_code": 1,
-                "error_code": "flow_submit_indeterminate",
-                "error": f"已点击生成后发生异常（严禁自动重发以防重复扣分）：{exc}",
-                "reply": "",
-                "videos": [],
-                "engine_used": "flow",
-                "resolved_model": resolved_model,
-                "conversation_url": conv_url,
-                "quoted_credits": quoted_credits,
-                "credit_balance": credit_balance,
-                "max_credits": int(max_credits),
-                "submit_state": SubmitState.INDETERMINATE,
-                "charged": "maybe",
-                "next_action": "reconcile",
-            }
+            return _res(
+                status="failed",
+                exit_code=1,
+                error_code="flow_submit_indeterminate",
+                error=f"已点击生成后发生异常（严禁自动重发以防重复扣分）：{exc}",
+                submit_state=SubmitState.INDETERMINATE,
+                charged="maybe",
+                next_action="reconcile",
+            )
 
-        return {
-            "status": "failed",
-            "exit_code": 1,
-            "error_code": "hard_timeout",
-            "error": f"Google Flow 视频生成等待超时 ({int(timeout_sec)}s)，已提交任务绝不自动重发，请到 Flow 页面核对产物与积分。",
-            "reply": "",
-            "videos": [],
-            "engine_used": "flow",
-            "resolved_model": resolved_model,
-            "conversation_url": conv_url,
-            "quoted_credits": quoted_credits,
-            "credit_balance": credit_balance,
-            "max_credits": int(max_credits),
-            "submit_state": SubmitState.INDETERMINATE,
-            "charged": "maybe",
-            "next_action": "reconcile",
-        }
+        return _res(
+            status="failed",
+            exit_code=1,
+            error_code="hard_timeout",
+            error=f"Google Flow 视频生成等待超时 ({int(timeout_sec)}s)，已提交任务绝不自动重发，请到 Flow 页面核对产物与积分。",
+            submit_state=SubmitState.INDETERMINATE,
+            charged="maybe",
+            next_action="reconcile",
+        )
     finally:
         cdp.close()
 
@@ -1848,17 +2355,27 @@ def harvest_flow_media(
     expected_aspect: str = "",
     wait_finish_sec: float = 30.0,
     exclude_urls: set[str] | list[str] | None = None,
+    expected_project_url: str = "",
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Zero-credit harvest of the latest generated image or video from an existing Google Flow project tab."""
     kind = "video" if str(media_kind or "").strip().lower() == "video" else "image"
-    exclude_set = {str(u) for u in (exclude_urls or []) if u}
+    exclude_keys = {canonical_flow_media_key(u) for u in (exclude_urls or []) if u}
+    exp_pid = extract_flow_project_id(expected_project_url) if expected_project_url else ""
     cdp = cdp_factory(ws_url) if cdp_factory is not None else cdp_protocol.CdpClient(ws_url, timeout=15.0)
     conv_url = ""
     try:
         cdp.send("Page.enable", timeout=5.0)
         cdp.send("Runtime.enable", timeout=5.0)
+        if exp_pid:
+            try:
+                cur_u = str(cdp.eval_js("location.href || ''", await_promise=False, timeout=4.0) or "")
+                if extract_flow_project_id(cur_u) != exp_pid:
+                    cdp.send("Page.navigate", {"url": expected_project_url}, timeout=10.0)
+                    sleep_fn(1.5)
+            except Exception:
+                pass
 
         deadline = time.time() + max(5.0, float(wait_finish_sec))
         last_urls: list[str] = []
@@ -1890,11 +2407,11 @@ def harvest_flow_media(
 
             dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
             cur_urls = _snapshot_flow_media_srcs(cdp, kind)
-            fresh_urls = [u for u in cur_urls if u not in exclude_set]
+            fresh_urls = [u for u in cur_urls if canonical_flow_media_key(u) not in exclude_keys]
             if fresh_urls:
                 last_urls = fresh_urls
                 saw_only_excluded = False
-            elif cur_urls and exclude_set:
+            elif cur_urls and exclude_keys:
                 saw_only_excluded = True
             is_generating = bool(info.get("generating"))
             if last_urls and not is_generating:
@@ -1910,7 +2427,7 @@ def harvest_flow_media(
                     "status": "failed",
                     "exit_code": 1,
                     "error_code": "no_new_media_found",
-                    "error": "Google Flow 页面仅检测到任务启动前的历史旧图，未发现本次任务的新产物（已拦截，防止串图）。",
+                    "error": "Google Flow 页面仅检测到任务启动前或已被其他任务认领的历史产物，未发现本次任务的新产物（已拦截，防止串图）。",
                     "engine_used": "flow",
                     "conversation_url": conv_url,
                 }
@@ -1937,6 +2454,7 @@ def harvest_flow_media(
             )
             if not raw_b:
                 continue
+            ck = canonical_flow_media_key(target_url)
             if kind == "video":
                 meta = _save_video_bytes(
                     raw_b,
@@ -1953,6 +2471,7 @@ def harvest_flow_media(
                         "exit_code": 0,
                         "reply": "已从 Google Flow 零额度拾取 1 段视频",
                         "videos": [meta],
+                        "claimed_media_urls": [ck] if ck else [],
                         "engine_used": "flow",
                         "conversation_url": conv_url,
                     }
@@ -1972,6 +2491,7 @@ def harvest_flow_media(
                         "exit_code": 0,
                         "reply": "已从 Google Flow 零额度拾取 1 张图片",
                         "images": [meta],
+                        "claimed_media_urls": [ck] if ck else [],
                         "engine_used": "flow",
                         "conversation_url": conv_url,
                     }

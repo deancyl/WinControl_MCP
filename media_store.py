@@ -255,7 +255,11 @@ class MediaReceiptStore:
         filename: str = "",
         aspect: str = "",
         prompt: str = "",
+        media_kind: str = "image",
         baseline_media_urls: list[str] | None = None,
+        baseline_captured: bool | None = None,
+        submit_state: str = "",
+        engine_used: str = "",
     ) -> dict[str, Any]:
         if not task_id or not conversation_url:
             return {}
@@ -272,6 +276,7 @@ class MediaReceiptStore:
             "output_dir": str(output_dir or ""),
             "filename": str(filename or ""),
             "aspect": str(aspect or ""),
+            "media_kind": str(media_kind or rec.get("media_kind") or "image"),
             "prompt_sha256": p_hash,
             "prompt_preview": p_norm[:80],
             "status": rec.get("status") if rec.get("status") == "harvested" else "pending",
@@ -279,7 +284,13 @@ class MediaReceiptStore:
             "updated_at": now,
         })
         if baseline_media_urls is not None:
-            rec["baseline_media_urls"] = [str(u) for u in list(baseline_media_urls)[:60] if u]
+            rec["baseline_media_urls"] = [str(u) for u in list(baseline_media_urls)[:200] if u]
+        if baseline_captured is not None:
+            rec["baseline_captured"] = bool(baseline_captured)
+        if submit_state:
+            rec["submit_state"] = str(submit_state)
+        if engine_used:
+            rec["engine_used"] = str(engine_used)
         receipts[task_id] = rec
         self._save(receipts)
         return rec
@@ -290,19 +301,69 @@ class MediaReceiptStore:
         rec = self._load().get(task_id)
         return dict(rec) if isinstance(rec, dict) else None
 
-    def mark_harvested(self, task_id: str, *, images: list[dict[str, Any]] | None = None) -> bool:
+    def mark_harvested(
+        self,
+        task_id: str,
+        *,
+        images: list[dict[str, Any]] | None = None,
+        videos: list[dict[str, Any]] | None = None,
+        claimed_asset_keys: list[str] | None = None,
+        conversation_url: str = "",
+        media_kind: str = "",
+    ) -> bool:
         if not task_id:
             return False
         receipts = self._load()
         rec = receipts.get(task_id)
+        now = time.time()
+        clean_keys: list[str] = []
+        for k in (claimed_asset_keys or []):
+            ks = str(k or "").strip()
+            if ks and ks not in clean_keys:
+                clean_keys.append(ks)
         if not rec:
-            return False
+            if not clean_keys:
+                return False
+            rec = {
+                "task_id": task_id,
+                "conversation_url": str(conversation_url or ""),
+                "media_kind": str(media_kind or ("video" if videos else "image")),
+                "created_at": now,
+            }
         rec["status"] = "harvested"
-        rec["harvested_count"] = len(images or [])
-        rec["updated_at"] = time.time()
+        rec["harvested_count"] = len(images or videos or [])
+        if conversation_url and not rec.get("conversation_url"):
+            rec["conversation_url"] = str(conversation_url)
+        if media_kind:
+            rec["media_kind"] = str(media_kind)
+        if clean_keys:
+            existing_keys = [str(k) for k in (rec.get("claimed_asset_keys") or []) if k]
+            merged = list(existing_keys)
+            for k in clean_keys:
+                if k not in merged:
+                    merged.append(k)
+            rec["claimed_asset_keys"] = merged[:200]
+        rec["updated_at"] = now
         receipts[task_id] = rec
         self._save(receipts)
         return True
+
+    def get_claimed_asset_keys(self, *, conversation_url: str = "", exclude_task_id: str = "") -> set[str]:
+        """Return canonical asset keys already claimed by other tasks (optionally scoped to the same Flow project URL)."""
+        target_conv = conversation_url.split("?")[0].rstrip("/").lower() if conversation_url else ""
+        claimed: set[str] = set()
+        for tid, rec in self._load().items():
+            if exclude_task_id and tid == exclude_task_id:
+                continue
+            if target_conv:
+                rec_conv = str(rec.get("conversation_url") or "").split("?")[0].rstrip("/").lower()
+                if rec_conv != target_conv:
+                    continue
+            for k in (rec.get("claimed_asset_keys") or []):
+                ks = str(k or "").strip()
+                if ks:
+                    claimed.add(ks)
+        return claimed
 
     def list_pending(self, *, cwd: str = "", max_age_days: float = 7.0) -> list[dict[str, Any]]:
         receipts = self._load()
@@ -317,6 +378,8 @@ class MediaReceiptStore:
         out: list[dict[str, Any]] = []
         for rec in receipts.values():
             if rec.get("status") != "pending":
+                continue
+            if str(rec.get("submit_state") or "") in ("NotSent", "RefusedNotBilled"):
                 continue
             created = float(rec.get("created_at", 0) or 0)
             if created < cutoff:
