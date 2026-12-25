@@ -4,6 +4,21 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.5.6] - 2026-12-25
+
+### 设置页「大白话 + 真实参数锚点」与防截断优化 (`settings_presets.py`, `qt_tab_settings.py`, `runtime_common.py`)
+- **告别“过于抽象的纯白话”，直接看见真实模式、模型顺序与秒数**：
+  - **字段名去重**：「让 Gemini 帮忙」子页第 1 行由 `平时怎么让 Gemini 帮忙` 改为 **`默认执行方式`**，不再与左侧页标题重复。
+  - **执行方式明示网页端模式**：下拉选项改为 **`自动切换 Chat / Task（推荐）`**、**`仅用深度聊天 · Chat（省 Task 额度）`**、**`优先多步任务 · Task（满额退回 Chat）`**、**`快速问答 · Chat Fast（轻量任务）`**（底层 `config.json` 仍存英文键 `balanced` / `chat_high` / `task_neon` / `chat_fast`，100% 向后兼容）。
+  - **模型回退顺序一目了然**：预设直接展示核心顺序（如 **`强模型优先 · Neon → Helium → Carbon（推荐）`**、**`速度优先 · Carbon → Hydrogen → Neon`**、**`仅用强模型 · 不回退 Auto`**、**`自动挑选 · Auto 优先`**）；全局自定义项 `CUSTOM_LABEL` 从生硬的 `自己填` 统一改为 **`自定义`**。
+  - **超时与画图节奏直接标注秒数**：
+    - `DELEGATE_TIMEOUT_PRESETS` 改为 **`标准 · 聊 90s / Task 150s（推荐）`**、**`宽松 · 聊 150s / Task 240s（大项目）`**、**`快速止损 · 聊 60s / Task 90s`**，并在下方补充说明：`页面长时间无新输出时判卡住；人工登录/验证宽限分别为 120s / 240s / 60s。`
+    - `IMAGE_PACING_PRESETS` 改为 **`稳妥 · 超时 180s / 间隔 12–25s（推荐）`**、**`大批量 · 超时 240s / 间隔 18–40s`**、**`快速试画 · 超时 120s / 间隔 6–12s`**。
+  - **防截断布局调整**：放宽 `opt_settings_session_preset` / `opt_delegate_timeout_preset` / `opt_img_pacing_preset` 最小宽度至 `360px`，`opt_model_preset` 至 `380px`，避免带参数锚点的选项文字出现省略号截断。
+  - **版本号同步**：`runtime_common.APP_VERSION` 升至 `0.5.6`。
+
+---
+
 ## [v0.5.5] - 2026-12-25
 
 ### 单项目去冗余与设置冲突修复 + 流畅度深度优化 + 核心架构模块化减重 (`runtime_common.py`, `tray_app.py`, `qt_tab_*.py`, `qt_dialogs.py`, `qt_tunnel_wizards.py`, `delegate_cli.py`, `worker_executor.py`, `loop_runner.py`, `host_skills_installer.py`, `server.py`, `server_security.py`, `tools_git_fs.py`, `server_internal_api.py`, `cdp_driver.py`, `cdp_protocol.py`, `cdp_media.py`, `tunnel_manager.py`, `tunnel_watchdog.py`, `qt_core.py`, `gemini_skills.py`, `task_bus.py`)

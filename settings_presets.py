@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-CUSTOM_LABEL = "自己填"
+CUSTOM_LABEL = "自定义"
 SCENE_CUSTOM_LABEL = "我自己调"
 
 # Hard safety contract: scene presets may NEVER touch credentials, domains,
@@ -131,20 +131,20 @@ SCENE_PRESETS: dict[str, dict[str, Any]] = {
 # Plain-language labels for delegate.default_session_preset
 SESSION_PRESET_PLAIN: dict[str, dict[str, str]] = {
     "balanced": {
-        "label": "自动安排（推荐）",
+        "label": "自动切换 Chat / Task（推荐）",
         "desc": "日常问题用普通对话，发附件或改大项目时自动换成多步任务，快和稳都兼顾。",
     },
     "chat_high": {
-        "label": "只在聊天里答（省额度）",
+        "label": "仅用深度聊天 · Chat（省 Task 额度）",
         "desc": "一直走普通深度聊天，不主动花稀缺的多步任务次数。",
     },
     "task_neon": {
-        "label": "优先做多步任务（干重活）",
+        "label": "优先多步任务 · Task（满额退回 Chat）",
         "desc": "让 Gemini 自己多步规划完成；用不了或满额时，自动退回普通聊天。",
     },
     "chat_fast": {
-        "label": "尽量快点回（简单问答）",
-        "desc": "适合轻量快问快答，省时间省额度；复杂事建议换回「自动安排」。",
+        "label": "快速问答 · Chat Fast（轻量任务）",
+        "desc": "适合轻量快问快答，省时间省额度；复杂事建议换回「自动切换 Chat / Task」。",
     },
 }
 
@@ -173,24 +173,24 @@ OUTPUT_CHAR_PRESETS: dict[str, int] = {
 
 # Gemini model fallback order presets
 MODEL_ORDER_PRESETS: dict[str, list[str]] = {
-    "最聪明优先（推荐）": ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"],
-    "回得最快优先": ["Carbon", "Hydrogen", "Helium", "Neon", "Auto"],
-    "只用强模型": ["Neon", "Helium", "Carbon", "Hydrogen"],
-    "让 Google 自己挑": ["Auto", "Neon", "Helium"],
+    "强模型优先 · Neon → Helium → Carbon（推荐）": ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"],
+    "速度优先 · Carbon → Hydrogen → Neon": ["Carbon", "Hydrogen", "Helium", "Neon", "Auto"],
+    "仅用强模型 · 不回退 Auto": ["Neon", "Helium", "Carbon", "Hydrogen"],
+    "自动挑选 · Auto 优先": ["Auto", "Neon", "Helium"],
 }
 
 # Wait/stall timeout presets (human_grace_sec, idle_timeout_sec, task_idle_timeout_sec)
 DELEGATE_TIMEOUT_PRESETS: dict[str, tuple[int, int, int]] = {
-    "正常（推荐）": (120, 90, 150),
-    "多等一会儿（大项目）": (240, 150, 240),
-    "等不住就快停": (60, 60, 90),
+    "标准 · 聊 90s / Task 150s（推荐）": (120, 90, 150),
+    "宽松 · 聊 150s / Task 240s（大项目）": (240, 150, 240),
+    "快速止损 · 聊 60s / Task 90s": (60, 60, 90),
 }
 
 # Image generation pacing presets (image_timeout_sec, global_stagger_sec, account_interval_sec)
 IMAGE_PACING_PRESETS: dict[str, tuple[int, int, int]] = {
-    "稳妥点（推荐）": (180, 12, 25),
-    "更慢更稳（一次画很多张）": (240, 18, 40),
-    "快点试画（少量测试）": (120, 6, 12),
+    "稳妥 · 超时 180s / 间隔 12–25s（推荐）": (180, 12, 25),
+    "大批量 · 超时 240s / 间隔 18–40s": (240, 18, 40),
+    "快速试画 · 超时 120s / 间隔 6–12s": (120, 6, 12),
 }
 
 # Beta multi-round loop presets (max_rounds, max_evidence_rounds)

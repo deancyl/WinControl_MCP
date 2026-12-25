@@ -769,9 +769,9 @@ class SettingsTabMixin:
         g.setVerticalSpacing(10)
         g.setColumnStretch(1, 1)
 
-        g.addWidget(QLabel("平时怎么让 Gemini 帮忙"), 0, 0)
+        g.addWidget(QLabel("默认执行方式"), 0, 0)
         self.opt_settings_session_preset = QComboBox()
-        self.opt_settings_session_preset.setMinimumWidth(260)
+        self.opt_settings_session_preset.setMinimumWidth(360)
         self.opt_settings_session_preset.addItems([v["label"] for v in settings_presets.SESSION_PRESET_PLAIN.values()])
         self.opt_settings_session_preset.currentTextChanged.connect(self._on_settings_session_preset_selected)
         g.addWidget(self.opt_settings_session_preset, 0, 1, Qt.AlignmentFlag.AlignLeft)
@@ -782,7 +782,7 @@ class SettingsTabMixin:
 
         g.addWidget(QLabel("优先用哪个 Gemini 模型"), 2, 0)
         self.opt_model_preset = QComboBox()
-        self.opt_model_preset.setMinimumWidth(260)
+        self.opt_model_preset.setMinimumWidth(380)
         self.opt_model_preset.addItems(list(settings_presets.MODEL_ORDER_PRESETS.keys()) + [settings_presets.CUSTOM_LABEL])
         self.opt_model_preset.currentTextChanged.connect(self._on_model_preset_selected)
         g.addWidget(self.opt_model_preset, 2, 1, Qt.AlignmentFlag.AlignLeft)
@@ -798,10 +798,14 @@ class SettingsTabMixin:
 
         g.addWidget(QLabel("等多久算超时"), 5, 0)
         self.opt_delegate_timeout_preset = QComboBox()
-        self.opt_delegate_timeout_preset.setMinimumWidth(260)
+        self.opt_delegate_timeout_preset.setMinimumWidth(360)
         self.opt_delegate_timeout_preset.addItems(list(settings_presets.DELEGATE_TIMEOUT_PRESETS.keys()) + [settings_presets.CUSTOM_LABEL])
         self.opt_delegate_timeout_preset.currentTextChanged.connect(self._on_delegate_timeout_preset_selected)
         g.addWidget(self.opt_delegate_timeout_preset, 5, 1, Qt.AlignmentFlag.AlignLeft)
+        lth = QLabel("页面长时间无新输出时判卡住；人工登录/验证宽限分别为 120s / 240s / 60s。")
+        lth.setProperty("subtle", "true")
+        lth.setWordWrap(True)
+        g.addWidget(lth, 6, 1)
 
         self._del_to_custom_frame = QFrame()
         self._del_to_custom_frame.setProperty("role", "subcard")
@@ -824,9 +828,9 @@ class SettingsTabMixin:
         dtl.addWidget(self.ent_task_idle_timeout)
         dtl.addStretch(1)
         self._del_to_custom_frame.setVisible(False)
-        g.addWidget(self._del_to_custom_frame, 6, 0, 1, 2)
+        g.addWidget(self._del_to_custom_frame, 7, 0, 1, 2)
 
-        g.addWidget(QLabel("浏览器位置"), 7, 0)
+        g.addWidget(QLabel("浏览器位置"), 8, 0)
         br = QHBoxLayout()
         self.ent_chrome_path = QLineEdit()
         self.ent_chrome_path.setPlaceholderText("留空就会自动找电脑里的 Chrome / Edge")
@@ -835,7 +839,7 @@ class SettingsTabMixin:
         b_chr = QPushButton("选择...")
         b_chr.clicked.connect(self._browse_chrome_path)
         br.addWidget(b_chr)
-        g.addLayout(br, 7, 1)
+        g.addLayout(br, 8, 1)
 
         pl.addLayout(g)
         pl.addStretch(1)
@@ -864,7 +868,7 @@ class SettingsTabMixin:
 
         g.addWidget(QLabel("画图的速度和防限制"), 2, 0)
         self.opt_img_pacing_preset = QComboBox()
-        self.opt_img_pacing_preset.setMinimumWidth(260)
+        self.opt_img_pacing_preset.setMinimumWidth(360)
         self.opt_img_pacing_preset.addItems(list(settings_presets.IMAGE_PACING_PRESETS.keys()) + [settings_presets.CUSTOM_LABEL])
         self.opt_img_pacing_preset.currentTextChanged.connect(self._on_img_pacing_preset_selected)
         g.addWidget(self.opt_img_pacing_preset, 2, 1, Qt.AlignmentFlag.AlignLeft)
