@@ -4,6 +4,40 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.5.3] - 2026-12-25
+
+### 闭环状态机根治防绕过 + 反草率收敛（告别“两轮草草收口”）+ 桌面与浏览器输入焦点安全加固 (`loop_bus.py`, `delegate_cli.py`, `desktop_remote.py`, `cdp_driver.py`, `tray_app.py`)
+- **修复了双脑闭环“挂着不收口 + 补证据不计次绕过上限”两个状态机硬伤（大白话）**：
+  - 之前用 `loop step --evidence-file` 省轮回传证据时，补证据计数器会一直卡在 `0/4`（相当于绕过了补证据轮上限）；而且只读排查明明聊完了，状态却永久停在 `waiting_local`，下次查看容易误以为没做完。
+  - 现在补证据会自动计入 `evidence_index`（满额即停，不再多发请求烧额度）；纯只读排查在没有验收命令、无 P0 且网页端合法给出 `converged` 时会自动正式收口为 `converged (consensus_only)`。
+- **不再默认“两轮就催收口”，真正跑起多轮核对与复审（大白话）**：
+  - 查出此前闭环经常 2 轮结束的两个根源：一是 Skill 示例里硬编码了 `"已回传完整证据，请定案"`，每次都在催网页端赶紧结束；二是状态机门禁太松，哪怕没开 `--auto-accept-on-pass`、网页端上一轮还说 `continue` 没复审过本地改动，只要测试过一次也会直接停机。
+  - 现在已移除所有催收口文案，改成要求网页端逐项核对缺口、反证与风险；默认模式下必须等网页端二次复核给出 `converged` 且无 P0 才算收敛（显式开启 `--auto-accept-on-pass` 仍保留测试通过即停的快路径）；同时在回执和 Prompt 里显式标出总 `Web 第 N 轮` / `web_round_count`，不再被开发轮 `0/3` 误导。
+- **桌面遥控与浏览器驱动的按键/焦点/安全边界全面加固（大白话）**：
+  - 切窗口不再上来就模拟裸 `Alt` 键（减少对中文输入法和菜单栏的干扰），改为优先 `AttachThreadInput`，实在不行才退回严格配对的 `Alt` 按下/抬起，并且加上兜底释放保护——就算中途报错也不容易卡键。
+  - 修掉 `PrintWindow` 截图的 GDI 位图句柄泄漏、补齐 `SendInput` 失败告警、锁紧鼠标坐标边界防越界误点隔壁窗口，并给后台 `WindowFromPoint` 补上敏感进程校验。
+- **技术细节**：
+  - **`loop_bus.py`**：
+    - `attach_web_step()` 仅在 `role_mode == "web_readonly"`、`not has_verify`、`norm_v == "converged"`、`not has_p0` 且 `not parse_fallback` 时自动将 `pending` 置为 `round`、推进 `round_index` 并收口为 `converged (consensus_only)`（写入 `finished_at`）；`web_lead`、有 `verify_cmd`、`has_p0=True` 或 `parse_fallback=True` 时严守 `waiting_local` 门禁。
+    - `record_local_outcome()` 移除宽松分支 `or (not has_p0 and local_passed)`，改为 `if exit_ok and (auto_acc or (last_verdict == "converged" and not has_p0))`。
+    - `build_compact_loop_view()` 新增 `web_round_count`，并将 `next_action` 细分支持 `resolve_blocked` 与 `confirm_p0_and_close`（在 `converged` + `has_p0=True` 拦截场景下直观提示）。
+  - **`delegate_cli.py`**：
+    - `cmd_loop("step")` 在 `waiting_local` 或存在 `pending` 轮次时先自动调用 `gw.loop_record()` 前置记账（按 `--evidence-file` / `last_web_verdict == "need_evidence"` 判为 `evidence`，否则 `round`），一旦触发终态立即阻断下发；`active` 状态非收口轮且 `round_index >= max_rounds` 时硬拦截（`max_rounds_reached`）；`cmd_delegate` 非 0 失败但带 `task_id` 时补写 `waiting_web` + `task_id` 便于 `harvest` + `loop sync last`。
+    - `_build_loop_web_prompt()` 标题显式增加 `Web 第 {web_turn_no} 轮`，非收口轮追加「反草率收口规则」。
+    - `_render_beta_loop_skill()` 删除 `"已回传完整证据，请定案"`，新增「自动收口与防绕过」和「反草率收口与批判复核」规范；`APP_VERSION` 与 `BETA_LOOP_SKILL_VERSION` 升至 `0.5.3`（`SKILL_VERSION` 保持 `0.4.10`）。
+  - **`desktop_remote.py`**：
+    - `_focus_hwnd()` 改为 `SetForegroundWindow` → `AttachThreadInput`（`try...finally` 必解绑）→ `keybd_event(0x12)`（`try...finally` 必发 `KEYEVENTF_KEYUP` 并输出异常日志）三级降级。
+    - `_capture_window_printwindow()` 保存 `old_bmp = save_dc.SelectObject(bmp)` 并在 `finally` 中先还原再 `DeleteObject`，消除 GDI 句柄泄漏。
+    - `_send_inputs()` 返回实际发送事件数并在 `sent != len(items)` 时向 stderr 输出含 `GetLastError()` 的警告。
+    - `_PID_NAME_CACHE` 加 `_PID_NAME_CACHE_LOCK` 与 `time.monotonic()`，`psutil.AccessDenied` 区分标记为 `<access_denied>`；`SELF_PROTECTED_TITLES` 补全 `"wincontrol mcp 原生控制台"`，`_check_window_allowed()` 增加 `pid == os.getpid()` 防护；`_resolve_coordinates()` 对 `image` 与 `norm1000` 均 clamp 至 `[sl, sr-1]` / `[st, sb-1]`；`perform_ui_action(mode="background")` 对 `WindowFromPoint` 返回的 `eff_hwnd` 补调 `_check_window_allowed(eff_hwnd)`。
+  - **`cdp_driver.py`**：补齐 `import sys`，`CdpClient.press_key()` 使用 `try...finally` 包裹 `keyDown` → `keyUp`（`keyUp` 异常记录 stderr 警告不掩盖主异常）。
+  - **真机实测与验证**：
+    - 会话 `df94b9b9-80e9-4db9-83bb-d18b756b409c`（`lp_20261224_190827_677aa0`）实测验证：`step --evidence-file` 自动记入 `rounds[0].kind="evidence"`、`evidence_index=1/4`；第 2 轮收到 `converged` + `has_p0=true`（实锤 Commit Charge `96.0%`、3 个 `explorer.exe /factory` 子进程泄漏 `3.05 GB PM`）时精准拦住未误收口；
+    - 离线回归：新增 `test_08_root_cause_fixes_loop_and_input_safety` 与 `test_09_anti_premature_convergence_and_round_visibility`，核心单测 **25/25 OK**（`py_compile` 全过，三端 `wincontrol-loop` Skill 已同步 `0.5.3`）。
+  - **备注**：既有 `test_v048_optimizations` 中 `test_03` / `test_13` 仍引用 Qt 6 迁移前已移除的 `tray_app._CFG_CACHE` / `_CF_PROC_CACHE`（与本版改动无关，留待后续清理）。
+
+---
+
 ## [v0.5.2] - 2026-12-24
 
 ### 双模式闭环升级（新增「省额主力 `web_lead`」）+ 闭环证据断链根治 + 轮数上限放宽 (`loop_bus.py`, `delegate_cli.py`, `server.py`, `settings_presets.py`, `tray_app.py`)

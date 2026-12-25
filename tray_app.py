@@ -155,7 +155,7 @@ class WinControlDesktopApp(QMainWindow):
         self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._tick_local_timers)
 
-        self.setWindowTitle("WinControl MCP 控制台 v0.5.2")
+        self.setWindowTitle("WinControl MCP 控制台 v0.5.3")
         self.setWindowIcon(qt_core.load_app_icon())
         self.resize(1000, 740)
         self.setMinimumSize(900, 660)
@@ -337,7 +337,7 @@ class WinControlDesktopApp(QMainWindow):
         lbl_t = QLabel("WinControl MCP 原生控制台")
         lbl_t.setProperty("title", "true")
         title_col.addWidget(lbl_t)
-        self._default_subtitle = "统一双工桌面引擎 v0.5.2 · Qt 6 原生渲染 · 零拖影"
+        self._default_subtitle = "统一双工桌面引擎 v0.5.3 · Qt 6 原生渲染 · 零拖影"
         self._default_subtitle_color = "#94a3b8"
         self.lbl_sub = QLabel(self._default_subtitle)
         self.lbl_sub.setStyleSheet(f"color: {self._default_subtitle_color}; font-size: 11px;")

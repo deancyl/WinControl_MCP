@@ -212,7 +212,14 @@ def build_compact_loop_view(loop: dict[str, Any]) -> dict[str, Any]:
         next_action = "done"
     elif st == "waiting_local":
         last_v = str(loop.get("last_web_verdict", "") or "")
-        next_action = "gather_evidence" if last_v == "need_evidence" else "implement_and_record"
+        if last_v == "need_evidence":
+            next_action = "gather_evidence"
+        elif last_v == "blocked":
+            next_action = "resolve_blocked"
+        elif last_v == "converged" and bool(loop.get("last_has_p0", False)):
+            next_action = "confirm_p0_and_close"
+        else:
+            next_action = "implement_and_record"
     elif st == "waiting_web":
         next_action = "harvest_or_wait"
     elif st == "active":
@@ -236,6 +243,7 @@ def build_compact_loop_view(loop: dict[str, Any]) -> dict[str, Any]:
         "round_label": f"{r_idx}/{r_max}",
         "round_index": r_idx,
         "max_rounds": r_max,
+        "web_round_count": len(rounds),
         "evidence_index": e_idx,
         "max_evidence_rounds": e_max,
         "remaining_rounds": max(0, r_max - r_idx),
@@ -571,7 +579,28 @@ class LoopBus:
             lp["last_need_files"] = red_needs
             lp["pending_web_seq"] = 0
             lp["updated_at"] = now
-            if was_final_ev and norm_v == "need_evidence":
+            has_verify = bool(str(lp.get("verify_cmd", "") or "").strip())
+            role_mode = str(lp.get("role_mode", "web_readonly") or "web_readonly").strip().lower()
+            can_auto_converge_readonly = (
+                norm_v == "converged"
+                and not bool(has_p0)
+                and not bool(parse_fallback)
+                and not has_verify
+                and role_mode == "web_readonly"
+            )
+            if can_auto_converge_readonly:
+                target_round = existing if existing is not None else rounds[-1]
+                if target_round.get("kind") == "pending":
+                    target_round["kind"] = "round"
+                    target_round["local_summary"] = target_round.get("local_summary") or "只读排查/审查已达成共识，自动收口。"
+                    lp["round_index"] = int(lp.get("round_index", 0) or 0) + 1
+                r_idx = int(lp.get("round_index", 0) or 0)
+                r_max = int(lp.get("max_rounds", 3) or 3)
+                lp["status"] = "converged"
+                lp["verification_mode"] = "consensus_only"
+                lp["stop_reason"] = f"第 {r_idx}/{r_max} 轮只读协作确认收敛（consensus_only，未配置 verify_cmd），已自动收口。"
+                lp["finished_at"] = now
+            elif was_final_ev and norm_v == "need_evidence":
                 e_idx = int(lp.get("evidence_index", 0) or 0)
                 e_max = int(lp.get("max_evidence_rounds", 2) or 2)
                 lp["status"] = "halted_max_rounds"
@@ -675,12 +704,12 @@ class LoopBus:
             if norm_kind == "round":
                 if has_verify and req_exit_0:
                     exit_ok = verify_exit_code == 0
-                    if exit_ok and (auto_acc or last_verdict == "converged" or (not has_p0 and local_passed)):
+                    if exit_ok and (auto_acc or (last_verdict == "converged" and not has_p0)):
                         lp["status"] = "converged"
                         lp["verification_mode"] = "verified_exit_0"
                         lp["stop_reason"] = (
                             f"第 {r_idx}/{r_max} 轮已通过验收命令 (exit_code=0)"
-                            + (" 且 Web 确认收敛" if last_verdict == "converged" else "，提前收敛退出")
+                            + (" 且 Web 确认收敛" if last_verdict == "converged" else "（auto_accept_on_pass 提前收敛）")
                         )
                         lp["finished_at"] = now
                         self._save_locked()

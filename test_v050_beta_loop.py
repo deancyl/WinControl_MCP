@@ -318,11 +318,11 @@ class TestV050BetaLoop(unittest.TestCase):
         self.assertEqual(delegate_cli._format_live_model_label("", False), "default")
         self.assertEqual(delegate_cli._format_live_model_label("Deeper analysis Neon", True), "Deeper analysis Neon")
 
-        # 3-host beta loop templates carry v0.5.2 + --evidence-file + web_lead + --auto-verify + proper triggers
+        # 3-host beta loop templates carry v0.5.3 + --evidence-file + web_lead + --auto-verify + proper triggers
         cli_bat = BASE_DIR / "wincontrol.bat"
         for ag, trig in (("antigravity", "/wincontrol-loop"), ("codex", "$wincontrol-loop"), ("trae", "/wincontrol-loop")):
             txt = delegate_cli._render_beta_loop_skill(ag, cli_bat)
-            self.assertIn('version: "0.5.2"', txt)
+            self.assertIn('version: "0.5.3"', txt)
             self.assertIn("--evidence-file", txt)
             self.assertIn("web_lead", txt)
             self.assertIn("--auto-verify", txt)
@@ -444,6 +444,230 @@ class TestV050BetaLoop(unittest.TestCase):
             loops_snap={"loops": [{"loop_id": "lp_9", "round_label": "2/3", "status": "waiting_local", "status_zh": "等待本地"}]},
         )
         self.assertTrue(any("Beta 闭环 · R2/3" in it["badge"] for it in feed))
+
+    def test_08_root_cause_fixes_loop_and_input_safety(self) -> None:
+        # 1. web_readonly without verify_cmd auto-closes cleanly on valid converged verdict (no P0)
+        lp_ro = self.bus.create_loop(goal="Readonly audit", cwd=str(self.tmp), verify_cmd="", role_mode="web_readonly", max_rounds=3)
+        lp_ro_done = self.bus.attach_web_step(
+            lp_ro["loop_id"],
+            task_id="ro1",
+            conversation_url="https://gemini.google.com/app/convro1",
+            web_verdict="converged",
+            web_summary="all clear",
+            has_p0=False,
+            parse_fallback=False,
+        )
+        self.assertEqual(lp_ro_done["status"], "converged")
+        self.assertEqual(lp_ro_done["verification_mode"], "consensus_only")
+        self.assertEqual(lp_ro_done["round_index"], 1)
+        self.assertGreater(lp_ro_done["finished_at"], 0)
+        self.assertEqual(lp_ro_done["rounds"][-1]["kind"], "round")
+
+        # 2. Must NOT auto-converge when verify_cmd is set, role_mode=web_lead, has_p0=True, or parse_fallback=True
+        for name, kw, step_kw in (
+            ("with_verify", {"verify_cmd": "pytest", "role_mode": "web_readonly"}, {"web_verdict": "converged", "has_p0": False, "parse_fallback": False}),
+            ("web_lead", {"verify_cmd": "pytest", "role_mode": "web_lead"}, {"web_verdict": "converged", "has_p0": False, "parse_fallback": False}),
+            ("has_p0", {"verify_cmd": "", "role_mode": "web_readonly"}, {"web_verdict": "converged", "has_p0": True, "parse_fallback": False}),
+            ("fallback", {"verify_cmd": "", "role_mode": "web_readonly"}, {"web_verdict": "converged", "has_p0": False, "parse_fallback": True}),
+        ):
+            lx = self.bus.create_loop(goal=name, cwd=str(self.tmp), max_rounds=3, **kw)
+            ly = self.bus.attach_web_step(lx["loop_id"], task_id=f"t_{name}", conversation_url=f"https://gemini.google.com/app/conv_{name}", **step_kw)
+            self.assertEqual(ly["status"], "waiting_local", msg=f"{name} must stay waiting_local")
+
+        # 3. blocked verdict surfaces next_action == resolve_blocked
+        lb = self.bus.create_loop(goal="Blocked test", cwd=str(self.tmp), verify_cmd="pytest")
+        lb2 = self.bus.attach_web_step(lb["loop_id"], task_id="tb1", conversation_url="https://gemini.google.com/app/convb1", web_verdict="blocked")
+        self.assertEqual(loop_bus.build_compact_loop_view(lb2)["next_action"], "resolve_blocked")
+
+        # 4. cmd_loop step --evidence-file auto-accounts evidence_index and blocks dispatch once exhausted
+        ev_file = self.tmp / "ev2.md"
+        ev_file.write_text("evidence payload", encoding="utf-8")
+        lp_s = self.bus.create_loop(goal="Step evidence cap", cwd=str(self.tmp), max_rounds=3, max_evidence_rounds=1)
+        sid = lp_s["loop_id"]
+        self.bus.attach_web_step(sid, task_id="se1", conversation_url="https://gemini.google.com/app/convse1", web_verdict="need_evidence")
+
+        import io as _io, contextlib as _cl
+        class _FakeGW:
+            def __init__(self, bus):
+                self.bus = bus
+            def loop_get(self, lid, cwd=""):
+                lp_cur = self.bus.get_loop(lid)
+                return (True, {"ok": True, "loop": lp_cur, "view": loop_bus.build_compact_loop_view(lp_cur)})
+            def loop_record(self, payload):
+                lp_cur = self.bus.record_local_outcome(
+                    payload["loop_id"],
+                    kind=payload.get("kind", "round"),
+                    summary=payload.get("summary", ""),
+                    local_passed=bool(payload.get("local_passed", False)),
+                )
+                return (True, {"ok": True, "loop": lp_cur, "view": loop_bus.build_compact_loop_view(lp_cur)})
+            def loop_update(self, payload):
+                act = payload.get("action")
+                if act == "waiting_web":
+                    lp_cur = self.bus.mark_waiting_web(payload["loop_id"], task_id=payload.get("task_id", ""))
+                else:
+                    lp_cur = self.bus.get_loop(payload["loop_id"])
+                return (True, {"ok": True, "loop": lp_cur})
+            def loop_sync(self, lid, task_id=""):
+                lp_cur = self.bus.attach_web_step(
+                    lid,
+                    task_id=task_id or "se2",
+                    conversation_url="https://gemini.google.com/app/convse1",
+                    web_verdict="need_evidence",
+                )
+                return (True, {"ok": True, "loop": lp_cur, "view": loop_bus.build_compact_loop_view(lp_cur)})
+
+        def _fake_delegate(dl_args):
+            print(json.dumps({"ok": True, "task_id": "se2"}))
+            return 0
+
+        def _make_step_args():
+            return delegate_cli.argparse.Namespace(
+                loop_cmd="step",
+                loop_id=sid,
+                cwd=str(self.tmp),
+                host_agent="antigravity",
+                summary="",
+                summary_file="",
+                evidence_file=str(ev_file),
+                attach=[],
+                auto_verify=False,
+                max_wait_sec=None,
+                idle_timeout_sec=None,
+                format="json",
+            )
+
+        fake_cfg = {"delegate": {"enabled": True, "beta_loop_enabled": True}}
+        buf = _io.StringIO()
+        with mock.patch.object(delegate_cli, "load_config", return_value=fake_cfg), \
+             mock.patch.object(delegate_cli, "GatewayClient", return_value=_FakeGW(self.bus)), \
+             mock.patch.object(delegate_cli, "cmd_delegate", side_effect=_fake_delegate), \
+             _cl.redirect_stdout(buf):
+            rc = delegate_cli.cmd_loop(_make_step_args())
+        self.assertEqual(rc, 0)
+        lp_after = self.bus.get_loop(sid)
+        self.assertEqual(lp_after["evidence_index"], 1)
+        self.assertEqual(lp_after["status"], "halted_max_rounds")
+
+        # 5. Failed cmd_delegate with task_id records task_id in waiting_web for harvest+sync
+        lp_fail_dl = self.bus.create_loop(goal="Timeout sync", cwd=str(self.tmp), max_rounds=3)
+        fid = lp_fail_dl["loop_id"]
+        def _fail_delegate(dl_args):
+            print(json.dumps({"ok": False, "task_id": "dl_timeout_99", "error": "timeout"}))
+            return 12
+        buf2 = _io.StringIO()
+        f_args = _make_step_args()
+        f_args.loop_id = fid
+        f_args.evidence_file = ""
+        f_args.summary = "round 1"
+        with mock.patch.object(delegate_cli, "load_config", return_value=fake_cfg), \
+             mock.patch.object(delegate_cli, "GatewayClient", return_value=_FakeGW(self.bus)), \
+             mock.patch.object(delegate_cli, "cmd_delegate", side_effect=_fail_delegate), \
+             _cl.redirect_stdout(buf2):
+            rc2 = delegate_cli.cmd_loop(f_args)
+        self.assertEqual(rc2, 12)
+        self.assertEqual(self.bus.get_loop(fid)["last_task_id"], "dl_timeout_99")
+        self.assertEqual(self.bus.get_loop(fid)["status"], "waiting_web")
+
+        # 6. desktop_remote coordinate clamp, window protection, lock & paired Alt release
+        import desktop_remote as dr
+        meta = dr.CaptureMeta(capture_id="cap_t", screen_bbox=(100, 200, 500, 400), image_size=(400, 200), created_at=0.0)
+        with mock.patch.object(dr, "_get_capture", return_value=meta), \
+             mock.patch.object(dr, "_virtual_screen_bbox", return_value=(0, 0, 1920, 1080)):
+            self.assertEqual(dr._resolve_coordinates(400, 200, "image", "cap_t", None, ""), (499, 399))
+            self.assertEqual(dr._resolve_coordinates(1000, 1000, "norm1000", "cap_t", None, ""), (499, 399))
+        self.assertIn("wincontrol mcp 原生控制台", dr.SELF_PROTECTED_TITLES)
+        self.assertTrue(hasattr(dr, "_PID_NAME_CACHE_LOCK"))
+
+        # Verify WindowFromPoint in background mode checks _check_window_allowed
+        with mock.patch.object(dr, "_check_foreground_allowed"), \
+             mock.patch.object(dr, "_resolve_coordinates", return_value=(50, 50)), \
+             mock.patch.object(dr.win32gui, "WindowFromPoint", return_value=12345), \
+             mock.patch.object(dr, "_check_window_allowed", side_effect=PermissionError("blocked")) as chk:
+            with self.assertRaises(PermissionError):
+                dr.perform_ui_action(action="click", x=50, y=50, mode="background")
+            chk.assert_called_once_with(12345)
+
+        # Verify cdp_driver.CdpClient.press_key pairs keyDown + keyUp and handles keyUp failure gracefully
+        import cdp_driver
+        drv = cdp_driver.CdpClient.__new__(cdp_driver.CdpClient)
+        sent_events = []
+        drv.send = lambda method, params, timeout=5.0: sent_events.append((method, params))
+        drv.press_key("a", "KeyA", 65)
+        self.assertEqual([e[1]["type"] for e in sent_events], ["keyDown", "keyUp"])
+
+        # keyUp failure logs warning instead of raising NameError/unhandled exception
+        calls = []
+        def _flaky_send(method, params, timeout=5.0):
+            calls.append(params["type"])
+            if params["type"] == "keyUp":
+                raise RuntimeError("ws dropped")
+        drv.send = _flaky_send
+        err_buf = _io.StringIO()
+        with _cl.redirect_stderr(err_buf):
+            drv.press_key("Enter", "Enter", 13)
+        self.assertEqual(calls, ["keyDown", "keyUp"])
+        self.assertIn("keyUp failed", err_buf.getvalue())
+
+    def test_09_anti_premature_convergence_and_round_visibility(self) -> None:
+        # 1. auto_accept_on_pass=False + last_web_verdict="continue" must NOT converge even if verify_exit_code=0
+        lp = self.bus.create_loop(
+            goal="Require Web review after fix",
+            cwd=str(self.tmp),
+            verify_cmd="pytest -q",
+            auto_accept_on_pass=False,
+            max_rounds=4,
+        )
+        lid = lp["loop_id"]
+        self.bus.attach_web_step(lid, task_id="rv1", conversation_url="https://gemini.google.com/app/convrv1", web_verdict="continue")
+        lp_r1 = self.bus.record_local_outcome(
+            lid, kind="round", summary="patched and pytest passed", verify_exit_code=0, failed_checks=0, local_passed=True
+        )
+        self.assertEqual(lp_r1["status"], "active")
+        self.assertEqual(lp_r1["round_index"], 1)
+        # Compact view reports total web_round_count
+        self.assertEqual(loop_bus.build_compact_loop_view(lp_r1)["web_round_count"], 1)
+
+        # After Web reviews the result and returns converged without P0 -> now converges!
+        self.bus.attach_web_step(lid, task_id="rv2", conversation_url="https://gemini.google.com/app/convrv1", web_verdict="converged", has_p0=False)
+        lp_r2 = self.bus.record_local_outcome(
+            lid, kind="round", summary="re-verified", verify_exit_code=0, failed_checks=0, local_passed=True
+        )
+        self.assertEqual(lp_r2["status"], "converged")
+        self.assertEqual(loop_bus.build_compact_loop_view(lp_r2)["web_round_count"], 2)
+
+        # 2. auto_accept_on_pass=True fast-path still exits early on verify_exit_code=0
+        lp_fast = self.bus.create_loop(
+            goal="Fast path",
+            cwd=str(self.tmp),
+            verify_cmd="pytest -q",
+            auto_accept_on_pass=True,
+            max_rounds=4,
+        )
+        self.bus.attach_web_step(lp_fast["loop_id"], task_id="fp1", conversation_url="https://gemini.google.com/app/convfp1", web_verdict="continue")
+        lp_fp_done = self.bus.record_local_outcome(
+            lp_fast["loop_id"], kind="round", summary="passed", verify_exit_code=0, local_passed=True
+        )
+        self.assertEqual(lp_fp_done["status"], "converged")
+
+        # 3. converged + has_p0=True surfaces confirm_p0_and_close next_action
+        lp_p0 = self.bus.create_loop(goal="P0 check", cwd=str(self.tmp), verify_cmd="", role_mode="web_readonly")
+        lp_p0_w = self.bus.attach_web_step(
+            lp_p0["loop_id"], task_id="p01", conversation_url="https://gemini.google.com/app/convp01",
+            web_verdict="converged", has_p0=True, parse_fallback=False,
+        )
+        self.assertEqual(lp_p0_w["status"], "waiting_local")
+        self.assertEqual(loop_bus.build_compact_loop_view(lp_p0_w)["next_action"], "confirm_p0_and_close")
+
+        # 4. Prompt and 3-host SKILL templates drop premature "请定案" and add anti-premature rules
+        cli_bat = BASE_DIR / "wincontrol.bat"
+        for ag in ("antigravity", "codex", "trae"):
+            txt = delegate_cli._render_beta_loop_skill(ag, cli_bat)
+            self.assertNotIn("已回传完整证据，请定案", txt)
+            self.assertIn("反草率收口与批判复核", txt)
+        prompt = delegate_cli._build_loop_web_prompt(lp_r1, "check round 2")
+        self.assertIn("Web 第 2 轮", prompt)
+        self.assertIn("反草率收口规则", prompt)
 
 
 if __name__ == "__main__":

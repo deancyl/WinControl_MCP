@@ -28,12 +28,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-APP_VERSION = "0.5.2"
+APP_VERSION = "0.5.3"
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
 SKILL_VERSION = "0.4.10"
 BETA_LOOP_SKILL_NAME = "wincontrol-loop"
-BETA_LOOP_SKILL_VERSION = "0.5.2"
+BETA_LOOP_SKILL_VERSION = "0.5.3"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 DEFAULT_MODEL_CANDIDATES: list[str] = ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"]
 
@@ -2599,11 +2599,11 @@ def _render_beta_loop_skill(agent: str, cli_bat: Path) -> str:
         "# 稳妥审查（web_readonly，省略 --role-mode 则自动沿用控制台默认）：\n"
         f'& "{cli_str}" loop start --host-agent {ag} --cwd "<真实工程目录>" --goal-file "<goal.md>" --max-rounds 3 --step --format json\n'
         "```\n"
-        "2. **继续下一轮**（强制锁定原会话；`web_lead` 自动复用同一隔离 worktree；大段日志或跨白名单证据用 `--evidence-file`）：\n"
+        "2. **继续下一轮**（强制锁定原会话；`web_lead` 自动复用同一隔离 worktree；大段日志或跨白名单证据用 `--evidence-file`，**会自动计入补证据轮上限**）：\n"
         "```powershell\n"
         f'& "{cli_str}" loop step <loop_id|last> --summary "<本轮思考或改动摘要>" --auto-verify --format json\n'
-        "# 回传大段命令输出或跨白名单证据时：\n"
-        f'& "{cli_str}" loop step <loop_id|last> --summary "已回传完整证据，请定案" --evidence-file "<evidence.md>" --format json\n'
+        "# 回传大段命令输出或跨白名单证据时（勿写“请定案”，要求逐项核对缺口与反证）：\n"
+        f'& "{cli_str}" loop step <loop_id|last> --summary "已回传本轮证据/复测结果，请逐项核对上一轮缺口、未证伪假说与副作用；仍有未闭合项请继续 need_evidence 或 continue" --evidence-file "<evidence.md>" --format json\n'
         "```\n"
         "3. **本地执行后记录客观结果**（`--run-verify` 自动运行 `--verify` 并填退出码、`diff --stat`、越界检查与 `.patch`）：\n"
         "```powershell\n"
@@ -2629,7 +2629,9 @@ def _render_beta_loop_skill(agent: str, cli_bat: Path) -> str:
         "- **何时不开闭环**：几十行内单文件明确小改直接本地做更快更省。\n"
         "- **防降质防作弊**：`web_lead` 必须凭本地独立 `verify_exit_code == 0` 且无 `scope_violation` 才算收敛，交付前汇报 `patch_path` 与 `last_diff_stat` 供确认合入。\n"
         "- **严禁硬撑超轮**：只要状态机返回 `converged` / `halted_stagnant` / `halted_max_rounds` / `halted_session_lost` / `halted_needs_human` / `stopped`，立刻停止并汇报每轮证据链与结论。\n"
-        "- **零污染既有入口**：普通 `/wincontrol` 保持单次委派，不默认触发闭环。"
+        "- **零污染既有入口**：普通 `/wincontrol` 保持单次委派，不默认触发闭环。\n"
+        "- **自动收口与防绕过**：`web_readonly` 且无 `--verify` 时，只要 Web 明确输出 `converged`（无 P0 且 JSON 合法），状态机会自动收口为 `converged (consensus_only)`；配置了 `--verify` 或处于 `web_lead` 模式时，若未显式开启 `--auto-accept-on-pass`，即使本地测试通过，只要 Web 上一轮不是 `converged`（或仍有 `has_p0`）就**必须交回 Web 二次复核**才算收敛。\n"
+        "- **反草率收口与批判复核**：不要在补证据时催 Web“请定案”。收到 Web 结论（哪怕是 `converged`）前，本地应先核对：①上一轮清单是否全采齐；②有没有把推测写成已确认；③有无可低风险实测/复测的动作尚未验证。如有任何缺口，带着反证或复测数据继续发起下一轮。"
         f"{trae_cmd_tip}"
     )
 
@@ -3246,10 +3248,11 @@ def _build_loop_web_prompt(lp: dict[str, Any], summary: str, evidence_text: str 
     cur_evidence = str(evidence_text or "").strip()
 
     role_tag = "主导开发 web_lead（隔离副本可读写）" if is_lead else "只读参谋 web_readonly"
+    web_turn_no = len(list(lp.get("rounds") or [])) + 1
     if final_ev:
-        header = f"[WinControl Beta 双脑闭环 · 最终补证据收口轮（证据 {e_idx}/{e_max}） | 角色：{role_tag}]"
+        header = f"[WinControl Beta 双脑闭环 · Web 第 {web_turn_no} 轮（最终补证据收口轮 · 证据 {e_idx}/{e_max}） | 角色：{role_tag}]"
     else:
-        header = f"[WinControl Beta 双脑闭环 · 第 {r_idx}/{r_max} 轮 | 补证据 {e_idx}/{e_max} | 角色：{role_tag}]"
+        header = f"[WinControl Beta 双脑闭环 · Web 第 {web_turn_no} 轮 | 开发 {r_idx}/{r_max} | 补证据 {e_idx}/{e_max} | 角色：{role_tag}]"
 
     parts = [
         header,
@@ -3301,7 +3304,7 @@ def _build_loop_web_prompt(lp: dict[str, Any], summary: str, evidence_text: str 
     extra_rule = (
         "\n4. **本轮为最终补证据收口轮**：请直接基于已有证据给出最严谨的根因结论、验证与修复建议（明确标注“已核实 / 高概率 / 待确认”），避免再次无结论停留在 `need_evidence`。"
         if final_ev
-        else ""
+        else "\n4. **反草率收口规则**：请逐项核对上一轮提出的问题/缺口是否已闭合、是否存在未证伪假说或未实测验证的推测/P0 风险。只要仍有关键缺口、矛盾或需要本地复测确认，**必须保持 `need_evidence` 或 `continue`，严禁草率输出 `converged`**。"
     )
     if is_lead:
         parts.append(
@@ -3535,9 +3538,53 @@ def cmd_loop(args: argparse.Namespace) -> int:
         summary = str(getattr(args, "summary", "") or "").strip()
         if getattr(args, "summary_file", ""):
             summary = Path(args.summary_file).read_text(encoding="utf-8").strip()
+        ev_file_raw = str(getattr(args, "evidence_file", "") or "").strip()
         ev_text = ""
-        if getattr(args, "evidence_file", ""):
-            ev_text = Path(args.evidence_file).read_text(encoding="utf-8", errors="replace").strip()
+        if ev_file_raw:
+            ev_text = Path(ev_file_raw).read_text(encoding="utf-8", errors="replace").strip()
+
+        # Hard budget guard before dispatching another Web turn (even after resume)
+        r_idx_now = int(lp.get("round_index", 0) or 0)
+        r_max_now = int(lp.get("max_rounds", 3) or 3)
+        final_ev_now = bool(lp.get("pending_final_evidence_turn", False))
+        if st == "active" and not final_ev_now and r_idx_now >= r_max_now:
+            view = loop_bus.build_compact_loop_view(lp)
+            view["ok"] = False
+            view["error_code"] = "max_rounds_reached"
+            view["error"] = f"已达最大开发轮数上限 ({r_idx_now}/{r_max_now})，已阻止继续下发 Web 请求。"
+            _print_result(view, fmt)
+            return 2
+
+        # Auto-account the previous pending Web round when caller jumps straight to `loop step`
+        # so `evidence_index` / `round_index` limits and `pending_final_evidence_turn` can never be bypassed.
+        rounds_now = list(lp.get("rounds") or [])
+        has_pending_round = bool(rounds_now and isinstance(rounds_now[-1], dict) and rounds_now[-1].get("kind") == "pending")
+        if st == "waiting_local" or has_pending_round:
+            last_v = str(lp.get("last_web_verdict", "") or "").strip().lower()
+            pre_kind = "evidence" if (ev_file_raw or last_v == "need_evidence") else "round"
+            pre_summary = summary
+            if not pre_summary:
+                if ev_file_raw:
+                    pre_summary = f"回传补充证据（{Path(ev_file_raw).name}，{len(ev_text)} 字符）"
+                elif pre_kind == "evidence":
+                    pre_summary = "回传补充证据"
+                else:
+                    pre_summary = "进入下一轮协作"
+            ok_pre, res_pre = gw.loop_record({
+                "loop_id": lid,
+                "kind": pre_kind,
+                "summary": pre_summary,
+                "local_passed": False,
+            })
+            if not ok_pre or not isinstance(res_pre, dict):
+                _print_result({"ok": False, "loop_id": lid, "error": f"前置轮次记账失败：{res_pre}", "exit_code": 1}, fmt)
+                return 1
+            lp = res_pre.get("loop") or lp
+            st_after = str(lp.get("status", "") or "")
+            if st_after in loop_bus.LOOP_TERMINAL_STATES:
+                view = res_pre.get("view") or loop_bus.build_compact_loop_view(lp)
+                _print_result(view, fmt)
+                return 0
 
         role_mode = str(lp.get("role_mode", "web_readonly") or "web_readonly").strip().lower()
         is_lead = role_mode == "web_lead"
@@ -3632,6 +3679,11 @@ def cmd_loop(args: argparse.Namespace) -> int:
             _print_result(view, fmt)
             return rc
         if rc != 0:
+            if tid:
+                try:
+                    gw.loop_update({"loop_id": lid, "action": "waiting_web", "task_id": tid})
+                except Exception:
+                    pass
             err_m = str(dl_res.get("error") or f"delegate failed (rc={rc})")
             _print_result({
                 "ok": False,

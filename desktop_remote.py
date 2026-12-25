@@ -12,6 +12,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import io
 import os
+import sys
 import threading
 import time
 import uuid
@@ -60,6 +61,7 @@ SENSITIVE_PROCESSES = {
 
 SELF_PROTECTED_TITLES = (
     "wincontrol mcp 控制台",
+    "wincontrol mcp 原生控制台",
     "wincontrol mcp 安全审批请求",
 )
 
@@ -155,20 +157,25 @@ def _get_capture(cid: str) -> CaptureMeta | None:
 # Window Enumeration & Sensitive Guard
 # ---------------------------------------------------------------------------
 _PID_NAME_CACHE: dict[int, tuple[float, str]] = {}
+_PID_NAME_CACHE_LOCK = threading.Lock()
 
 
 def _proc_name_for_pid(pid: int) -> str:
-    now = time.time()
-    cached = _PID_NAME_CACHE.get(pid)
-    if cached and (now - cached[0]) < 3.0:
-        return cached[1]
+    now = time.monotonic()
+    with _PID_NAME_CACHE_LOCK:
+        cached = _PID_NAME_CACHE.get(pid)
+        if cached and (now - cached[0]) < 3.0:
+            return cached[1]
     try:
         name = psutil.Process(pid).name().lower()
+    except psutil.AccessDenied:
+        name = "<access_denied>"
     except Exception:
         name = ""
-    if len(_PID_NAME_CACHE) > 256:
-        _PID_NAME_CACHE.clear()
-    _PID_NAME_CACHE[pid] = (now, name)
+    with _PID_NAME_CACHE_LOCK:
+        if len(_PID_NAME_CACHE) > 256:
+            _PID_NAME_CACHE.clear()
+        _PID_NAME_CACHE[pid] = (now, name)
     return name
 
 
@@ -180,6 +187,8 @@ def _check_window_allowed(hwnd: int) -> None:
     if any(p in tl for p in SELF_PROTECTED_TITLES):
         raise PermissionError("Access denied: WinControl_MCP security/console windows are protected.")
     _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    if pid and pid == os.getpid():
+        raise PermissionError("Access denied: WinControl_MCP own process windows are protected.")
     pname = _proc_name_for_pid(pid)
     if pname in SENSITIVE_PROCESSES:
         raise PermissionError(f"Access denied: sensitive process '{pname}' is blocked.")
@@ -412,12 +421,13 @@ def _capture_window_printwindow(hwnd: int) -> Image.Image | None:
     mfc_dc = None
     save_dc = None
     bmp = None
+    old_bmp = None
     try:
         mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
         save_dc = mfc_dc.CreateCompatibleDC()
         bmp = win32ui.CreateBitmap()
         bmp.CreateCompatibleBitmap(mfc_dc, w, h)
-        save_dc.SelectObject(bmp)
+        old_bmp = save_dc.SelectObject(bmp)
         ok = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)  # PW_RENDERFULLCONTENT
         if not ok:
             ok = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 0)
@@ -428,6 +438,11 @@ def _capture_window_printwindow(hwnd: int) -> Image.Image | None:
     except Exception:
         return None
     finally:
+        if save_dc is not None and old_bmp is not None:
+            try:
+                save_dc.SelectObject(old_bmp)
+            except Exception:
+                pass
         if bmp is not None:
             try:
                 win32gui.DeleteObject(bmp.GetHandle())
@@ -626,11 +641,18 @@ for _i in range(1, 13):
     VK_MAP[f"f{_i}"] = 0x6F + _i
 
 
-def _send_inputs(items: list[_INPUT]) -> None:
+def _send_inputs(items: list[_INPUT]) -> int:
     if not items:
-        return
+        return 0
     arr = (_INPUT * len(items))(*items)
-    ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT))
+    sent = int(ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT)) or 0)
+    if sent != len(items):
+        try:
+            err = int(ctypes.windll.kernel32.GetLastError() or 0)
+        except Exception:
+            err = -1
+        sys.stderr.write(f"[desktop_remote] WARN: SendInput sent {sent}/{len(items)} events (last_error={err})\n")
+    return sent
 
 
 def _release_modifiers() -> None:
@@ -700,16 +722,58 @@ def _focus_hwnd(hwnd: int) -> None:
     _check_window_allowed(hwnd)
     if win32gui.IsIconic(hwnd):
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    user32 = ctypes.windll.user32
     try:
         win32gui.SetForegroundWindow(hwnd)
+        if win32gui.GetForegroundWindow() == hwnd:
+            time.sleep(0.08)
+            return
     except Exception:
-        # Windows foreground lock fallback: brief Alt key toggle allows SetForegroundWindow
+        pass
+
+    # Fallback 1: AttachThreadInput avoids injecting bare Alt keystrokes (safer for IME / menu bars).
+    cur_tid = int(ctypes.windll.kernel32.GetCurrentThreadId() or 0)
+    fg_hwnd = win32gui.GetForegroundWindow()
+    fg_tid = int(user32.GetWindowThreadProcessId(fg_hwnd, None) or 0) if fg_hwnd else 0
+    attached_fg = False
+    try:
+        if fg_tid and cur_tid and fg_tid != cur_tid:
+            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
         try:
-            ctypes.windll.user32.keybd_event(0x12, 0, 0, 0)
-            ctypes.windll.user32.keybd_event(0x12, 0, 2, 0)
-            win32gui.SetForegroundWindow(hwnd)
+            win32gui.BringWindowToTop(hwnd)
         except Exception:
             pass
+        win32gui.SetForegroundWindow(hwnd)
+        if win32gui.GetForegroundWindow() == hwnd:
+            time.sleep(0.08)
+            return
+    except Exception as exc:
+        sys.stderr.write(f"[desktop_remote] WARN: AttachThreadInput focus fallback failed for hwnd={hwnd}: {exc}\n")
+    finally:
+        if attached_fg:
+            try:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+            except Exception:
+                pass
+
+    # Fallback 2: Paired Alt toggle strictly guarded with try/finally so KEYEVENTF_KEYUP always fires.
+    alt_down = False
+    try:
+        user32.keybd_event(0x12, 0, 0, 0)
+        alt_down = True
+        time.sleep(0.01)
+    except Exception as exc:
+        sys.stderr.write(f"[desktop_remote] WARN: Alt keydown failed for hwnd={hwnd}: {exc}\n")
+    finally:
+        if alt_down:
+            try:
+                user32.keybd_event(0x12, 0, 2, 0)
+            except Exception as exc:
+                sys.stderr.write(f"[desktop_remote] WARN: Alt keyup failed for hwnd={hwnd}: {exc}\n")
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception as exc:
+        sys.stderr.write(f"[desktop_remote] WARN: SetForegroundWindow after Alt toggle failed for hwnd={hwnd}: {exc}\n")
     time.sleep(0.08)
 
 
@@ -877,8 +941,14 @@ def _resolve_coordinates(
                 raise ValueError("coord_space='image' requires a valid capture_id from win_ui_screen.")
             sl, st, sr, sb = meta.screen_bbox
             iw, ih = meta.image_size
-            cx = int(round(sl + (float(x) / max(1, iw)) * (sr - sl)))
-            cy = int(round(st + (float(y) / max(1, ih)) * (sb - st)))
+            cl_x = max(0.0, min(float(max(0, iw - 1)), float(x)))
+            cl_y = max(0.0, min(float(max(0, ih - 1)), float(y)))
+            cx = int(round(sl + (cl_x / max(1, iw)) * (sr - sl)))
+            cy = int(round(st + (cl_y / max(1, ih)) * (sb - st)))
+            if sr > sl:
+                cx = max(sl, min(sr - 1, cx))
+            if sb > st:
+                cy = max(st, min(sb - 1, cy))
         elif cs == "norm1000":
             meta = _get_capture(capture_id) if capture_id else None
             if meta:
@@ -889,6 +959,10 @@ def _resolve_coordinates(
                 sl, st, sr, sb = _primary_screen_bbox()
             cx = int(round(sl + (max(0.0, min(1000.0, float(x))) / 1000.0) * (sr - sl)))
             cy = int(round(st + (max(0.0, min(1000.0, float(y))) / 1000.0) * (sb - st)))
+            if sr > sl:
+                cx = max(sl, min(sr - 1, cx))
+            if sb > st:
+                cy = max(st, min(sb - 1, cy))
         else:
             raise ValueError(f"Unsupported coord_space: {coord_space}")
 
@@ -960,6 +1034,7 @@ def perform_ui_action(
             eff_hwnd = target_hwnd or win32gui.WindowFromPoint((cx, cy))
             if not eff_hwnd:
                 raise ValueError("Could not resolve target window handle for background PostMessage.")
+            _check_window_allowed(eff_hwnd)
             return _post_message_action(eff_hwnd, act, cx, cy, delta)
         raise ValueError(
             f"Action '{act}' could not run in strict background mode (no matching UIA Pattern); "

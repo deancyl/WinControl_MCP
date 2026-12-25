@@ -25,6 +25,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -559,8 +560,16 @@ class CdpClient:
         if key == "Enter":
             down_params["text"] = "\r"
             down_params["unmodifiedText"] = "\r"
-        self.send("Input.dispatchKeyEvent", down_params, timeout=5.0)
-        self.send("Input.dispatchKeyEvent", {"type": "keyUp", **base}, timeout=5.0)
+        down_sent = False
+        try:
+            self.send("Input.dispatchKeyEvent", down_params, timeout=5.0)
+            down_sent = True
+        finally:
+            if down_sent:
+                try:
+                    self.send("Input.dispatchKeyEvent", {"type": "keyUp", **base}, timeout=5.0)
+                except Exception as exc:
+                    sys.stderr.write(f"[cdp_driver] WARN: keyUp failed for key={key!r}: {exc}\n")
 
     def press_shift_enter(self) -> None:
         """Insert a soft newline inside Gemini Web rich-textarea without submitting."""
