@@ -630,9 +630,20 @@ def summarize_local_agents(hosts: list[dict[str, Any]] | None, *, now: float | N
         else:
             project_items.append(h)
 
+    upgradeable_global = sum(
+        1
+        for r in global_rows.values()
+        if r["connected"] and (r["needs_upgrade"] or not r["cli_path_valid"] or r["legacy_rule_found"])
+    )
+    upgradeable_proj = sum(
+        1
+        for p in project_items
+        if p.get("valid") and (p.get("needs_upgrade") or not p.get("cli_path_valid", True))
+    )
     return {
         "global_rows": global_rows,
         "project_items": project_items,
         "total_valid": sum(1 for r in global_rows.values() if r["connected"]) + sum(1 for p in project_items if p.get("valid")),
         "total_verified": sum(1 for r in global_rows.values() if r["status_level"] == "verified"),
+        "upgradeable_count": upgradeable_global + upgradeable_proj,
     }

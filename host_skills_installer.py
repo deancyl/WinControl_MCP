@@ -907,6 +907,37 @@ def _extract_rule_metadata(txt: str) -> tuple[str, bool, bool]:
     return ver, managed, cli_ok
 
 
+def _version_tuple(ver: str) -> tuple[int, ...]:
+    s = str(ver or "").strip().lstrip("vV")
+    if not s:
+        return ()
+    parts: list[int] = []
+    for seg in s.split("."):
+        m = re.match(r"^\d+", seg.strip())
+        if not m:
+            break
+        parts.append(int(m.group(0)))
+    return tuple(parts)
+
+
+def _is_version_older(installed: str, target: str) -> bool:
+    """Return True only when installed version is empty/unparseable or strictly older than target.
+
+    Prevents a stale in-memory process (e.g. v0.4.10) from flagging a newer on-disk Skill (e.g. v0.5.7)
+    as 'needs upgrade' and accidentally downgrading it.
+    """
+    inst_t = _version_tuple(installed)
+    tgt_t = _version_tuple(target)
+    if not inst_t:
+        return True
+    if not tgt_t:
+        return False
+    width = max(len(inst_t), len(tgt_t))
+    inst_p = inst_t + (0,) * (width - len(inst_t))
+    tgt_p = tgt_t + (0,) * (width - len(tgt_t))
+    return inst_p < tgt_p
+
+
 def _inspect_rule_file(agent: str, path: Path, scope: str = "project") -> dict[str, Any]:
     kind = _rule_kind(agent, scope=scope, path=path)
     out = {
@@ -919,6 +950,8 @@ def _inspect_rule_file(agent: str, path: Path, scope: str = "project") -> dict[s
         "cli_path_valid": True,
         "codex_yaml_ok": True,
         "resume_skill_ok": True,
+        "beta_loop_installed": False,
+        "beta_loop_needs_upgrade": False,
     }
     if not path.is_file():
         return out
@@ -952,12 +985,30 @@ def _inspect_rule_file(agent: str, path: Path, scope: str = "project") -> dict[s
                     if (agent or "").strip().lower() == "codex":
                         c_codex_ok = (comp_path.parent / "agents" / "openai.yaml").is_file()
                     out["resume_skill_ok"] = bool(
-                        c_managed and c_cli_ok and c_ver == SKILL_VERSION and c_codex_ok and RESUME_SKILL_NAME in c_txt
+                        c_managed and c_cli_ok and (not _is_version_older(c_ver, SKILL_VERSION)) and c_codex_ok and RESUME_SKILL_NAME in c_txt
                     )
                 except Exception:
                     out["resume_skill_ok"] = False
             else:
                 out["resume_skill_ok"] = False
+        if (scope or "project").strip().lower() == "global":
+            loop_path = _companion_beta_loop_skill_path(agent, path, scope="global")
+            if loop_path is not None and loop_path.is_file():
+                out["beta_loop_installed"] = True
+                try:
+                    b_txt = loop_path.read_text(encoding="utf-8", errors="replace")
+                    b_ver, b_managed, b_cli_ok = _extract_rule_metadata(b_txt)
+                    b_codex_ok = True
+                    if (agent or "").strip().lower() == "codex":
+                        b_codex_ok = (loop_path.parent / "agents" / "openai.yaml").is_file()
+                    out["beta_loop_needs_upgrade"] = bool(
+                        (not b_managed)
+                        or (not b_cli_ok)
+                        or _is_version_older(b_ver, BETA_LOOP_SKILL_VERSION)
+                        or (not b_codex_ok)
+                    )
+                except Exception:
+                    out["beta_loop_needs_upgrade"] = True
     else:
         valid = "wincontrol" in txt.lower() and "delegate" in txt.lower()
 
@@ -965,10 +1016,11 @@ def _inspect_rule_file(agent: str, path: Path, scope: str = "project") -> dict[s
     out["needs_upgrade"] = bool(
         valid
         and (
-            ver != SKILL_VERSION
+            _is_version_older(ver, SKILL_VERSION)
             or not cli_ok
             or (kind == "skill_dir" and (agent or "").strip().lower() == "codex" and not out["codex_yaml_ok"])
             or (kind == "skill_dir" and not out["resume_skill_ok"])
+            or (kind == "skill_dir" and out["beta_loop_needs_upgrade"])
         )
     )
     return out
@@ -1272,43 +1324,54 @@ def remove_host_rule(agent: str, target_dir: str | Path, scope: str = "project")
     }
 
 
-def cmd_install_rule(args: argparse.Namespace) -> int:
-    agent = (args.agent or "antigravity").strip().lower()
-    scope = (getattr(args, "scope", "project") or "project").strip().lower()
-    if bool(getattr(args, "beta_loop", False)):
-        cli_bat = (_cli().BASE_DIR / "wincontrol.bat").resolve()
-        res_b = install_beta_loop_skill(agent, cli_bat, scope=scope)
-        _cli()._print_result(res_b, args.format)
-        return 0 if res_b.get("ok") else 2
-    if scope == "global":
-        gt = _cli().global_rule_target(agent)
+def install_single_host_rule(
+    agent: str,
+    *,
+    scope: str = "project",
+    target: str = "",
+    beta_loop: bool = False,
+) -> dict[str, Any]:
+    """Install or upgrade a single host-agent Skill or project rule (never prints to stdout)."""
+    ag = (agent or "antigravity").strip().lower()
+    sc = (scope or "project").strip().lower()
+    cli_bat = (_cli().BASE_DIR / "wincontrol.bat").resolve()
+    if beta_loop:
+        return install_beta_loop_skill(ag, cli_bat, scope=sc)
+    if sc == "global":
+        gt = _cli().global_rule_target(ag)
         if gt is None:
-            print(f"Agent '{agent}' only supports --scope project.", file=sys.stderr)
-            return 2
+            return {"ok": False, "agent": ag, "scope": sc, "error": f"Agent '{ag}' only supports --scope project."}
         target_dir, out_path = gt[0].resolve(), gt[1].resolve()
     else:
-        target_dir = Path(args.target or os.getcwd()).resolve()
-        out_path = _rule_file_for_agent(agent, target_dir, scope="project")
+        target_dir = Path(target or os.getcwd()).resolve()
+        out_path = _rule_file_for_agent(ag, target_dir, scope="project")
 
-    cli_bat = (_cli().BASE_DIR / "wincontrol.bat").resolve()
-    content = _render_rule(agent, cli_bat, scope=scope)
-    kind = _rule_kind(agent, scope=scope, path=out_path)
+    content = _render_rule(ag, cli_bat, scope=sc)
+    kind = _rule_kind(ag, scope=sc, path=out_path)
     extra_files: list[str] = []
 
     if kind == "skill_dir":
         _write_text_atomic_lf(out_path, content)
-        if agent == "codex":
+        if ag == "codex":
             yaml_path = out_path.parent / "agents" / "openai.yaml"
             _write_text_atomic_lf(yaml_path, _render_codex_openai_yaml())
             extra_files.append(str(yaml_path))
-        comp_path = _companion_resume_skill_path(agent, out_path, scope=scope)
+        comp_path = _companion_resume_skill_path(ag, out_path, scope=sc)
         if comp_path is not None:
-            _write_text_atomic_lf(comp_path, _render_resume_skill(agent, cli_bat))
+            _write_text_atomic_lf(comp_path, _render_resume_skill(ag, cli_bat))
             extra_files.append(str(comp_path))
-            if agent == "codex":
+            if ag == "codex":
                 comp_yaml = comp_path.parent / "agents" / "openai.yaml"
                 _write_text_atomic_lf(comp_yaml, _render_codex_resume_openai_yaml())
                 extra_files.append(str(comp_yaml))
+        # Sync already-installed standalone Beta loop skill (never install if user hasn't opted in)
+        if sc == "global":
+            loop_path = _companion_beta_loop_skill_path(ag, out_path, scope="global")
+            if loop_path is not None and loop_path.is_file():
+                res_loop = install_beta_loop_skill(ag, cli_bat, scope="global")
+                if res_loop.get("ok") and res_loop.get("rule_path"):
+                    extra_files.append(str(res_loop["rule_path"]))
+                    extra_files.extend(str(p) for p in (res_loop.get("extra_files") or []))
     elif kind == "standalone_file":
         _write_text_atomic_lf(out_path, content)
     elif kind == "marker_block":
@@ -1327,20 +1390,19 @@ def cmd_install_rule(args: argparse.Namespace) -> int:
         else:
             _write_text_atomic_lf(out_path, content)
     else:
-        print(f"Unsupported agent: {agent}", file=sys.stderr)
-        return 2
+        return {"ok": False, "agent": ag, "scope": sc, "error": f"Unsupported agent: {ag}"}
 
     cleaned_legacy: list[str] = []
-    if scope == "global":
-        cleaned_legacy = _cleanup_legacy_global_rules(agent)
+    if sc == "global":
+        cleaned_legacy = _cleanup_legacy_global_rules(ag)
 
-    _record_connected_host(agent, target_dir, out_path, scope=scope)
+    _record_connected_host(ag, target_dir, out_path, scope=sc)
 
-    trig = trigger_syntax_for_agent(agent)
-    res = {
+    trig = trigger_syntax_for_agent(ag)
+    return {
         "ok": True,
-        "agent": agent,
-        "scope": scope,
+        "agent": ag,
+        "scope": sc,
         "kind": kind,
         "skill_version": SKILL_VERSION,
         "rule_path": str(out_path),
@@ -1351,6 +1413,81 @@ def cmd_install_rule(args: argparse.Namespace) -> int:
         "verify_prompt": f"{trig} 自检",
         "note": f"新开一个对话输入「{trig} 自检」即可完成双向验证（无需重启客户端）；随时可关闭顶部开关秒停或点移除无痕回滚。",
     }
+
+
+def upgrade_all_connected_hosts(cfg: dict[str, Any] | None = None, *, force: bool = False) -> dict[str, Any]:
+    """Upgrade all currently connected host agents (global Skills + project rules + already-installed Beta loop skills)."""
+    eff_cfg = cfg if isinstance(cfg, dict) else _cli().load_config()
+    hosts = scan_connected_hosts(eff_cfg)
+    upgraded: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
+    for h in hosts:
+        if not h.get("valid"):
+            continue
+        ag = str(h.get("agent") or "").strip().lower()
+        sc = str(h.get("scope") or "project").strip().lower()
+        tdir = str(h.get("target_dir") or "").strip()
+        if not force and not h.get("needs_upgrade") and h.get("cli_path_valid", True):
+            skipped.append({
+                "agent": ag,
+                "scope": sc,
+                "target_dir": tdir,
+                "installed_version": str(h.get("installed_version") or SKILL_VERSION),
+                "reason": "already_latest",
+            })
+            continue
+        res = install_single_host_rule(ag, scope=sc, target="" if sc == "global" else tdir)
+        item = {
+            "agent": ag,
+            "scope": sc,
+            "target_dir": tdir,
+            "from_version": str(h.get("installed_version") or ""),
+            "to_version": SKILL_VERSION,
+            "rule_path": str(res.get("rule_path") or h.get("rule_path") or ""),
+            "extra_files": list(res.get("extra_files") or []),
+        }
+        if res.get("ok"):
+            upgraded.append(item)
+        else:
+            item["error"] = str(res.get("error") or "upgrade_failed")
+            failed.append(item)
+
+    return {
+        "ok": len(failed) == 0,
+        "latest_version": SKILL_VERSION,
+        "beta_loop_version": BETA_LOOP_SKILL_VERSION,
+        "upgraded_count": len(upgraded),
+        "skipped_count": len(skipped),
+        "failed_count": len(failed),
+        "upgraded": upgraded,
+        "skipped": skipped,
+        "failed": failed,
+    }
+
+
+def cmd_install_rule(args: argparse.Namespace) -> int:
+    raw_agent = (getattr(args, "agent", "") or "").strip().lower()
+    all_conn = bool(getattr(args, "all_connected", False)) or raw_agent == "all"
+    if all_conn:
+        res_all = upgrade_all_connected_hosts(force=bool(getattr(args, "force", False)))
+        _cli()._print_result(res_all, args.format)
+        return 0 if res_all.get("ok") else 1
+    if not raw_agent:
+        print("请指定 --agent <name> 或 --all-connected。", file=sys.stderr)
+        return 2
+    scope = (getattr(args, "scope", "project") or "project").strip().lower()
+    res = install_single_host_rule(
+        raw_agent,
+        scope=scope,
+        target=str(getattr(args, "target", "") or ""),
+        beta_loop=bool(getattr(args, "beta_loop", False)),
+    )
+    if not res.get("ok"):
+        print(str(res.get("error") or "install_rule failed"), file=sys.stderr)
+        _cli()._print_result(res, args.format)
+        return 2
     _cli()._print_result(res, args.format)
     return 0
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -136,6 +138,12 @@ class AccountsTabMixin:
         lh = QLabel("② 本地 AI 工具接入（一键全局开关 · 支持单项目隔离 · 随时无痕回滚）")
         lh.setProperty("section", "true")
         hh.addWidget(lh, 1)
+        self._last_upgradeable_count = 0
+        self.btn_upgrade_all_skills = QPushButton("同步全部 Skill")
+        self.btn_upgrade_all_skills.setEnabled(False)
+        self.btn_upgrade_all_skills.setToolTip("一键将所有已接入的本地 AI 客户端（含全局与单项目）升级/同步至最新 Skill 版本")
+        self.btn_upgrade_all_skills.clicked.connect(self._upgrade_all_connected_skills)
+        hh.addWidget(self.btn_upgrade_all_skills)
         b_oth = QPushButton("+ Cursor / 其他（单项目）")
         b_oth.clicked.connect(self._choose_other_agent_rule)
         hh.addWidget(b_oth)
@@ -341,6 +349,67 @@ class AccountsTabMixin:
         ).exec()
 
 
+    def _run_install_rule_subprocess(self, cli_args: list[str]) -> tuple[int, dict[str, Any]]:
+        """Execute `delegate_cli.py install-rule ...` in a fresh subprocess so in-app upgrades always use latest on-disk code."""
+        cmd = [sys.executable, str(BASE_DIR / "delegate_cli.py"), *cli_args]
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(BASE_DIR),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags,
+                timeout=30,
+            )
+            payload: dict[str, Any] = {}
+            raw = (proc.stdout or "").strip()
+            if raw:
+                try:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict):
+                        payload = obj
+                except Exception:
+                    payload = {}
+            return int(proc.returncode), payload
+        except OSError:
+            rc = delegate_cli.main(cli_args)
+            return int(rc), {}
+
+
+    def _upgrade_all_connected_skills(self) -> None:
+        force = int(getattr(self, "_last_upgradeable_count", 0) or 0) <= 0
+        self._set_subtitle_flash("正在批量升级/同步所有已接入的本地 AI 客户端 Skill...")
+
+        def _do() -> None:
+            cli_args = ["install-rule", "--all-connected", *(["--force"] if force else []), "--format", "json"]
+            rc, res = self._run_install_rule_subprocess(cli_args)
+            ver = str(res.get("latest_version") or delegate_cli.SKILL_VERSION)
+            up_n = int(res.get("upgraded_count", 0) or 0)
+            fail_n = int(res.get("failed_count", 0) or 0)
+            if rc == 0 and fail_n == 0:
+                msg = (
+                    f"已一键升级/同步 {up_n} 个本地 AI 客户端至 v{ver}"
+                    if up_n > 0
+                    else f"全部已接入客户端已是最新 v{ver}"
+                )
+                self._ui.call(lambda m=msg: self._set_subtitle_flash(m))
+            else:
+                self._ui.call(
+                    lambda: QMessageBox.warning(
+                        self,
+                        "批量升级部分失败",
+                        f"已升级 {up_n} 项，失败 {fail_n} 项（目标版本 v{ver}），请检查对应目录写权限。",
+                    )
+                )
+            self._invalidate_delegate_cache()
+            self._refresh_once()
+
+        threading.Thread(target=_do, daemon=True).start()
+
+
     def _install_host_rule_ui(self, agent: str, force_scope: str | None = None) -> None:
         scope = force_scope or "project"
         if scope == "global" and delegate_cli.global_rule_target(agent) is None:
@@ -358,18 +427,34 @@ class AccountsTabMixin:
             argv = ["install-rule", "--agent", agent, "--scope", scope, "--format", "json"]
             if target:
                 argv += ["--target", target]
-            rc = delegate_cli.main(argv)
+            rc, res = self._run_install_rule_subprocess(argv)
+            ver = str(res.get("skill_version") or delegate_cli.SKILL_VERSION)
             if rc == 0:
                 if scope == "global":
                     gt = delegate_cli.global_rule_target(agent)
                     loc = str(gt[1]) if gt else "全局目录"
                     trig = delegate_cli.trigger_syntax_for_agent(agent)
-                    tip = f"已为 {agent} 安装全局原生 Skill v{delegate_cli.SKILL_VERSION}！\n位置：{loc}\n\n新开对话发送「{trig} 自检」即可验通。"
+                    tip = f"已为 {agent} 安装全局原生 Skill v{ver}！\n位置：{loc}\n\n新开对话发送「{trig} 自检」即可验通。"
                 else:
                     tip = f"已为 {agent} 完成单项目接入！\n目录：{target}\n新开对话即生效。"
                 self._ui.call(lambda t=tip: (self._refresh_delegate_async(), QMessageBox.information(self, "接入成功", t)))
             else:
                 self._ui.call(lambda: QMessageBox.critical(self, "接入失败", f"写入 {agent} 规则失败，请检查目录写权限。"))
+
+        threading.Thread(target=_do, daemon=True).start()
+
+
+    def _upgrade_project_host_rule(self, agent: str, target_dir: str) -> None:
+        def _do() -> None:
+            argv = ["install-rule", "--agent", agent, "--scope", "project", "--target", target_dir, "--format", "json"]
+            rc, res = self._run_install_rule_subprocess(argv)
+            ver = str(res.get("skill_version") or delegate_cli.SKILL_VERSION)
+            if rc == 0:
+                self._ui.call(lambda: self._set_subtitle_flash(f"已将单项目 {agent} 规则升级至 v{ver}"))
+            else:
+                self._ui.call(lambda: QMessageBox.critical(self, "升级失败", f"升级 {agent} 单项目规则失败。"))
+            self._invalidate_delegate_cache()
+            self._refresh_once()
 
         threading.Thread(target=_do, daemon=True).start()
 
@@ -397,9 +482,10 @@ class AccountsTabMixin:
         wmap = self._local_agent_widgets.get(agent) or {}
         if str(wmap.get("action_mode") or "verify") == "upgrade":
             def _up() -> None:
-                rc = delegate_cli.main(["install-rule", "--agent", agent, "--scope", "global", "--format", "json"])
+                rc, res = self._run_install_rule_subprocess(["install-rule", "--agent", agent, "--scope", "global", "--format", "json"])
+                ver = str(res.get("skill_version") or delegate_cli.SKILL_VERSION)
                 if rc == 0:
-                    self._ui.call(lambda: self._set_subtitle_flash(f"已将 {agent} 升级至 v{delegate_cli.SKILL_VERSION} 原生 Skill"))
+                    self._ui.call(lambda: self._set_subtitle_flash(f"已将 {agent} 升级至 v{ver} 原生 Skill"))
                 else:
                     self._ui.call(lambda: QMessageBox.critical(self, "升级失败", f"升级 {agent} Skill 失败。"))
                 self._invalidate_delegate_cache()
@@ -424,7 +510,7 @@ class AccountsTabMixin:
 
         def _do() -> None:
             if want_on:
-                rc = delegate_cli.main(["install-rule", "--agent", agent, "--scope", "global", "--format", "json"])
+                rc, _ = self._run_install_rule_subprocess(["install-rule", "--agent", agent, "--scope", "global", "--format", "json"])
                 if rc != 0:
                     self._ui.call(
                         lambda: (
@@ -663,22 +749,45 @@ class AccountsTabMixin:
 
     def _render_local_agents_section(self, local_sum: dict[str, Any]) -> None:
         grows = local_sum.get("global_rows") or {}
+        up_cnt = int(local_sum.get("upgradeable_count", 0) or 0)
+        tot_cnt = int(local_sum.get("total_valid", 0) or 0)
         sig = json.dumps(
-            [
-                (
-                    k,
-                    bool(v.get("connected")),
-                    str(v.get("status_level", "")),
-                    str(v.get("status_text", "")),
-                    bool(v.get("host_detected", True)),
-                )
-                for k, v in sorted(grows.items())
-            ],
+            {
+                "up": up_cnt,
+                "tot": tot_cnt,
+                "rows": [
+                    (
+                        k,
+                        bool(v.get("connected")),
+                        str(v.get("status_level", "")),
+                        str(v.get("status_text", "")),
+                        bool(v.get("host_detected", True)),
+                    )
+                    for k, v in sorted(grows.items())
+                ],
+            },
             sort_keys=True,
         )
         if sig == self._last_local_agents_sig:
             return
         self._last_local_agents_sig = sig
+        self._last_upgradeable_count = up_cnt
+        btn_all = getattr(self, "btn_upgrade_all_skills", None)
+        if btn_all is not None:
+            if up_cnt > 0:
+                self._set_enabled_cached("ag_up_all", btn_all, True)
+                self._set_text_cached("ag_up_all", btn_all, f"一键升级全部 ({up_cnt})")
+                self._set_btn_variant_cached("ag_up_all", btn_all, "amber")
+                btn_all.setToolTip("一键将所有已接入的本地 AI 客户端（含全局与单项目）升级至最新 Skill 版本")
+            elif tot_cnt > 0:
+                self._set_enabled_cached("ag_up_all", btn_all, True)
+                self._set_text_cached("ag_up_all", btn_all, "同步全部 Skill")
+                self._set_btn_variant_cached("ag_up_all", btn_all, "")
+                btn_all.setToolTip("将所有已接入的本地 AI 客户端重新同步为当前最新 Skill 模板")
+            else:
+                self._set_enabled_cached("ag_up_all", btn_all, False)
+                self._set_text_cached("ag_up_all", btn_all, "同步全部 Skill")
+                self._set_btn_variant_cached("ag_up_all", btn_all, "")
         for ag_key, info in grows.items():
             chk = self._local_agent_checks.get(ag_key)
             wmap = self._local_agent_widgets.get(ag_key)
@@ -776,6 +885,12 @@ class AccountsTabMixin:
             if is_dup:
                 lbl.setToolTip("该工具已开启全局开关，所有项目均已自动可用，此单项目规则冗余，点击右侧「移除」即可安全清理（不影响文件夹权限）")
             rl.addWidget(lbl, 1)
+            if is_v and needs_up and not is_dup:
+                b_up = QPushButton("升级")
+                b_up.setProperty("variant", "amber")
+                b_up.setFixedHeight(22)
+                b_up.clicked.connect(lambda _=False, a=h["agent"], td=tdir: self._upgrade_project_host_rule(a, td))
+                rl.addWidget(b_up)
             if is_v and Path(rpath).is_file():
                 bo = QPushButton("看规则")
                 bo.setFixedHeight(22)

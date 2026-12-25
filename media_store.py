@@ -255,6 +255,7 @@ class MediaReceiptStore:
         filename: str = "",
         aspect: str = "",
         prompt: str = "",
+        baseline_media_urls: list[str] | None = None,
     ) -> dict[str, Any]:
         if not task_id or not conversation_url:
             return {}
@@ -277,9 +278,17 @@ class MediaReceiptStore:
             "created_at": float(rec.get("created_at", now) or now),
             "updated_at": now,
         })
+        if baseline_media_urls is not None:
+            rec["baseline_media_urls"] = [str(u) for u in list(baseline_media_urls)[:60] if u]
         receipts[task_id] = rec
         self._save(receipts)
         return rec
+
+    def get_receipt(self, task_id: str) -> dict[str, Any] | None:
+        if not task_id:
+            return None
+        rec = self._load().get(task_id)
+        return dict(rec) if isinstance(rec, dict) else None
 
     def mark_harvested(self, task_id: str, *, images: list[dict[str, Any]] | None = None) -> bool:
         if not task_id:

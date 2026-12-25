@@ -1038,8 +1038,29 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         "task_id": task_id,
         "exit_code": rc,
     }
+    report = _normalize_cli_report(report, g_res.get("task") if ok_g and isinstance(g_res, dict) else None)
     _print_result(report, args.format)
     return int(report.get("exit_code", rc))
+
+
+def _normalize_cli_report(report: dict[str, Any], task: dict[str, Any] | None) -> dict[str, Any]:
+    """Backfill Flow/billing metadata from task record and strip stale harvest_cmd even if server.py is older."""
+    out = dict(report or {})
+    if isinstance(task, dict):
+        for k in ("engine_used", "error_code", "submit_state", "charged", "next_action", "fallback_reason"):
+            if not out.get(k) and task.get(k):
+                out[k] = str(task[k])
+        for nk in ("quoted_credits", "credit_balance"):
+            if out.get(nk) is None and task.get(nk) is not None:
+                out[nk] = task[nk]
+        if not out.get("videos") and isinstance(task.get("videos"), list) and task.get("videos"):
+            out["videos"] = list(task["videos"])[:12]
+    if out.get("status") != "completed":
+        sub_st = str(out.get("submit_state") or "")
+        err_cd = str(out.get("error_code") or "")
+        if sub_st in task_bus.NON_HARVESTABLE_SUBMIT_STATES or err_cd in task_bus.NON_HARVESTABLE_ERROR_CODES:
+            out.pop("harvest_cmd", None)
+    return out
 
 
 def cmd_worker(args: argparse.Namespace) -> int:
@@ -1062,7 +1083,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
             last_report = {"ok": False, "task_id": args.task_id, "status": "failed", "exit_code": 1, "error": str(w_res)}
             break
         if isinstance(w_res, dict) and w_res.get("report"):
-            last_report = w_res["report"]
+            last_report = _normalize_cli_report(w_res["report"], w_res.get("task"))
             if w_res.get("terminal"):
                 break
         now_m = time.monotonic()
@@ -1134,6 +1155,26 @@ def cmd_harvest(args: argparse.Namespace) -> int:
         _print_result({"ok": False, "task_id": req_tid, "error": "该任务未记录 conversation_url，无法执行零额度拾取"}, args.format)
         return 2
 
+    sub_st = str(task.get("submit_state") or "").strip()
+    err_cd = str(task.get("error_code") or "").strip()
+    if str(task.get("status") or "") != "completed" and (
+        sub_st in task_bus.NON_HARVESTABLE_SUBMIT_STATES
+        or err_cd in task_bus.NON_HARVESTABLE_ERROR_CODES
+    ):
+        _print_result(
+            {
+                "ok": False,
+                "task_id": req_tid,
+                "status": "failed",
+                "exit_code": 2,
+                "error_code": "harvest_not_submitted",
+                "submit_state": sub_st or "NotSent",
+                "error": "该任务从未成功提交生成（未发送/已拦截），禁止拾取以防误抓历史旧图，请直接重新发起生成。",
+            },
+            args.format,
+        )
+        return 2
+
     acc_id = str(task.get("resolved_account") or task.get("account_id") or "")
     accounts = get_accounts(cfg)
     acc = next((a for a in accounts if str(a.get("id", "")) == acc_id or str(a.get("label", "")) == acc_id), accounts[0] if accounts else None)
@@ -1173,6 +1214,11 @@ def cmd_harvest(args: argparse.Namespace) -> int:
         or str(task.get("engine_used") or "").strip().lower() == "flow"
     )
     if is_flow_harvest:
+        baseline_urls = list(task.get("baseline_media_urls") or [])
+        if not baseline_urls:
+            rec = receipt_store.get_receipt(req_tid)
+            if isinstance(rec, dict) and isinstance(rec.get("baseline_media_urls"), list):
+                baseline_urls = list(rec["baseline_media_urls"])
         tab = cdp_flow.open_or_reuse_flow_tab(port, project_url=conv_url)
         flow_out_dir = hv_out_dir or (hv_cwd / "outputs" / ("wincontrol_videos" if is_video_task else "wincontrol_images")).resolve(strict=False)
         hv = cdp_flow.harvest_flow_media(
@@ -1183,6 +1229,7 @@ def cmd_harvest(args: argparse.Namespace) -> int:
             cwd=hv_cwd,
             expected_aspect=str(task.get("aspect") or ""),
             wait_finish_sec=float(getattr(args, "wait_finish_sec", 30) or 30),
+            exclude_urls=set(str(u) for u in baseline_urls if u),
         )
     else:
         tab = cdp_driver.open_or_attach_conversation_tab(port, conv_url)
@@ -1281,6 +1328,7 @@ def cmd_harvest(args: argparse.Namespace) -> int:
     gw.report_done(report_payload)
     ok_f, f_res = gw.get_task(req_tid)
     report = (f_res.get("report") if ok_f and isinstance(f_res, dict) else None) or hv
+    report = _normalize_cli_report(report, f_res.get("task") if ok_f and isinstance(f_res, dict) else None)
     _print_result(report, args.format)
     return 0
 
@@ -1639,6 +1687,7 @@ from host_skills_installer import (
     detect_host_installed,
     global_rule_target,
     install_beta_loop_skill,
+    install_single_host_rule,
     invalidate_host_install_cache,
     is_global_skill_installed,
     load_host_verifications,
@@ -1650,6 +1699,7 @@ from host_skills_installer import (
     trae_data_folder_name,
     trigger_syntax_for_agent,
     uninstall_beta_loop_skill,
+    upgrade_all_connected_hosts,
 )
 from loop_runner import (
     _NOISE_ARTIFACT_PARTS,
@@ -1985,7 +2035,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # install-rule
     pir = sub.add_parser("install-rule", help="Install unified Skill or project rule for Antigravity, Codex, Claude, TRAE, WorkBuddy, Cursor, or generic")
-    pir.add_argument("--agent", choices=["antigravity", "codex", "claude", "trae", "workbuddy", "cursor", "generic"], required=True)
+    pir.add_argument("--agent", choices=["all", "antigravity", "codex", "claude", "trae", "workbuddy", "cursor", "generic"], default="")
+    pir.add_argument("--all-connected", action="store_true", help="Upgrade all currently connected host agents (global Skills + project rules + installed Beta loop skills)")
+    pir.add_argument("--force", action="store_true", help="Rewrite all connected host Skills even if already at latest version")
     pir.add_argument("--scope", choices=["global", "project"], default="project", help="global (native Skill for all projects) or project (single folder)")
     pir.add_argument("--target", default="", help="Target project/workspace directory (for --scope project)")
     pir.add_argument("--beta-loop", action="store_true", help="Install ONLY standalone Beta `wincontrol-loop` skill")

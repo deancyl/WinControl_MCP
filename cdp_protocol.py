@@ -510,7 +510,7 @@ class CdpClient:
         sleep_fn(random.uniform(0.06, 0.14))
         self.send(
             "Input.dispatchMouseEvent",
-            {"type": "mousePressed", "x": tx, "y": ty, "button": "left", "clickCount": 1},
+            {"type": "mousePressed", "x": tx, "y": ty, "button": "left", "buttons": 1, "clickCount": 1},
             timeout=10.0,
         )
         sleep_fn(random.uniform(0.025, 0.055))

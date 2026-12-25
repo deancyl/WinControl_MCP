@@ -714,7 +714,12 @@ def upload_flow_ingredients(
 
 
 def _insert_flow_prompt(cdp: Any, prompt: str, *, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
-    """Focus Flow ProseMirror textbox, clear existing text, and insert prompt via CDP."""
+    """Bring Flow tab to front, focus ProseMirror textbox, clear existing text, and insert prompt via CDP."""
+    try:
+        cdp.send("Page.bringToFront", timeout=4.0)
+        sleep_fn(0.2)
+    except Exception:
+        pass
     focused = bool(
         cdp.eval_js(
             """(() => {
@@ -738,6 +743,37 @@ def _insert_flow_prompt(cdp: Any, prompt: str, *, sleep_fn: Callable[[float], No
     else:
         cdp.insert_text(prompt)
     sleep_fn(0.4)
+    return True
+
+
+def _submit_flow_prompt_via_enter(cdp: Any, *, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
+    """Submit the current Flow prompt via a trusted Enter key inside the ProseMirror editor.
+
+    Flow binds `(submit)` on `flow-rich-text-editor` directly to `submit(e)` where `e.isTrusted === true`.
+    """
+    try:
+        cdp.send("Page.bringToFront", timeout=4.0)
+        sleep_fn(0.15)
+    except Exception:
+        pass
+    ready = bool(
+        cdp.eval_js(
+            """(() => {
+              const ed = document.querySelector("div[role='textbox'].ProseMirror, [contenteditable='true'][role='textbox']");
+              if (!ed) return false;
+              const txt = (ed.innerText || ed.textContent || "").trim();
+              if (!txt) return false;
+              ed.focus();
+              return true;
+            })()""",
+            await_promise=False,
+            timeout=5.0,
+        )
+    )
+    if not ready:
+        return False
+    cdp.press_key("Enter", "Enter", 13)
+    sleep_fn(0.25)
     return True
 
 
@@ -789,17 +825,27 @@ def _probe_flow_start_button(cdp: Any, *, scroll_into_view: bool = False) -> dic
 def _click_flow_start_generation(
     cdp: Any,
     *,
+    direct_center_click: bool = False,
     force_dom_click: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[bool, str]:
-    """Click Flow's `Start generation` (`arrow_forward`) button with pre-click hit-test occlusion check.
+    """Click Flow's `Start generation` (`arrow_forward`) button with trusted CDP input ONLY.
 
+    Never calls DOM `b.click()` because Flow's `flow-base-prompt-box.submit(a)` rejects untrusted events
+    (`a.isTrusted === false`). Always activates the tab BEFORE probing coordinates.
     If the button is occluded (e.g. by `.glue-cookie-notification-bar`), attempts overlay dismissal +
     `scrollIntoView({block: 'center'})` and re-checks; if still occluded, returns `(False, 'start_button_occluded: ...')`
     so caller stays in `NOT_SENT` and NEVER enters `INDETERMINATE`.
     """
+    use_direct_center = bool(direct_center_click or force_dom_click)
+    try:
+        cdp.send("Page.bringToFront", timeout=4.0)
+        sleep_fn(0.25)
+    except Exception:
+        pass
+
     dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
-    btn = _probe_flow_start_button(cdp, scroll_into_view=False)
+    btn = _probe_flow_start_button(cdp, scroll_into_view=True)
     if not btn.get("found"):
         return False, "未找到 Start generation 按钮"
     if btn.get("disabled"):
@@ -815,56 +861,34 @@ def _click_flow_start_generation(
         if btn.get("occluded"):
             return False, f"start_button_occluded: Start generation 按钮被遮挡 (topEl={btn.get('topDesc', 'unknown')})"
 
-    if force_dom_click:
-        clicked = bool(
-            cdp.eval_js(
-                """(() => {
-                  const b = document.querySelector("button[aria-label='Start generation']");
-                  if (!b || b.disabled || b.getAttribute("aria-disabled") === "true") return false;
-                  b.click();
-                  return true;
-                })()""",
-                await_promise=False,
-                timeout=5.0,
+    cx = float(btn["x"])
+    cy = float(btn["y"])
+    try:
+        if use_direct_center:
+            cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy}, timeout=10.0)
+            sleep_fn(0.08)
+            cdp.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "buttons": 1, "clickCount": 1},
+                timeout=10.0,
             )
-        )
-        return (True, "") if clicked else (False, "Start generation 按钮 DOM 点击未生效或已禁用")
-
-    brought = False
-    try:
-        cdp.send("Page.bringToFront", timeout=4.0)
-        brought = True
-    except Exception:
-        brought = False
-
-    try:
-        if hasattr(cdp, "human_move_and_click"):
+            sleep_fn(0.05)
+            cdp.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1},
+                timeout=10.0,
+            )
+        elif hasattr(cdp, "human_move_and_click"):
             cdp.human_move_and_click(
-                float(btn["x"]),
-                float(btn["y"]),
+                cx,
+                cy,
                 box={"x": btn["boxX"], "y": btn["boxY"], "width": btn["width"], "height": btn["height"]},
                 sleep_fn=sleep_fn,
             )
         else:
-            cdp.mouse_click(float(btn["x"]), float(btn["y"]))
-    except Exception:
-        # Fallback direct DOM click if minimized/background window rejects mouse events
-        clicked = bool(
-            cdp.eval_js(
-                """(() => {
-                  const b = document.querySelector("button[aria-label='Start generation']");
-                  if (!b || b.disabled || b.getAttribute("aria-disabled") === "true") return false;
-                  b.click();
-                  return true;
-                })()""",
-                await_promise=False,
-                timeout=5.0,
-            )
-        )
-        if not clicked:
-            return False, "Start generation 按钮点击失败"
-    if not brought:
-        sleep_fn(0.2)
+            cdp.mouse_click(cx, cy)
+    except Exception as exc:
+        return False, f"Start generation 信任鼠标点击失败: {exc}"
     return True, ""
 
 
@@ -1212,6 +1236,7 @@ def run_flow_image_turn(
     task_id: str = "",
     on_heartbeat: Callable[[], None] | None = None,
     on_conversation_url: Callable[[str], None] | None = None,
+    on_baseline_media: Callable[[list[str]], None] | None = None,
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -1323,7 +1348,10 @@ def run_flow_image_turn(
         if attach_files:
             upload_flow_ingredients(cdp, attach_files, sleep_fn=sleep_fn)
 
-        baseline_imgs = set(_snapshot_flow_media_srcs(cdp, "image"))
+        baseline_list = _snapshot_flow_media_srcs(cdp, "image")
+        baseline_imgs = set(baseline_list)
+        if on_baseline_media:
+            on_baseline_media(baseline_list[:60])
         if not _insert_flow_prompt(cdp, prompt, sleep_fn=sleep_fn):
             return {
                 "status": "failed",
@@ -1337,6 +1365,7 @@ def run_flow_image_turn(
                 "conversation_url": conv_url,
                 "quoted_credits": quoted_credits,
                 "credit_balance": credit_balance,
+                "baseline_media_urls": baseline_list[:60],
                 "submit_state": submit_state,
                 "charged": "no",
                 "next_action": "fallback_gemini",
@@ -1359,6 +1388,7 @@ def run_flow_image_turn(
                 "conversation_url": conv_url,
                 "quoted_credits": quoted_credits,
                 "credit_balance": credit_balance,
+                "baseline_media_urls": baseline_list[:60],
                 "submit_state": submit_state,
                 "charged": "no",
                 "next_action": "fallback_gemini",
@@ -1376,25 +1406,37 @@ def run_flow_image_turn(
             sleep_fn=sleep_fn,
         )
         if not accepted and is_free_image:
-            # 0-credit image ONLY: allow at most 1 overlay-cleanup + DOM click rescue, then re-verify 6s
+            # 0-credit image ONLY: Rescue #1 = trusted Enter key; Rescue #2 = trusted direct center click.
+            # Never uses untrusted DOM `b.click()`.
             dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
-            ok_rescue, _ = _click_flow_start_generation(cdp, force_dom_click=True, sleep_fn=sleep_fn)
-            if ok_rescue:
+            if _submit_flow_prompt_via_enter(cdp, sleep_fn=sleep_fn):
                 accepted, _accept_sig = _check_flow_submit_accepted(
                     cdp,
                     editor_len_before=editor_len_before,
                     baseline_media=baseline_imgs,
                     media_kind="image",
-                    wait_sec=6.0,
+                    wait_sec=5.0,
                     sleep_fn=sleep_fn,
                 )
+            if not accepted:
+                dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
+                ok_rescue, _ = _click_flow_start_generation(cdp, direct_center_click=True, sleep_fn=sleep_fn)
+                if ok_rescue:
+                    accepted, _accept_sig = _check_flow_submit_accepted(
+                        cdp,
+                        editor_len_before=editor_len_before,
+                        baseline_media=baseline_imgs,
+                        media_kind="image",
+                        wait_sec=5.0,
+                        sleep_fn=sleep_fn,
+                    )
             if not accepted:
                 submit_state = SubmitState.NOT_SENT
                 return {
                     "status": "failed",
                     "exit_code": 1,
                     "error_code": "flow_submit_not_accepted",
-                    "error": "已点击 Google Flow 生成按钮并尝试清理遮挡补救，但提示词未清空且未进入生成态（未盲等，自动回退）。",
+                    "error": "已尝试通过 Google Flow 信任点击与 Enter 提交，但提示词未清空且未进入生成态（未盲等，未扣分）。",
                     "reply": "",
                     "images": [],
                     "engine_used": "flow",
@@ -1402,6 +1444,7 @@ def run_flow_image_turn(
                     "conversation_url": conv_url,
                     "quoted_credits": quoted_credits,
                     "credit_balance": credit_balance,
+                    "baseline_media_urls": baseline_list[:60],
                     "submit_state": submit_state,
                     "charged": "no",
                     "next_action": "fallback_gemini",
@@ -1514,6 +1557,7 @@ def run_flow_video_turn(
     task_id: str = "",
     on_heartbeat: Callable[[], None] | None = None,
     on_conversation_url: Callable[[str], None] | None = None,
+    on_baseline_media: Callable[[list[str]], None] | None = None,
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -1638,7 +1682,10 @@ def run_flow_video_turn(
         if upload_list:
             upload_flow_ingredients(cdp, upload_list, sleep_fn=sleep_fn)
 
-        baseline_vids = set(_snapshot_flow_media_srcs(cdp, "video"))
+        baseline_list = _snapshot_flow_media_srcs(cdp, "video")
+        baseline_vids = set(baseline_list)
+        if on_baseline_media:
+            on_baseline_media(baseline_list[:60])
         if not _insert_flow_prompt(cdp, prompt, sleep_fn=sleep_fn):
             return {
                 "status": "failed",
@@ -1653,6 +1700,7 @@ def run_flow_video_turn(
                 "quoted_credits": quoted_credits,
                 "credit_balance": credit_balance,
                 "max_credits": int(max_credits),
+                "baseline_media_urls": baseline_list[:60],
                 "submit_state": submit_state,
                 "charged": "no",
                 "next_action": "fix_input",
@@ -1676,6 +1724,7 @@ def run_flow_video_turn(
                 "quoted_credits": quoted_credits,
                 "credit_balance": credit_balance,
                 "max_credits": int(max_credits),
+                "baseline_media_urls": baseline_list[:60],
                 "submit_state": submit_state,
                 "charged": "no",
                 "next_action": "fix_input",
@@ -1798,11 +1847,13 @@ def harvest_flow_media(
     cwd: Path | None = None,
     expected_aspect: str = "",
     wait_finish_sec: float = 30.0,
+    exclude_urls: set[str] | list[str] | None = None,
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Zero-credit harvest of the latest generated image or video from an existing Google Flow project tab."""
     kind = "video" if str(media_kind or "").strip().lower() == "video" else "image"
+    exclude_set = {str(u) for u in (exclude_urls or []) if u}
     cdp = cdp_factory(ws_url) if cdp_factory is not None else cdp_protocol.CdpClient(ws_url, timeout=15.0)
     conv_url = ""
     try:
@@ -1811,6 +1862,7 @@ def harvest_flow_media(
 
         deadline = time.time() + max(5.0, float(wait_finish_sec))
         last_urls: list[str] = []
+        saw_only_excluded = False
         while True:
             info = cdp.eval_js(
                 """(() => ({
@@ -1838,8 +1890,12 @@ def harvest_flow_media(
 
             dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
             cur_urls = _snapshot_flow_media_srcs(cdp, kind)
-            if cur_urls:
-                last_urls = cur_urls
+            fresh_urls = [u for u in cur_urls if u not in exclude_set]
+            if fresh_urls:
+                last_urls = fresh_urls
+                saw_only_excluded = False
+            elif cur_urls and exclude_set:
+                saw_only_excluded = True
             is_generating = bool(info.get("generating"))
             if last_urls and not is_generating:
                 break
@@ -1848,6 +1904,16 @@ def harvest_flow_media(
             sleep_fn(1.5)
 
         if not last_urls:
+            if saw_only_excluded:
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "exit_code": 1,
+                    "error_code": "no_new_media_found",
+                    "error": "Google Flow 页面仅检测到任务启动前的历史旧图，未发现本次任务的新产物（已拦截，防止串图）。",
+                    "engine_used": "flow",
+                    "conversation_url": conv_url,
+                }
             return {
                 "ok": False,
                 "status": "failed",

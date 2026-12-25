@@ -4,6 +4,40 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.5.8] - 2026-12-25
+
+### Google Flow 信任提交可靠性根治 (`cdp_protocol.py`, `cdp_flow.py`)
+- **白话**：彻底解决 Flow 提示词填进去了但“点不动生成按钮”的问题；0 积分生图点击未生效时会自动补救提交，付费视频继续严守“绝不自动重发”底线。
+- **技术细节**：
+  - 移除所有会被 Flow `flow-base-prompt-box.submit(a)`（`a.isTrusted` 校验）静默丢弃的非信任 DOM `b.click()`；
+  - `cdp_protocol.py` 中 `human_move_and_click` 的 `mousePressed` 补齐 `buttons: 1`；
+  - `_insert_flow_prompt` 与 `_click_flow_start_generation` 在探测按钮坐标前统一先执行 `Page.bringToFront` 激活标签页；
+  - 0 积分生图未进入生成态时按「信任 `Enter` 键提交（`_submit_flow_prompt_via_enter`）→ 信任中心点点击（`direct_center_click=True`）」两级补救，均失败时快失败返回 `flow_submit_not_accepted` 并保持 `SubmitState.NOT_SENT`（付费视频仍为严格单次点击，绝不重试）。
+
+### 零额度拾取防串图护栏与结构化失败元数据透传 (`cdp_flow.py`, `media_store.py`, `task_bus.py`, `server_internal_api.py`, `worker_executor.py`, `delegate_cli.py`)
+- **白话**：修复“生图未提交却提示拾取，结果把同项目里的上一张旧图抓回来当新图”的串图问题；仅用 Flow 模式下报错文案不再误导提示“自动回退”。
+- **技术细节**：
+  - Flow 任务启动前记录页面已有产物 URL 基线（`baseline_media_urls`）至任务记录与 `MediaReceiptStore`（新增 `get_receipt()`）；
+  - `task_bus.py` 与 `server_internal_api.py` 完整透传并输出 `engine_used`、`submit_state`、`charged`、`next_action`、`quoted_credits`、`credit_balance`、`fallback_reason`、`videos`，且对 `NotSent`/`RefusedNotBilled` 及不可拾取错误码**不再生成 `harvest_cmd`**；
+  - `worker_executor.py` 失败时直接上报结构化字段，不再通过 `raise RuntimeError` 丢失状态信息；
+  - `delegate_cli.py` 新增 `_normalize_cli_report` 兼容旧内存服务，并在 `cmd_harvest` 直接拦截未提交任务（`exit_code=2`, `harvest_not_submitted`），同时把 `baseline_media_urls` 传给 `harvest_flow_media(..., exclude_urls=...)` 过滤旧图（页面仅剩旧图时返回 `no_new_media_found`）；
+  - `flow_only` 模式下报错明确说明未自动回退 Gemini 网页版及切换路径。
+
+### 全 Agent 客户端程序内一键升级 Skill 与防旧进程降级覆写 (`host_skills_installer.py`, `delegate_cli.py`, `ui_state.py`, `qt_tab_accounts.py`)
+- **白话**：控制台不再只能逐个客户端点升级，现在支持**一键把本机全部已接入的 AI 工具**（Antigravity / Codex CLI / Claude Code / TRAE CN / WorkBuddy 及 Cursor 等单项目规则）同步升到最新版，并顺带更新已开启的 Beta 闭环技能；同时彻底杜绝托盘旧进程把新版 Skill 覆写降级回老版本。
+- **技术细节**：
+  - 新增 `_version_tuple` / `_is_version_older` 语义版本 `<` 比较，取代原有 `!=` 字符串比对；
+  - `_inspect_rule_file` 联动检测已安装的独立 Beta 技能 `wincontrol-loop` 版本（未安装时绝不擅自安装）；
+  - 抽出 `install_single_host_rule` 与 `upgrade_all_connected_hosts`，CLI `install-rule` 新增 `--all-connected`（或 `--agent all`）与 `--force`；
+  - `ui_state.summarize_local_agents` 汇总全局与单项目返回 `upgradeable_count`；
+  - `qt_tab_accounts.py` 在「账号与接入 → ② 本地 AI 工具接入」标题栏新增 **`一键升级全部 (N)` / `同步全部 Skill`** 按钮及单项目规则 **`升级`** 按钮，所有控制台安装/升级操作统一经 `_run_install_rule_subprocess` 在独立子进程调用磁盘最新 `delegate_cli.py`。
+
+### 回归验收与真机 0 积分实测 (`test_v057_flow_and_video.py`)
+- 离线防回归测试全绿：`test_v057_flow_and_video.py` 扩至 **29/29 OK**，联合既有套件（`test_v040_image_mode` / `test_v042_craft_flow_bridge` / `test_v043_agent_image_routing` / `test_v054_scheme_a`）+ `test_v033_cdp_resilience.py` **15/15 PASS** + `test_v052_qt_gui.py` **51/51 PASS** 全部通过。
+- 0 积分真机闭环验证通过：Flow 信任提交稳定产出全新 **2048×2048** 作品（耗时 **61s**，账户积分余额零变化，标签页保持 1 个无泄漏）；本机全部已接入多端客户端通过 `--all-connected` 一键同步升级完成。
+
+---
+
 ## [v0.5.7] - 2026-12-25
 
 ### Google Flow + Gemini Web 双引擎生图/生视频与合规积分护栏 (`cdp_flow.py`, `cdp_media.py`, `worker_executor.py`, `delegate_cli.py`, `media_store.py`, `host_skills_installer.py`, `settings_presets.py`, `qt_tab_settings.py`)

@@ -628,6 +628,326 @@ class TestFlowRootCauseFixesV057(unittest.TestCase):
             flow_hv_mock.assert_called_once()
             gemini_hv_spy.assert_not_called()
 
+    def test_click_flow_start_generation_never_uses_untrusted_dom_click(self) -> None:
+        events: list[tuple[str, object]] = []
+
+        class _OrderCdp(_FakeCdp):
+            def send(self, method: str, params: dict | None = None, timeout: float = 5.0):
+                events.append((method, params))
+                return {}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                events.append(("eval_js", expr))
+                return None
+
+        fake = _OrderCdp()
+        probe_calls: list[bool] = []
+
+        def _fake_probe(_cdp, *, scroll_into_view: bool = False):
+            events.append(("probe", scroll_into_view))
+            probe_calls.append(scroll_into_view)
+            return {
+                "found": True,
+                "disabled": False,
+                "occluded": False,
+                "topElInsideBtn": True,
+                "topDesc": "MAT-ICON",
+                "x": 1065.0,
+                "y": 765.0,
+                "boxX": 1049.0,
+                "boxY": 749.0,
+                "width": 32.0,
+                "height": 32.0,
+            }
+
+        with mock.patch.object(cdp_flow, "dismiss_flow_overlays", return_value=False), \
+             mock.patch.object(cdp_flow, "_probe_flow_start_button", side_effect=_fake_probe):
+            ok_c, err = cdp_flow._click_flow_start_generation(fake, direct_center_click=True, sleep_fn=lambda _: None)
+
+        self.assertTrue(ok_c, err)
+        self.assertTrue(probe_calls and probe_calls[0])
+        methods = [m for m, _ in events]
+        self.assertIn("Page.bringToFront", methods)
+        self.assertLess(methods.index("Page.bringToFront"), methods.index("probe"))
+        for m, payload in events:
+            if m == "eval_js":
+                self.assertNotIn("b.click()", str(payload))
+        pressed = [p for m, p in events if m == "Input.dispatchMouseEvent" and isinstance(p, dict) and p.get("type") == "mousePressed"]
+        self.assertEqual(len(pressed), 1)
+        self.assertEqual(pressed[0].get("buttons"), 1)
+
+        # Even with legacy alias force_dom_click=True, still uses trusted mouse events and never b.click()
+        events.clear()
+        with mock.patch.object(cdp_flow, "dismiss_flow_overlays", return_value=False), \
+             mock.patch.object(cdp_flow, "_probe_flow_start_button", side_effect=_fake_probe):
+            ok_c2, err2 = cdp_flow._click_flow_start_generation(fake, force_dom_click=True, sleep_fn=lambda _: None)
+        self.assertTrue(ok_c2, err2)
+        for m, payload in events:
+            if m == "eval_js":
+                self.assertNotIn("b.click()", str(payload))
+
+    def test_run_flow_image_turn_rescue_uses_enter_then_direct_click_and_emits_baseline(self) -> None:
+        fake = _FakeCdp()
+        old_url = "https://flow.google.com/asb/old_bear_1"
+        seen_baseline: list[list[str]] = []
+        click_modes: list[bool] = []
+
+        def _fake_click(_cdp, *, direct_center_click: bool = False, force_dom_click: bool = False, sleep_fn=None):
+            click_modes.append(bool(direct_center_click or force_dom_click))
+            return True, ""
+
+        with mock.patch.object(cdp_flow, "_ensure_flow_workspace", return_value=(True, "", "https://flow.google.com/project/p1")), \
+             mock.patch.object(cdp_flow, "read_flow_credit_balance", return_value=1050), \
+             mock.patch.object(cdp_flow, "configure_flow_composer", return_value={
+                 "ok": True, "resolved_model": "Nano Banana 3", "quoted_credits": 0, "count": 1,
+             }), \
+             mock.patch.object(cdp_flow, "_snapshot_flow_media_srcs", return_value=[old_url]), \
+             mock.patch.object(cdp_flow, "_insert_flow_prompt", return_value=True), \
+             mock.patch.object(cdp_flow, "_read_flow_editor_len", return_value=120), \
+             mock.patch.object(cdp_flow, "_click_flow_start_generation", side_effect=_fake_click), \
+             mock.patch.object(cdp_flow, "_submit_flow_prompt_via_enter", return_value=True) as enter_spy, \
+             mock.patch.object(cdp_flow, "_check_flow_submit_accepted", return_value=(False, "no_submit_signal")):
+            res = cdp_flow.run_flow_image_turn(
+                ws_url="ws://flow",
+                prompt="golden puppy",
+                on_baseline_media=lambda urls: seen_baseline.append(list(urls)),
+                cdp_factory=lambda _: fake,
+                sleep_fn=lambda _: None,
+            )
+
+        self.assertEqual(res["status"], "failed")
+        self.assertEqual(res["error_code"], "flow_submit_not_accepted")
+        self.assertEqual(res["submit_state"], cdp_flow.SubmitState.NOT_SENT)
+        self.assertNotIn("自动回退", res["error"])
+        self.assertEqual(res["baseline_media_urls"], [old_url])
+        self.assertEqual(seen_baseline, [[old_url]])
+        enter_spy.assert_called_once()
+        self.assertEqual(click_modes, [False, True])
+
+    def test_worker_flow_only_adds_explanation_and_persists_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rt_dir = Path(td) / ".runtime"
+            ctx = TestWorkerRoutingAndCliV057()._make_ctx(Path(td), task_id="t_fo", image_engine_policy="flow_only")
+            gw = _FakeGateway()
+            old_url = "https://flow.google.com/asb/old_bear_2"
+
+            def _fake_flow(**kwargs):
+                kwargs["on_conversation_url"]("https://flow.google.com/project/p_fo")
+                kwargs["on_baseline_media"]([old_url])
+                return {
+                    "status": "failed",
+                    "exit_code": 1,
+                    "error_code": "flow_submit_not_accepted",
+                    "submit_state": cdp_flow.SubmitState.NOT_SENT,
+                    "charged": "no",
+                    "next_action": "fallback_gemini",
+                    "quoted_credits": 0,
+                    "credit_balance": 1050,
+                    "baseline_media_urls": [old_url],
+                    "error": "未提交。",
+                }
+
+            with mock.patch.object(delegate_cli, "RUNTIME_DIR", rt_dir), \
+                 mock.patch.object(cdp_flow, "open_or_reuse_flow_tab", return_value={"webSocketDebuggerUrl": "ws://flow"}), \
+                 mock.patch.object(cdp_flow, "run_flow_image_turn", side_effect=_fake_flow):
+                turn, fb = worker_executor._try_flow_image_turn(ctx, {"prompt": "puppy"}, gw, lambda _: None, lambda _: None)
+
+            self.assertIsNotNone(turn)
+            self.assertEqual(fb, "")
+            self.assertIn("flow_only", turn["error"])
+            self.assertTrue(any(u.get("baseline_media_urls") == [old_url] for u in gw.updates))
+            self.assertTrue(any(u.get("submit_state") == "NotSent" and u.get("error_code") == "flow_submit_not_accepted" for u in gw.updates))
+
+    def test_task_bus_omits_harvest_cmd_for_notsent_and_exposes_flow_fields(self) -> None:
+        import task_bus as tb
+
+        with tempfile.TemporaryDirectory() as td:
+            bus = tb.TaskBus(Path(td))
+            t = bus.create_task(prompt="puppy", cwd=td, requested_mode="image")
+            bus.update_task(t["task_id"], conversation_url="https://flow.google.com/project/p1")
+            done = bus.report_task_done(
+                t["task_id"],
+                status="failed",
+                error="not accepted",
+                error_code="flow_submit_not_accepted",
+                engine_used="flow",
+                submit_state="NotSent",
+                charged="no",
+                next_action="fallback_gemini",
+                quoted_credits=0,
+                credit_balance=1050,
+                exit_code=1,
+            )
+            rep = bus.build_compact_report(done)
+            self.assertNotIn("harvest_cmd", rep)
+            self.assertEqual(rep.get("engine_used"), "flow")
+            self.assertEqual(rep.get("submit_state"), "NotSent")
+            self.assertEqual(rep.get("charged"), "no")
+            self.assertEqual(rep.get("next_action"), "fallback_gemini")
+            self.assertEqual(rep.get("quoted_credits"), 0)
+            self.assertEqual(rep.get("credit_balance"), 1050)
+
+    def test_cmd_harvest_refuses_notsent_task(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_task = {
+                "task_id": "t_notsent_hv",
+                "status": "failed",
+                "submit_state": "NotSent",
+                "error_code": "flow_submit_not_accepted",
+                "engine_used": "flow",
+                "conversation_url": "https://flow.google.com/project/p1",
+                "cwd": td,
+            }
+
+            class _HvGw(_FakeGateway):
+                def get_task(self, tid: str):
+                    return True, {"task": fake_task}
+
+            args = argparse.Namespace(
+                task_id="t_notsent_hv",
+                list_pending=False,
+                clear_receipt="",
+                cwd=td,
+                url="",
+                wait_finish_sec=10.0,
+                no_manifest=True,
+                format="json",
+            )
+            with mock.patch.object(delegate_cli, "load_config", return_value={"bind_host": "127.0.0.1", "bind_port": 8767, "delegate": {"accounts": [{"id": "acc1", "cdp_port": 9223}]}}), \
+                 mock.patch.object(delegate_cli, "GatewayClient", return_value=_HvGw()), \
+                 mock.patch.object(delegate_cli, "RUNTIME_DIR", Path(td) / ".runtime"), \
+                 mock.patch.object(cdp_flow, "harvest_flow_media") as hv_spy, \
+                 mock.patch("sys.stdout"):
+                rc = delegate_cli.cmd_harvest(args)
+
+            self.assertEqual(rc, 2)
+            hv_spy.assert_not_called()
+
+    def test_harvest_flow_media_excludes_baseline_urls(self) -> None:
+        old_bear = "https://flow.google.com/asb/old_bear_xyz"
+
+        class _HvCdp(_FakeCdp):
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                if "generating:" in expr:
+                    return {"url": "https://flow.google.com/project/p1", "text": "", "generating": False}
+                return None
+
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(cdp_flow, "dismiss_flow_overlays", return_value=False), \
+             mock.patch.object(cdp_flow, "_snapshot_flow_media_srcs", return_value=[old_bear]), \
+             mock.patch.object(cdp_flow, "_download_flow_media_bytes") as dl_spy:
+            res = cdp_flow.harvest_flow_media(
+                ws_url="ws://flow",
+                media_kind="image",
+                output_dir=Path(td),
+                filename_stem="puppy",
+                wait_finish_sec=0.1,
+                exclude_urls={old_bear},
+                cdp_factory=lambda _: _HvCdp(),
+                sleep_fn=lambda _: None,
+            )
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "no_new_media_found")
+        dl_spy.assert_not_called()
+
+
+class TestMultiAgentSkillUpgradeV057(unittest.TestCase):
+    def test_is_version_older_prevents_stale_downgrade(self) -> None:
+        import host_skills_installer as hsi
+
+        self.assertFalse(hsi._is_version_older("0.5.7", "0.4.10"))
+        self.assertFalse(hsi._is_version_older("0.5.7", "0.5.7"))
+        self.assertTrue(hsi._is_version_older("0.4.10", "0.5.7"))
+        self.assertTrue(hsi._is_version_older("", "0.5.7"))
+
+    def test_upgrade_all_connected_hosts_multi_agent_and_beta_loop_sync(self) -> None:
+        import host_skills_installer as hsi
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            proj = home / "my_proj"
+            proj.mkdir(parents=True, exist_ok=True)
+            cfg_path = home / "config.json"
+
+            # Fake global targets for 3 connected hosts + 2 untouched hosts
+            targets = {
+                "antigravity": (home / ".gemini/config/skills/wincontrol", home / ".gemini/config/skills/wincontrol/SKILL.md"),
+                "codex": (home / ".codex/skills/wincontrol", home / ".codex/skills/wincontrol/SKILL.md"),
+                "claude": (home / ".claude/skills/wincontrol", home / ".claude/skills/wincontrol/SKILL.md"),
+                "trae": (home / ".trae-cn/skills/wincontrol", home / ".trae-cn/skills/wincontrol/SKILL.md"),
+                "workbuddy": (home / ".workbuddy/skills/wincontrol", home / ".workbuddy/skills/wincontrol/SKILL.md"),
+            }
+
+            old_skill = (
+                "---\nname: wincontrol\nmetadata:\n  version: \"0.4.10\"\n  managed-by: \"wincontrol-mcp\"\n---\n"
+                "# WinControl v0.4.10 delegate\n"
+            )
+            old_loop = (
+                "---\nname: wincontrol-loop\nmetadata:\n  version: \"0.4.0\"\n  managed-by: \"wincontrol-mcp\"\n---\n"
+                "# WinControl v0.4.0 loop\n"
+            )
+            for ag in ("antigravity", "codex", "trae"):
+                t_md = targets[ag][1]
+                t_md.parent.mkdir(parents=True, exist_ok=True)
+                t_md.write_text(old_skill, encoding="utf-8")
+            # Install outdated beta loop skill ONLY on codex
+            codex_loop = home / ".codex/skills/wincontrol-loop/SKILL.md"
+            codex_loop.parent.mkdir(parents=True, exist_ok=True)
+            codex_loop.write_text(old_loop, encoding="utf-8")
+            # Single-project cursor rule
+            cursor_rule = proj / ".cursor/rules/wincontrol-delegate.mdc"
+            cursor_rule.parent.mkdir(parents=True, exist_ok=True)
+            cursor_rule.write_text("<!-- wincontrol-version: 0.4.10; managed-by: wincontrol-mcp -->\n# WinControl v0.4.10 delegate\n", encoding="utf-8")
+
+            fake_cfg = {
+                "allowed_roots": [str(proj)],
+                "delegate": {
+                    "connected_hosts": [
+                        {"agent": "cursor", "scope": "project", "target_dir": str(proj), "rule_path": str(cursor_rule)},
+                    ],
+                },
+            }
+            with mock.patch.object(delegate_cli, "global_rule_target", side_effect=lambda a: targets.get(a)), \
+                 mock.patch.object(delegate_cli, "CONFIG_PATH", cfg_path), \
+                 mock.patch.object(delegate_cli, "load_config", return_value=fake_cfg), \
+                 mock.patch.object(delegate_cli, "_save_config_atomic"):
+                res = hsi.upgrade_all_connected_hosts(fake_cfg)
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["upgraded_count"], 4)  # antigravity + codex + trae + cursor
+            self.assertEqual(res["failed_count"], 0)
+            for ag in ("antigravity", "codex", "trae"):
+                txt = targets[ag][1].read_text(encoding="utf-8")
+                self.assertIn(f'version: "{hsi.SKILL_VERSION}"', txt)
+            self.assertIn(f'version: "{hsi.BETA_LOOP_SKILL_VERSION}"', codex_loop.read_text(encoding="utf-8"))
+            self.assertIn(f"wincontrol-version: {hsi.SKILL_VERSION}", cursor_rule.read_text(encoding="utf-8"))
+            # Untouched hosts must NOT be installed
+            self.assertFalse(targets["claude"][1].exists())
+            self.assertFalse(targets["workbuddy"][1].exists())
+
+    def test_summarize_local_agents_upgradeable_count(self) -> None:
+        import ui_state
+
+        hosts = [
+            {"agent": "antigravity", "scope": "global", "valid": True, "installed_version": "0.4.10", "needs_upgrade": True, "cli_path_valid": True},
+            {"agent": "codex", "scope": "global", "valid": True, "installed_version": "0.5.7", "needs_upgrade": False, "cli_path_valid": True},
+            {"agent": "cursor", "scope": "project", "target_dir": "D:/proj", "valid": True, "needs_upgrade": True, "cli_path_valid": True},
+            {"agent": "generic", "scope": "project", "target_dir": "D:/proj2", "valid": True, "needs_upgrade": False, "cli_path_valid": True},
+        ]
+        summary = ui_state.summarize_local_agents(hosts)
+        self.assertEqual(summary["total_valid"], 4)
+        self.assertEqual(summary["upgradeable_count"], 2)
+
+    def test_cli_install_rule_all_connected_parsing(self) -> None:
+        parser = delegate_cli.build_parser()
+        a1 = parser.parse_args(["install-rule", "--all-connected", "--format", "json"])
+        self.assertTrue(a1.all_connected)
+        self.assertFalse(a1.force)
+        a2 = parser.parse_args(["install-rule", "--agent", "all", "--force", "--format", "json"])
+        self.assertEqual(a2.agent, "all")
+        self.assertTrue(a2.force)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,6 +60,20 @@ ACTIVE_STATES: frozenset[str] = frozenset({
     "awaiting_human",
 })
 
+NON_HARVESTABLE_SUBMIT_STATES: frozenset[str] = frozenset({
+    "NotSent",
+    "RefusedNotBilled",
+})
+
+NON_HARVESTABLE_ERROR_CODES: frozenset[str] = frozenset({
+    "flow_submit_not_accepted",
+    "credit_guard_blocked",
+    "flow_auth_required",
+    "flow_geo_blocked",
+    "flow_quota_exhausted",
+    "video_engine_disabled",
+})
+
 
 def _atomic_write_text(path: Path, raw: str, *, retries: int = 3) -> None:
     fs_atomic.atomic_write_text(path, raw, retries=retries, dot_prefix=False)
@@ -474,8 +488,16 @@ class TaskBus:
         error_code: str = "",
         exit_code: int | None = None,
         images: list[dict[str, Any]] | None = None,
+        videos: list[dict[str, Any]] | None = None,
         manifest_path: str = "",
         image_tool_activated: bool | None = None,
+        engine_used: str = "",
+        submit_state: str = "",
+        charged: str = "",
+        next_action: str = "",
+        quoted_credits: int | None = None,
+        credit_balance: int | None = None,
+        fallback_reason: str = "",
     ) -> dict[str, Any] | None:
         """Called by Gemini Web (`win_report_task_done`) or Bundle Fallback runner."""
         norm_status = status if status in TERMINAL_STATES else "completed"
@@ -531,10 +553,26 @@ class TaskBus:
                 t["error_code"] = ""
             if red_images is not None:
                 t["images"] = red_images
+            if videos is not None:
+                t["videos"] = list(videos)
             if manifest_path:
                 t["manifest_path"] = str(manifest_path)
             if image_tool_activated is not None:
                 t["image_tool_activated"] = bool(image_tool_activated)
+            if engine_used:
+                t["engine_used"] = str(engine_used)
+            if submit_state:
+                t["submit_state"] = str(submit_state)
+            if charged:
+                t["charged"] = str(charged)
+            if next_action:
+                t["next_action"] = str(next_action)
+            if quoted_credits is not None:
+                t["quoted_credits"] = quoted_credits
+            if credit_balance is not None:
+                t["credit_balance"] = credit_balance
+            if fallback_reason:
+                t["fallback_reason"] = str(fallback_reason)
             t["exit_code"] = int(exit_code)
             t["human_event"] = None
             t["finished_at"] = now
@@ -893,6 +931,15 @@ class TaskBus:
             report["error_code"] = str(task["error_code"])
         if isinstance(task.get("images"), list) and task.get("images"):
             report["images"] = list(task["images"])[:12]
+        if isinstance(task.get("videos"), list) and task.get("videos"):
+            report["videos"] = list(task["videos"])[:12]
+        for meta_k in ("engine_used", "submit_state", "charged", "next_action", "fallback_reason"):
+            if task.get(meta_k):
+                report[meta_k] = str(task[meta_k])
+        if task.get("quoted_credits") is not None:
+            report["quoted_credits"] = task["quoted_credits"]
+        if task.get("credit_balance") is not None:
+            report["credit_balance"] = task["credit_balance"]
         if task.get("manifest_path"):
             report["manifest_path"] = str(task["manifest_path"])
         if task.get("image_tool_activated") is not None:
@@ -911,7 +958,14 @@ class TaskBus:
             report["next_steps"] = str(task["next_steps"])
         if task.get("conversation_url"):
             report["conversation_url"] = str(task["conversation_url"])
-            if task.get("status") != "completed" and task.get("task_id"):
+            sub_st = str(task.get("submit_state") or "")
+            err_cd = str(task.get("error_code") or "")
+            if (
+                task.get("status") != "completed"
+                and task.get("task_id")
+                and sub_st not in NON_HARVESTABLE_SUBMIT_STATES
+                and err_cd not in NON_HARVESTABLE_ERROR_CODES
+            ):
                 report["harvest_cmd"] = f"wincontrol harvest {task['task_id']} --format json"
         if task.get("diag_path"):
             report["diag_path"] = str(task["diag_path"])

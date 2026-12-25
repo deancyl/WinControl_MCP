@@ -584,7 +584,11 @@ def _finalize_image_gen_turn(
         "image_tool_activated": turn.get("image_tool_activated"),
         "engine_used": str(turn.get("engine_used") or "gemini_web"),
         "fallback_reason": str(turn.get("fallback_reason") or ""),
+        "submit_state": str(turn.get("submit_state") or ""),
+        "charged": str(turn.get("charged") or ""),
+        "next_action": str(turn.get("next_action") or "none"),
         "quoted_credits": turn.get("quoted_credits"),
+        "credit_balance": turn.get("credit_balance"),
         "exit_code": 0,
     })
     stderr_fn(f"completed task={ctx.task_id} mode=image_gen engine={turn.get('engine_used', 'gemini_web')} images={len(saved_imgs)} elapsed={int(time.monotonic() - ctx.exec_started_mono)}s")
@@ -601,6 +605,28 @@ def _try_flow_image_turn(
     """Attempt Flow image generation. Returns (turn_dict, '') if terminal, or (None, fallback_reason) to fall back to Gemini Web."""
     import cdp_flow
 
+    flow_conv_holder: list[str] = [""]
+    flow_baseline_holder: list[list[str] | None] = [None]
+
+    def _sync_pending_receipt() -> None:
+        url = flow_conv_holder[0]
+        if not url:
+            return
+        try:
+            _cli().media_store.MediaReceiptStore(_cli().RUNTIME_DIR).record_pending(
+                task_id=ctx.task_id,
+                account_id=ctx.acc_id,
+                conversation_url=url,
+                cwd=str(ctx.effective_cwd),
+                output_dir=str(ctx.image_out_dir or ""),
+                filename=ctx.image_filename_stem,
+                aspect=ctx.image_aspect,
+                prompt=str(task.get("prompt", "") or ""),
+                baseline_media_urls=flow_baseline_holder[0],
+            )
+        except Exception as exc:
+            _cli()._stderr_warn("flow_media_record_pending", exc)
+
     def _on_hb() -> None:
         gw.update_task({"task_id": ctx.task_id, "heartbeat": True})
         now_m = time.monotonic()
@@ -613,20 +639,15 @@ def _try_flow_image_turn(
     def _on_conv(url: str) -> None:
         if not url:
             return
+        flow_conv_holder[0] = url
         gw.update_task({"task_id": ctx.task_id, "conversation_url": url, "engine_used": "flow"})
-        try:
-            _cli().media_store.MediaReceiptStore(_cli().RUNTIME_DIR).record_pending(
-                task_id=ctx.task_id,
-                account_id=ctx.acc_id,
-                conversation_url=url,
-                cwd=str(ctx.effective_cwd),
-                output_dir=str(ctx.image_out_dir or ""),
-                filename=ctx.image_filename_stem,
-                aspect=ctx.image_aspect,
-                prompt=str(task.get("prompt", "") or ""),
-            )
-        except Exception as exc:
-            _cli()._stderr_warn("flow_media_record_pending", exc)
+        _sync_pending_receipt()
+
+    def _on_baseline(urls: list[str]) -> None:
+        clean = [str(u) for u in list(urls or [])[:60] if u]
+        flow_baseline_holder[0] = clean
+        gw.update_task({"task_id": ctx.task_id, "baseline_media_urls": clean})
+        _sync_pending_receipt()
 
     def _clear_pending_receipt() -> None:
         try:
@@ -647,6 +668,7 @@ def _try_flow_image_turn(
                 "exit_code": 1,
                 "engine_used": "flow",
                 "error_code": reason,
+                "submit_state": "NotSent",
                 "charged": "no",
                 "next_action": "retry",
                 "error": "无法打开 Google Flow 标签页（flow_ui_unavailable）",
@@ -665,6 +687,7 @@ def _try_flow_image_turn(
             task_id=ctx.task_id,
             on_heartbeat=_on_hb,
             on_conversation_url=_on_conv,
+            on_baseline_media=_on_baseline,
         )
     except Exception as exc:
         _clear_pending_receipt()
@@ -677,6 +700,7 @@ def _try_flow_image_turn(
             "exit_code": 1,
             "engine_used": "flow",
             "error_code": err_code,
+            "submit_state": "NotSent",
             "charged": "no",
             "next_action": "retry",
             "error": f"Google Flow 出图异常：{exc}",
@@ -687,8 +711,14 @@ def _try_flow_image_turn(
     if turn.get("resolved_model"):
         ctx.live_prog["model"] = str(turn["resolved_model"])
         upd_flow["resolved_model"] = str(turn["resolved_model"])
-    if turn.get("conversation_url"):
-        upd_flow["conversation_url"] = str(turn["conversation_url"])
+    for fk in ("conversation_url", "submit_state", "error_code", "charged", "next_action"):
+        if turn.get(fk):
+            upd_flow[fk] = str(turn[fk])
+    for nk in ("quoted_credits", "credit_balance"):
+        if turn.get(nk) is not None:
+            upd_flow[nk] = turn[nk]
+    if turn.get("baseline_media_urls"):
+        upd_flow["baseline_media_urls"] = list(turn["baseline_media_urls"])[:60]
     gw.update_task(upd_flow)
 
     if turn.get("status") == "completed":
@@ -706,6 +736,12 @@ def _try_flow_image_turn(
         emit_notice(f"Google Flow 不可用 ({err_code})，透明回退 Gemini 网页版继续出图。")
         stderr_fn(f"image_fallback task={ctx.task_id} from=flow to=gemini_web reason={err_code}")
         return None, err_code
+
+    if ctx.image_engine_policy == "flow_only" and err_code in FLOW_FALLBACK_ERROR_CODES:
+        base_err = str(turn.get("error") or "").strip()
+        hint = "（当前画图引擎配置为仅用 Flow [flow_only]，未自动回退 Gemini 网页版；如需失败自动回退请在「系统设置 -> 画图、视频与看图」切换为「优先用 Flow，不可用自动回退 Gemini」。）"
+        if "flow_only" not in base_err:
+            turn["error"] = f"{base_err}{hint}"
 
     return turn, ""
 
@@ -838,6 +874,7 @@ def _execute_video_gen_branch(
             task_id=ctx.task_id,
             on_heartbeat=_on_hb,
             on_conversation_url=_on_conv,
+            on_baseline_media=lambda urls: gw.update_task({"task_id": ctx.task_id, "baseline_media_urls": [str(u) for u in list(urls or [])[:60] if u]}),
         )
 
     # Persist metadata
@@ -845,6 +882,8 @@ def _execute_video_gen_branch(
     for k in ("conversation_url", "resolved_model", "engine_used", "quoted_credits", "credit_balance", "submit_state", "charged", "next_action"):
         if turn.get(k) is not None and turn.get(k) != "":
             upd_v[k] = turn[k]
+    if turn.get("baseline_media_urls"):
+        upd_v["baseline_media_urls"] = list(turn["baseline_media_urls"])[:60]
     if len(upd_v) > 1:
         gw.update_task(upd_v)
 
@@ -1262,7 +1301,29 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                     "exit_code": 1,
                 })
                 return 1
-            raise RuntimeError(turn.get("error", "委派执行失败"))
+            fail_rc = int(turn.get("exit_code") or 1)
+            patch_saved = ""
+            if ctx.wt_info is not None:
+                try:
+                    patch_saved = _cli().worktree_iso.abort_and_preserve_patch(ctx.wt_info, task_id, _cli().RUNTIME_DIR / "reports")
+                except Exception as wt_exc:
+                    _cli()._stderr_warn("abort_preserve_patch", wt_exc)
+                if patch_saved:
+                    gw.update_task({"task_id": task_id, "patch_path": patch_saved})
+            gw.report_done({
+                "task_id": task_id,
+                "status": "failed",
+                "error": str(turn.get("error", "委派执行失败")),
+                "error_code": str(turn.get("error_code") or ""),
+                "engine_used": str(turn.get("engine_used") or ""),
+                "submit_state": str(turn.get("submit_state") or ""),
+                "charged": str(turn.get("charged") or ""),
+                "next_action": str(turn.get("next_action") or ""),
+                "quoted_credits": turn.get("quoted_credits"),
+                "credit_balance": turn.get("credit_balance"),
+                "exit_code": fail_rc,
+            })
+            return fail_rc
 
         if exec_mode == "image_gen":
             return _finalize_image_gen_turn(ctx, task, turn, gw, _stderr_progress)
