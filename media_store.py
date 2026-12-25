@@ -57,13 +57,22 @@ def update_storyboard_manifest(
     *,
     cwd: Path | None,
     task_id: str,
-    images: list[dict[str, Any]],
+    images: list[dict[str, Any]] | None = None,
+    videos: list[dict[str, Any]] | None = None,
+    items: list[dict[str, Any]] | None = None,
+    media_type: str = "image",
+    engine: str = "",
+    estimated_credits: int | None = None,
+    duration_sec: float | None = None,
     prompt_summary: str = "",
     aspect: str = "",
     conversation_url: str = "",
 ) -> tuple[Path, str]:
-    """Atomically append/update `<output_dir>/storyboard_manifest.json` with newly persisted images.
+    """Atomically append/update `<output_dir>/storyboard_manifest.json` with newly persisted media items.
 
+    Backward compatible with callers passing `images=[...]`. Also accepts `videos=[...]` or unified
+    `items=[...]` along with optional `media_type` (`"image"` | `"video"`), `engine` (`"flow"` | `"gemini_web"`),
+    `estimated_credits`, and `duration_sec`.
     Preserves any user-customized fields (such as `label`, `durationSec`, `motion`) on existing shots.
     Returns `(manifest_path, warning_str)`.
     """
@@ -100,28 +109,56 @@ def update_storyboard_manifest(
 
     clean_prompt = " ".join((prompt_summary or "").split())[:220]
     now_iso = _iso_now()
+    eff_media_type = (media_type or ("video" if (videos and not images) else "image")).strip().lower()
+    if eff_media_type not in ("image", "video"):
+        eff_media_type = "image"
+    eff_engine = str(engine or "").strip().lower()
 
-    for img in images or []:
-        if not isinstance(img, dict):
+    source_items: list[dict[str, Any]] = []
+    if items is not None:
+        source_items.extend(items)
+    else:
+        if images:
+            source_items.extend(images)
+        if videos:
+            source_items.extend(videos)
+
+    default_mime = "video/mp4" if eff_media_type == "video" else "image/png"
+
+    for item in source_items:
+        if not isinstance(item, dict):
             continue
-        p_str = str(img.get("path") or "").strip()
+        p_str = str(item.get("path") or "").strip()
         if not p_str:
             continue
         p_key = p_str.lower()
         stem_label = Path(p_str).stem
+        item_mtype = str(item.get("media_type") or eff_media_type or "image").strip().lower()
+        item_engine = str(item.get("engine") or eff_engine or "").strip().lower()
+        item_credits = item.get("estimated_credits") if item.get("estimated_credits") is not None else estimated_credits
+        item_dur = item.get("duration_sec") if item.get("duration_sec") is not None else duration_sec
+        default_dur = float(item_dur) if item_dur is not None else (8.0 if item_mtype == "video" else 4.0)
+
         if p_key in by_path:
             # Update technical metadata while preserving user-edited creative fields
             cur = shots[by_path[p_key]]
             cur["task_id"] = task_id or cur.get("task_id", "")
-            cur["rel_path"] = str(img.get("rel_path") or cur.get("rel_path") or "")
-            cur["file_uri"] = str(img.get("file_uri") or cur.get("file_uri") or "")
-            cur["width"] = int(img.get("width", cur.get("width", 0)) or 0)
-            cur["height"] = int(img.get("height", cur.get("height", 0)) or 0)
-            cur["bytes"] = int(img.get("bytes", cur.get("bytes", 0)) or 0)
-            cur["mime"] = str(img.get("mime") or cur.get("mime") or "image/png")
-            cur["source"] = str(img.get("source") or cur.get("source") or "")
-            if "aspect_match" in img:
-                cur["aspect_match"] = bool(img["aspect_match"])
+            cur["rel_path"] = str(item.get("rel_path") or cur.get("rel_path") or "")
+            cur["file_uri"] = str(item.get("file_uri") or cur.get("file_uri") or "")
+            cur["width"] = int(item.get("width", cur.get("width", 0)) or 0)
+            cur["height"] = int(item.get("height", cur.get("height", 0)) or 0)
+            cur["bytes"] = int(item.get("bytes", cur.get("bytes", 0)) or 0)
+            cur["mime"] = str(item.get("mime") or cur.get("mime") or default_mime)
+            cur["source"] = str(item.get("source") or cur.get("source") or "")
+            cur["media_type"] = item_mtype
+            if item_engine:
+                cur["engine"] = item_engine
+            if item_credits is not None:
+                cur["estimated_credits"] = int(item_credits)
+            if item_dur is not None:
+                cur["duration_sec"] = float(item_dur)
+            if "aspect_match" in item:
+                cur["aspect_match"] = bool(item["aspect_match"])
             if aspect and not cur.get("aspect"):
                 cur["aspect"] = aspect
             if conversation_url:
@@ -134,23 +171,30 @@ def update_storyboard_manifest(
                 "shot_index": len(shots) + 1,
                 "task_id": task_id,
                 "label": stem_label,
+                "media_type": item_mtype,
                 "path": p_str,
-                "rel_path": str(img.get("rel_path") or ""),
-                "file_uri": str(img.get("file_uri") or Path(p_str).resolve(strict=False).as_uri()),
-                "width": int(img.get("width", 0) or 0),
-                "height": int(img.get("height", 0) or 0),
+                "rel_path": str(item.get("rel_path") or ""),
+                "file_uri": str(item.get("file_uri") or Path(p_str).resolve(strict=False).as_uri()),
+                "width": int(item.get("width", 0) or 0),
+                "height": int(item.get("height", 0) or 0),
                 "aspect": aspect or "",
-                "bytes": int(img.get("bytes", 0) or 0),
-                "mime": str(img.get("mime") or "image/png"),
-                "source": str(img.get("source") or ""),
-                "durationSec": 4.0,
-                "motion": "zoom-in",
+                "bytes": int(item.get("bytes", 0) or 0),
+                "mime": str(item.get("mime") or default_mime),
+                "source": str(item.get("source") or ""),
+                "durationSec": default_dur,
+                "motion": "none" if item_mtype == "video" else "zoom-in",
                 "prompt_summary": clean_prompt,
                 "conversation_url": conversation_url,
                 "created_at": now_iso,
             }
-            if "aspect_match" in img:
-                entry["aspect_match"] = bool(img["aspect_match"])
+            if item_engine:
+                entry["engine"] = item_engine
+            if item_credits is not None:
+                entry["estimated_credits"] = int(item_credits)
+            if item_dur is not None:
+                entry["duration_sec"] = float(item_dur)
+            if "aspect_match" in item:
+                entry["aspect_match"] = bool(item["aspect_match"])
             by_path[p_key] = len(shots)
             shots.append(entry)
 

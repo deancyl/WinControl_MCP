@@ -10,7 +10,7 @@ import os
 import urllib.request
 from typing import Any
 
-APP_VERSION = "0.5.6"
+APP_VERSION = "0.5.7"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 DETACHED_PROCESS = 0x00000008 if os.name == "nt" else 0
 CREATE_NEW_PROCESS_GROUP = 0x00000200 if os.name == "nt" else 0

@@ -68,6 +68,18 @@ _IMAGE_TOOL_WHITELIST_RE = re.compile(
     r"^(?:create\s+images?|generate\s+images?|imagen|nano\s+banana|生成图片|创建图片|图片生成)$|\bcreate\s+images?\b|生成图片|创建图片",
     re.IGNORECASE,
 )
+_VIDEO_TOOL_WHITELIST_RE = re.compile(
+    r"^(?:create\s+videos?|generate\s+videos?|veo|生成视频|创建视频|视频生成)$|\bcreate\s+videos?\b|生成视频|创建视频",
+    re.IGNORECASE,
+)
+_VIDEO_MENU_EXCLUDED_RE = re.compile(
+    r"\b(?:personalize|settings|create\s+image|search\s+google|upload\s+files|add\s+from\s+drive|import\s+code|more\s+uploads|switch\s+model|copy|delete)\b|个性化|设置|生成图片|创建图片|上传文件|从云端硬盘",
+    re.IGNORECASE,
+)
+_GEMINI_5H_VIDEO_LIMIT_RE = re.compile(
+    r"reached\s+your\s+(?:video|generation|usage)?\s*limit|try\s+again\s+(?:later|in\s+\d+\s*(?:hour|hr|minute|min))|too\s+many\s+(?:video\s+)?requests|video\s+generation\s+limit|已达到.*(?:上限|限制)|请.*(?:小时|分钟)后再试|暂时无法生成更多视频",
+    re.IGNORECASE,
+)
 _MORE_TOOLS_RE = re.compile(r"\bmore\s+tools\b|更多工具", re.IGNORECASE)
 _UPLOAD_FILES_RE = re.compile(r"\bupload\s+files?\b|上传文件", re.IGNORECASE)
 
@@ -946,3 +958,434 @@ def _try_complete_media_turn(
             )
 
     return None, last_img_sig, img_stable_ticks, last_reply, stable_ticks, last_shadow_probe_at
+
+
+def activate_gemini_video_tool(
+    cdp: Any,
+    selectors: dict[str, list[str]] | None = None,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bool, str]:
+    """Activate Gemini Web's native 'Create video' tool via Upload & tools menu with strict whitelist."""
+    sels = selectors or {}
+    already = bool(
+        cdp.eval_js(
+            """(() => {
+              const scope = document.querySelector("input-area-v2, rich-textarea, form, main") || document.body;
+              if (!scope) return false;
+              for (const el of scope.querySelectorAll("button, [role='button'], mat-chip, [class*='chip']")) {
+                const r = el.getBoundingClientRect();
+                if (r.width <= 4 || r.height <= 4) continue;
+                const txt = ((el.innerText || el.getAttribute("aria-label") || "").trim());
+                if (/^(?:create\\s+videos?|veo|生成视频|创建视频)(?:\\s*[×x])?$/i.test(txt)) {
+                  const pressed = el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-checked") === "true";
+                  const removable = /remove|deselect|关闭|移除/i.test(el.getAttribute("aria-label") || "") || Boolean(el.querySelector("mat-icon, [aria-label*='remove' i]"));
+                  if (pressed || removable) return true;
+                }
+              }
+              return false;
+            })()""",
+            await_promise=False,
+            timeout=5.0,
+        )
+    )
+    if already:
+        return True, "already_active"
+
+    tools_sels = sels.get("tools_menu_button") or _FALLBACK_TOOLS_MENU_BUTTON
+    btn_pt = _find_visible_element_point(cdp, tools_sels)
+    if not btn_pt:
+        return False, "tools_button_not_found"
+
+    def _click_pt(pt: dict[str, Any]) -> None:
+        if hasattr(cdp, "human_move_and_click"):
+            cdp.human_move_and_click(
+                float(pt["x"]),
+                float(pt["y"]),
+                box={"x": pt.get("boxX", pt["x"]), "y": pt.get("boxY", pt["y"]), "width": pt.get("width", 0), "height": pt.get("height", 0)},
+                sleep_fn=sleep_fn,
+            )
+        else:
+            cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+
+    _click_pt(btn_pt)
+    sleep_fn(0.45)
+
+    for attempt in range(2):
+        items = _list_overlay_menu_items(cdp, sels)
+        for it in items:
+            if it.get("disabled"):
+                continue
+            combined = f"{it.get('text', '')} {it.get('aria', '')}".strip()
+            if not combined or _VIDEO_MENU_EXCLUDED_RE.search(combined):
+                continue
+            if _VIDEO_TOOL_WHITELIST_RE.search(combined):
+                if it.get("checked"):
+                    try:
+                        cdp.press_key("Escape", "Escape", 27)
+                    except Exception:
+                        pass
+                    return True, "already_checked"
+                _click_pt(it)
+                sleep_fn(0.45)
+                return True, f"activated:{it.get('text') or it.get('aria')}"
+
+        if attempt == 0:
+            more_item = next(
+                (it for it in items if not it.get("disabled") and _MORE_TOOLS_RE.search(f"{it.get('text', '')} {it.get('aria', '')}")),
+                None,
+            )
+            if more_item:
+                _click_pt(more_item)
+                sleep_fn(0.45)
+                continue
+        break
+
+    try:
+        cdp.press_key("Escape", "Escape", 27)
+    except Exception:
+        pass
+    return False, "create_video_item_not_found"
+
+
+def _save_gemini_video_bytes(
+    raw_bytes: bytes,
+    *,
+    output_dir: Path,
+    filename_stem: str,
+    cwd: Path | None = None,
+    source: str = "gemini_web",
+) -> dict[str, Any] | None:
+    if not raw_bytes or len(raw_bytes) < 2048:
+        return None
+    ext = ".webm" if raw_bytes[:4] == b"\x1a\x45\xdf\xa3" else ".mp4"
+    mime = "video/webm" if ext == ".webm" else "video/mp4"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    clean_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (filename_stem or "video").strip()).strip(". ") or "video"
+    dest = output_dir / f"{clean_stem}{ext}"
+    if dest.exists():
+        for idx in range(2, 1000):
+            cand = output_dir / f"{clean_stem}_{idx:02d}{ext}"
+            if not cand.exists():
+                dest = cand
+                break
+    fs_atomic.atomic_write_bytes(dest, raw_bytes, retries=3)
+    rel_path = ""
+    if cwd is not None:
+        try:
+            rel_path = str(dest.resolve().relative_to(cwd.resolve())).replace("\\", "/")
+        except Exception:
+            rel_path = ""
+    return {
+        "path": str(dest.resolve()),
+        "rel_path": rel_path,
+        "file_uri": dest.resolve().as_uri(),
+        "bytes": int(len(raw_bytes)),
+        "mime": mime,
+        "source": source,
+    }
+
+
+def _extract_gemini_video_bytes(
+    cdp: Any,
+    video_src: str,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bytes | None, str]:
+    """Extract rendered video bytes from Gemini Web via download button or in-page fetch (zero Cookie decryption)."""
+    tmp_dl_dir = Path(tempfile.mkdtemp(prefix="wc_viddl_"))
+    try:
+        cdp.send(
+            "Browser.setDownloadBehavior",
+            {"behavior": "allowAndName", "downloadPath": str(tmp_dl_dir), "eventsEnabled": True},
+            timeout=5.0,
+        )
+        clicked = bool(
+            cdp.eval_js(
+                """(() => {
+                  const scope = document.querySelector("model-response:last-of-type, [data-test-id='model-response']:last-of-type") || document;
+                  const btns = Array.from(scope.querySelectorAll("button[aria-label*='Download' i], button[aria-label*='下载'], a[download]"));
+                  const hit = btns.find(b => {
+                    const r = b.getBoundingClientRect();
+                    const lbl = (b.getAttribute("aria-label") || b.innerText || "").toLowerCase();
+                    return r.width > 4 && r.height > 4 && !lbl.includes("code") && !lbl.includes("代码");
+                  });
+                  if (!hit) return false;
+                  hit.click();
+                  return true;
+                })()""",
+                await_promise=False,
+                timeout=5.0,
+            )
+        )
+        if clicked:
+            dl_deadline = time.time() + 25.0
+            while time.time() < dl_deadline:
+                files = [
+                    f for f in tmp_dl_dir.iterdir()
+                    if f.is_file() and not f.name.endswith(".crdownload") and not f.name.endswith(".tmp") and f.stat().st_size > 2048
+                ]
+                if files:
+                    return files[0].read_bytes(), "gemini_download_button"
+                sleep_fn(0.4)
+    except Exception:
+        pass
+    finally:
+        try:
+            cdp.send("Browser.setDownloadBehavior", {"behavior": "default"}, timeout=3.0)
+        except Exception:
+            pass
+        shutil.rmtree(tmp_dl_dir, ignore_errors=True)
+
+    if video_src:
+        try:
+            src_json = json.dumps(video_src)
+            b64_res = cdp.eval_js(
+                f"""(async () => {{
+                  try {{
+                    const resp = await fetch({src_json}, {{ credentials: "include" }});
+                    if (!resp.ok) return null;
+                    const blob = await resp.blob();
+                    const buf = await blob.arrayBuffer();
+                    const bytes = new Uint8Array(buf);
+                    let bin = "";
+                    const chunk = 0x8000;
+                    for (let i = 0; i < bytes.length; i += chunk) {{
+                      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+                    }}
+                    return btoa(bin);
+                  }} catch (e) {{
+                    return null;
+                  }}
+                }})()""",
+                await_promise=True,
+                timeout=25.0,
+            )
+            if isinstance(b64_res, str) and len(b64_res) > 100:
+                return base64.b64decode(b64_res), "gemini_page_fetch"
+        except Exception:
+            pass
+    return None, ""
+
+
+def run_gemini_video_turn(
+    *,
+    ws_url: str,
+    prompt: str,
+    attach_files: list[Path] | None = None,
+    output_dir: Path | None = None,
+    filename_stem: str = "",
+    cwd: Path | None = None,
+    timeout_sec: float = 360.0,
+    task_id: str = "",
+    on_heartbeat: Callable[[], None] | None = None,
+    on_conversation_url: Callable[[str], None] | None = None,
+    cdp_factory: Callable[[str], Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Run one 0-credit Gemini Web video generation turn via `Upload & tools -> Create video`."""
+    cdp = cdp_factory(ws_url) if cdp_factory is not None else cdp_protocol.CdpClient(ws_url, timeout=15.0)
+    conv_url = ""
+    try:
+        cdp.send("Page.enable", timeout=5.0)
+        cdp.send("Runtime.enable", timeout=5.0)
+        try:
+            cdp.send("Page.bringToFront", timeout=4.0)
+        except Exception:
+            pass
+
+        # Wait for editor readiness
+        ed_deadline = time.time() + 18.0
+        ed_ready = False
+        while time.time() < ed_deadline:
+            ed_ready = bool(
+                cdp.eval_js(
+                    """Boolean(document.querySelector("div.ql-editor[contenteditable='true'], rich-textarea div[contenteditable='true'], div[role='textbox'][contenteditable='true']"))""",
+                    await_promise=False,
+                    timeout=5.0,
+                )
+            )
+            if ed_ready:
+                break
+            sleep_fn(0.6)
+        if not ed_ready:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "gemini_editor_not_ready",
+                "error": "Gemini 网页版输入框未就绪，无法发起视频生成。",
+                "reply": "",
+                "videos": [],
+                "engine_used": "gemini_web",
+                "conversation_url": conv_url,
+                "quoted_credits": 0,
+                "charged": "no",
+                "next_action": "retry",
+            }
+
+        ok_tool, tool_detail = activate_gemini_video_tool(cdp, sleep_fn=sleep_fn)
+        if not ok_tool:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "video_tool_unavailable",
+                "error": f"当前 Gemini 网页版未找到「Create video / 生成视频」入口 ({tool_detail})。",
+                "reply": "",
+                "videos": [],
+                "engine_used": "gemini_web",
+                "conversation_url": conv_url,
+                "quoted_credits": 0,
+                "charged": "no",
+                "next_action": "wait_or_switch_flow",
+            }
+
+        if attach_files:
+            _attach_files_to_page(cdp, {}, attach_files, sleep_fn=sleep_fn)
+
+        baseline_vids = set(
+            cdp.eval_js(
+                """Array.from(document.querySelectorAll("model-response video, [data-test-id='model-response'] video, video source")).map(v => v.currentSrc || v.src || "").filter(Boolean)""",
+                await_promise=False,
+                timeout=5.0,
+            )
+            or []
+        )
+
+        # Focus editor, insert prompt, and click Send
+        cdp.eval_js(
+            """(() => {
+              const ed = document.querySelector("div.ql-editor[contenteditable='true'], rich-textarea div[contenteditable='true'], div[role='textbox'][contenteditable='true']");
+              if (ed) ed.focus();
+            })()""",
+            await_promise=False,
+            timeout=5.0,
+        )
+        if hasattr(cdp, "human_type_text"):
+            cdp.human_type_text(prompt, sleep_fn=sleep_fn)
+        else:
+            cdp.insert_text(prompt)
+        sleep_fn(0.4)
+        send_pt = _find_visible_element_point(
+            cdp,
+            [
+                "button[aria-label='Send message']",
+                "button[aria-label*='Send' i]",
+                "button[aria-label*='发送']",
+                "button.send-button",
+            ],
+        )
+        if send_pt:
+            cdp.mouse_click(float(send_pt["x"]), float(send_pt["y"]))
+        else:
+            cdp.press_key("Enter", "Enter", 13)
+
+        eff_out_dir = output_dir or (cwd / "outputs" / "wincontrol_videos" if cwd else Path(tempfile.gettempdir()) / "wincontrol_videos")
+        stem = filename_stem or (task_id or f"gemini_vid_{int(time.time())}")
+        deadline = time.time() + max(30.0, float(timeout_sec))
+        last_hb = time.time()
+        last_reply = ""
+        text_stable_ticks = 0
+
+        while time.time() < deadline:
+            now = time.time()
+            if on_heartbeat and (now - last_hb) >= 5.0:
+                on_heartbeat()
+                last_hb = now
+            st = cdp.eval_js(
+                """(() => {
+                  const url = location.href || "";
+                  const vids = Array.from(document.querySelectorAll("model-response video, [data-test-id='model-response'] video, video source"))
+                    .map(v => v.currentSrc || v.src || "").filter(Boolean);
+                  const resps = Array.from(document.querySelectorAll("message-content, [data-test-id='message-content'], .model-response-text, model-response"));
+                  const lastText = resps.length ? ((resps[resps.length - 1].innerText || "").trim()) : "";
+                  const stopBtn = document.querySelector("button[aria-label*='Stop' i], button[aria-label*='停止']");
+                  const isGen = Boolean(stopBtn && stopBtn.getBoundingClientRect().width > 4);
+                  return {url, vids, lastText, isGen};
+                })()""",
+                await_promise=False,
+                timeout=8.0,
+            ) or {}
+            st_url = str(st.get("url") or "")
+            if not conv_url and cdp_protocol.extract_conversation_id(st_url):
+                conv_url = st_url
+                if on_conversation_url:
+                    on_conversation_url(conv_url)
+
+            cur_text = str(st.get("lastText") or "").strip()
+            if cur_text and _GEMINI_5H_VIDEO_LIMIT_RE.search(cur_text):
+                return {
+                    "status": "failed",
+                    "exit_code": 1,
+                    "error_code": "gemini_5h_rate_limited",
+                    "error": f"Gemini 网页版 5 小时视频算力窗口已达上限（0 积分，未自动切换扣分引擎）：{cur_text[:240]}",
+                    "reply": cur_text,
+                    "videos": [],
+                    "engine_used": "gemini_web",
+                    "conversation_url": conv_url,
+                    "quoted_credits": 0,
+                    "charged": "no",
+                    "next_action": "wait_or_switch_flow",
+                }
+
+            cur_vids = [str(u) for u in (st.get("vids") or []) if u and str(u) not in baseline_vids]
+            is_gen = bool(st.get("isGen"))
+            if cur_vids and not is_gen:
+                raw_b, src_tag = _extract_gemini_video_bytes(cdp, cur_vids[-1], sleep_fn=sleep_fn)
+                if raw_b:
+                    meta = _save_gemini_video_bytes(
+                        raw_b,
+                        output_dir=eff_out_dir,
+                        filename_stem=stem,
+                        cwd=cwd,
+                        source=src_tag or "gemini_web",
+                    )
+                    if meta:
+                        return {
+                            "status": "completed",
+                            "exit_code": 0,
+                            "reply": cur_text or "已通过 Gemini 网页版生成 1 段视频（0 积分）",
+                            "videos": [meta],
+                            "engine_used": "gemini_web",
+                            "conversation_url": conv_url,
+                            "quoted_credits": 0,
+                            "charged": "no",
+                            "next_action": "none",
+                        }
+            elif cur_text and not is_gen and not cur_vids:
+                if cur_text == last_reply:
+                    text_stable_ticks += 1
+                    if text_stable_ticks >= 5:
+                        return {
+                            "status": "failed",
+                            "exit_code": 1,
+                            "error_code": "no_video_generated",
+                            "error": f"Gemini 网页版未生成视频（仅返回文本回复）：{cur_text[:240]}",
+                            "reply": cur_text,
+                            "videos": [],
+                            "engine_used": "gemini_web",
+                            "conversation_url": conv_url,
+                            "quoted_credits": 0,
+                            "charged": "no",
+                            "next_action": "wait_or_switch_flow",
+                        }
+                else:
+                    last_reply = cur_text
+                    text_stable_ticks = 0
+
+            sleep_fn(2.0)
+
+        return {
+            "status": "failed",
+            "exit_code": 1,
+            "error_code": "hard_timeout",
+            "error": f"Gemini 网页版生视频等待超时 ({int(timeout_sec)}s)。",
+            "reply": last_reply,
+            "videos": [],
+            "engine_used": "gemini_web",
+            "conversation_url": conv_url,
+            "quoted_credits": 0,
+            "charged": "no",
+            "next_action": "reconcile",
+        }
+    finally:
+        cdp.close()

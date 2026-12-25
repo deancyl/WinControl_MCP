@@ -27,6 +27,10 @@ FORBIDDEN_SCENE_KEYS: frozenset[str] = frozenset({
     "image_output_dir",
     "redaction_allow_paths",
     "accounts",
+    "video_engine",
+    "flow_video_model",
+    "flow_video_max_credits",
+    "flow_video_confirm_before_spend",
 })
 
 # Left navigation categories (6 short, non-scrolling pages)
@@ -34,7 +38,7 @@ SETTINGS_CATEGORIES: list[tuple[str, str, str]] = [
     ("conn", "连接与密码", "连上 Gemini 网页需要的地址、口令和自动重连"),
     ("safety", "文件夹与安全", "AI 能碰哪些文件夹、哪些程序免弹窗、遮住敏感信息"),
     ("delegate", "让 Gemini 帮忙", "平时怎么配合、优先用哪个模型、等多久算超时"),
-    ("media", "画图与看图", "图片存哪、防太快间隔、怎么看懂截图和图片"),
+    ("media", "画图、视频与看图", "画图与视频引擎、图片存哪、防太快间隔、怎么看懂截图和图片"),
     ("beta", "自动多轮配合", "两边 AI 自动来回配合干活（测试功能，默认关）"),
     ("tools", "辅助工具", "手机连接 / 搜文件工具位置和常用数据文件夹"),
 ]
@@ -207,6 +211,28 @@ BETA_LOOP_ROLE_MODES: dict[str, str] = {
     "web_lead": "省额主力（网页端改副本并自测，本地只验收）",
 }
 BETA_LOOP_ROLE_LABEL_TO_CODE: dict[str, str] = {v: k for k, v in BETA_LOOP_ROLE_MODES.items()}
+
+# Plain-language image / video engine options (v0.5.7 dual-engine)
+IMAGE_ENGINE_PRESETS: dict[str, str] = {
+    "flow_first": "Google Flow 优先 · 0 积分不占对话额度，失败自动回退 Gemini（推荐）",
+    "gemini_web": "Gemini 网页版 · 适合连续对话改图，消耗 5h 算力窗口",
+    "flow_only": "仅用 Google Flow · 0 积分，不可用时不回退",
+}
+IMAGE_ENGINE_LABEL_TO_CODE: dict[str, str] = {v: k for k, v in IMAGE_ENGINE_PRESETS.items()}
+
+VIDEO_ENGINE_PRESETS: dict[str, str] = {
+    "gemini_web_first": "Gemini 网页版优先 · 0 积分，受 5h 算力窗口限制（约 3–5 条/窗）",
+    "off": "暂不启用自动生视频（防误耗额度/积分）",
+    "flow": "Google Flow · 消耗官方积分，支持首尾帧与更稳出片",
+}
+VIDEO_ENGINE_LABEL_TO_CODE: dict[str, str] = {v: k for k, v in VIDEO_ENGINE_PRESETS.items()}
+
+FLOW_VIDEO_MODEL_PRESETS: dict[str, str] = {
+    "veo_3_1_lite": "Veo 3.1 - Lite · 720p（参考 ~10 积分/条，Ultra ~5）",
+    "omni_1_2_flash_720p": "Omni 1.2 Flash · 720p 8s（参考 ~24 积分/条）",
+    "omni_1_2_flash_360p": "Omni 1.2 Flash · 360p 8s（参考 ~8 积分/条）",
+}
+FLOW_VIDEO_MODEL_LABEL_TO_CODE: dict[str, str] = {v: k for k, v in FLOW_VIDEO_MODEL_PRESETS.items()}
 
 # Plain-language vision options
 VISION_PLAIN_MODES: dict[str, str] = {

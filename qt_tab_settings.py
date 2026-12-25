@@ -848,10 +848,24 @@ class SettingsTabMixin:
     def _build_cat_media(self, pl: QVBoxLayout) -> None:
         g = QGridLayout()
         g.setHorizontalSpacing(10)
-        g.setVerticalSpacing(10)
+        g.setVerticalSpacing(5)
         g.setColumnStretch(1, 1)
 
-        g.addWidget(QLabel("画出来的图默认存哪"), 0, 0)
+        g.addWidget(QLabel("画图用哪个引擎"), 0, 0)
+        img_eng_col = QVBoxLayout()
+        img_eng_col.setSpacing(2)
+        self.opt_image_engine = QComboBox()
+        self.opt_image_engine.setMinimumWidth(380)
+        self.opt_image_engine.addItems(list(settings_presets.IMAGE_ENGINE_PRESETS.values()))
+        self.opt_image_engine.currentTextChanged.connect(self._on_image_engine_changed)
+        img_eng_col.addWidget(self.opt_image_engine, 0, Qt.AlignmentFlag.AlignLeft)
+        lbl_img_eng_hint = QLabel("续聊改图（/wincontrol-resume）自动走 Gemini 网页版，保证原会话上下文连续。")
+        lbl_img_eng_hint.setProperty("muted", "true")
+        lbl_img_eng_hint.setWordWrap(True)
+        img_eng_col.addWidget(lbl_img_eng_hint)
+        g.addLayout(img_eng_col, 0, 1)
+
+        g.addWidget(QLabel("画出来的图默认存哪"), 1, 0)
         out_r = QHBoxLayout()
         self.ent_img_out_dir = QLineEdit()
         self.ent_img_out_dir.setPlaceholderText("留空就存在当前项目的 outputs/wincontrol_images/ 里")
@@ -860,23 +874,26 @@ class SettingsTabMixin:
         b_imgd = QPushButton("选择文件夹")
         b_imgd.clicked.connect(self._browse_img_out_dir)
         out_r.addWidget(b_imgd)
-        g.addLayout(out_r, 0, 1)
-
-        self.chk_img_full = QCheckBox("优先存高清原图（不要压缩小图）")
-        self.chk_img_full.clicked.connect(lambda: self._mark_dirty(restart=False))
-        g.addWidget(self.chk_img_full, 1, 1)
+        g.addLayout(out_r, 1, 1)
 
         g.addWidget(QLabel("画图的速度和防限制"), 2, 0)
+        pace_r = QHBoxLayout()
+        pace_r.setSpacing(12)
         self.opt_img_pacing_preset = QComboBox()
-        self.opt_img_pacing_preset.setMinimumWidth(360)
+        self.opt_img_pacing_preset.setMinimumWidth(280)
         self.opt_img_pacing_preset.addItems(list(settings_presets.IMAGE_PACING_PRESETS.keys()) + [settings_presets.CUSTOM_LABEL])
         self.opt_img_pacing_preset.currentTextChanged.connect(self._on_img_pacing_preset_selected)
-        g.addWidget(self.opt_img_pacing_preset, 2, 1, Qt.AlignmentFlag.AlignLeft)
+        pace_r.addWidget(self.opt_img_pacing_preset)
+        self.chk_img_full = QCheckBox("优先存高清原图（不要压缩小图）")
+        self.chk_img_full.clicked.connect(lambda: self._mark_dirty(restart=False))
+        pace_r.addWidget(self.chk_img_full)
+        pace_r.addStretch(1)
+        g.addLayout(pace_r, 2, 1)
 
         self._img_custom_frame = QFrame()
         self._img_custom_frame.setProperty("role", "subcard")
         icl = QHBoxLayout(self._img_custom_frame)
-        icl.setContentsMargins(10, 8, 10, 8)
+        icl.setContentsMargins(10, 6, 10, 6)
         icl.addWidget(QLabel("等一张图最多(秒):"))
         self.ent_img_timeout = QLineEdit()
         self.ent_img_timeout.setFixedWidth(56)
@@ -894,14 +911,65 @@ class SettingsTabMixin:
         icl.addWidget(self.ent_media_acc_interval)
         icl.addStretch(1)
         self._img_custom_frame.setVisible(False)
-        g.addWidget(self._img_custom_frame, 3, 0, 1, 2)
+        g.addWidget(self._img_custom_frame, 4, 0, 1, 2)
 
-        g.addWidget(QLabel("怎么看懂截图和图片"), 4, 0)
+        g.addWidget(QLabel("生视频用哪个引擎"), 5, 0)
+        self.opt_video_engine = QComboBox()
+        self.opt_video_engine.setMinimumWidth(380)
+        self.opt_video_engine.addItems(list(settings_presets.VIDEO_ENGINE_PRESETS.values()))
+        self.opt_video_engine.currentTextChanged.connect(self._on_video_engine_changed)
+        g.addWidget(self.opt_video_engine, 5, 1, Qt.AlignmentFlag.AlignLeft)
+
+        self._flow_video_frame = QFrame()
+        self._flow_video_frame.setProperty("role", "subcard")
+        fvl = QVBoxLayout(self._flow_video_frame)
+        fvl.setContentsMargins(10, 6, 10, 6)
+        fvl.setSpacing(6)
+
+        fv_r0 = QHBoxLayout()
+        fv_r0.setSpacing(8)
+        fv_r0.addWidget(QLabel("默认视频模型"))
+        self.opt_flow_video_model = QComboBox()
+        self.opt_flow_video_model.setMinimumWidth(340)
+        self.opt_flow_video_model.addItems(list(settings_presets.FLOW_VIDEO_MODEL_PRESETS.values()))
+        self.opt_flow_video_model.currentTextChanged.connect(lambda _t: (None if self._loading_cfg else self._mark_dirty(restart=False)))
+        fv_r0.addWidget(self.opt_flow_video_model)
+        fv_r0.addStretch(1)
+        fvl.addLayout(fv_r0)
+
+        fv_r1 = QHBoxLayout()
+        fv_r1.setSpacing(8)
+        fv_r1.addWidget(QLabel("单次最多允许消耗积分"))
+        self.ent_flow_video_max_credits = QLineEdit()
+        self.ent_flow_video_max_credits.setFixedWidth(64)
+        self.ent_flow_video_max_credits.setPlaceholderText("30")
+        self.ent_flow_video_max_credits.textEdited.connect(lambda: self._mark_dirty(restart=False))
+        fv_r1.addWidget(self.ent_flow_video_max_credits)
+        lbl_cred_range = QLabel("范围 1–500（默认 30）")
+        lbl_cred_range.setProperty("muted", "true")
+        fv_r1.addWidget(lbl_cred_range)
+        fv_r1.addSpacing(10)
+        self.chk_flow_video_confirm = QCheckBox("每次扣分前必须显式确认（推荐防误烧）")
+        self.chk_flow_video_confirm.clicked.connect(lambda: self._mark_dirty(restart=False))
+        fv_r1.addWidget(self.chk_flow_video_confirm)
+        fv_r1.addStretch(1)
+        fvl.addLayout(fv_r1)
+
+        lbl_flow_warn = QLabel("⚠ 提示：实际扣分以 flow.google.com 页面实时显示为准；生成失败或重试也可能扣分，请谨慎设置单次上限。")
+        lbl_flow_warn.setStyleSheet("color: #fbbf24; font-size: 11px; font-weight: 600;")
+        lbl_flow_warn.setWordWrap(True)
+        lbl_flow_warn.setMinimumHeight(18)
+        fvl.addWidget(lbl_flow_warn)
+
+        self._flow_video_frame.setVisible(False)
+        g.addWidget(self._flow_video_frame, 6, 0, 1, 2)
+
+        g.addWidget(QLabel("怎么看懂截图和图片"), 7, 0)
         self.opt_vision = QComboBox()
         self.opt_vision.setMinimumWidth(260)
         self.opt_vision.addItems(list(VISION_MODES.values()))
         self.opt_vision.currentTextChanged.connect(self._on_vision_mode_changed)
-        g.addWidget(self.opt_vision, 4, 1, Qt.AlignmentFlag.AlignLeft)
+        g.addWidget(self.opt_vision, 7, 1, Qt.AlignmentFlag.AlignLeft)
 
         self._vis_api_frame = QFrame()
         self._vis_api_frame.setProperty("role", "subcard")
@@ -930,7 +998,7 @@ class SettingsTabMixin:
         b_vk.clicked.connect(self._toggle_vis_key)
         vg.addWidget(b_vk, 2, 2)
         self._vis_api_frame.setVisible(False)
-        g.addWidget(self._vis_api_frame, 5, 0, 1, 2)
+        g.addWidget(self._vis_api_frame, 8, 0, 1, 2)
 
         pl.addLayout(g)
         pl.addStretch(1)
@@ -1121,6 +1189,24 @@ class SettingsTabMixin:
     def _update_vision_api_visibility(self) -> None:
         code = VISION_LABEL_TO_CODE.get(self.opt_vision.currentText(), "ocr")
         self._vis_api_frame.setVisible(code in ("ollama", "gemini"))
+
+
+    def _update_flow_video_visibility(self) -> None:
+        code = settings_presets.VIDEO_ENGINE_LABEL_TO_CODE.get(self.opt_video_engine.currentText(), "gemini_web_first")
+        self._flow_video_frame.setVisible(code == "flow")
+
+
+    def _on_image_engine_changed(self, _label: str) -> None:
+        if self._loading_cfg:
+            return
+        self._mark_dirty(restart=False)
+
+
+    def _on_video_engine_changed(self, _label: str) -> None:
+        if self._loading_cfg:
+            return
+        self._update_flow_video_visibility()
+        self._mark_dirty(restart=False)
 
 
     def _on_vision_mode_changed(self, _label: str) -> None:
@@ -1387,6 +1473,7 @@ class SettingsTabMixin:
         self._beta_custom_frame.setVisible(bt_lbl == settings_presets.CUSTOM_LABEL)
 
         self._update_vision_api_visibility()
+        self._update_flow_video_visibility()
         self._refresh_scene_dropdown_from_ui()
 
 
@@ -1451,6 +1538,34 @@ class SettingsTabMixin:
             cands = dcfg.get("default_model_candidates") or ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"]
             self.ent_model_cands.setText(", ".join(str(x) for x in cands if str(x).strip()))
             self.ent_chrome_path.setText(str(dcfg.get("chrome_path", "") or "").strip())
+            img_eng = str(dcfg.get("image_engine") or "flow_first").strip().lower()
+            if img_eng not in settings_presets.IMAGE_ENGINE_PRESETS:
+                img_eng = "flow_first"
+            self.opt_image_engine.blockSignals(True)
+            self.opt_image_engine.setCurrentText(settings_presets.IMAGE_ENGINE_PRESETS[img_eng])
+            self.opt_image_engine.blockSignals(False)
+
+            vid_eng = str(dcfg.get("video_engine") or "gemini_web_first").strip().lower()
+            if vid_eng not in settings_presets.VIDEO_ENGINE_PRESETS:
+                vid_eng = "gemini_web_first"
+            self.opt_video_engine.blockSignals(True)
+            self.opt_video_engine.setCurrentText(settings_presets.VIDEO_ENGINE_PRESETS[vid_eng])
+            self.opt_video_engine.blockSignals(False)
+
+            fv_model = str(dcfg.get("flow_video_model") or "veo_3_1_lite").strip().lower()
+            if fv_model not in settings_presets.FLOW_VIDEO_MODEL_PRESETS:
+                fv_model = "veo_3_1_lite"
+            self.opt_flow_video_model.blockSignals(True)
+            self.opt_flow_video_model.setCurrentText(settings_presets.FLOW_VIDEO_MODEL_PRESETS[fv_model])
+            self.opt_flow_video_model.blockSignals(False)
+
+            try:
+                fv_max = max(1, min(int(dcfg.get("flow_video_max_credits", 30) or 30), 500))
+            except (TypeError, ValueError):
+                fv_max = 30
+            self.ent_flow_video_max_credits.setText(str(fv_max))
+            self.chk_flow_video_confirm.setChecked(bool(dcfg.get("flow_video_confirm_before_spend", True)))
+
             self.ent_img_out_dir.setText(str(dcfg.get("image_output_dir", "") or "").strip())
             self.chk_img_full.setChecked(bool(dcfg.get("image_prefer_full_size", True)))
             self.ent_img_timeout.setText(str(int(dcfg.get("image_timeout_sec", 180) or 180)))
@@ -1564,6 +1679,21 @@ class SettingsTabMixin:
             dcfg["chrome_path"] = chrome_p
         else:
             dcfg.pop("chrome_path", None)
+        dcfg["image_engine"] = settings_presets.IMAGE_ENGINE_LABEL_TO_CODE.get(
+            self.opt_image_engine.currentText(), "flow_first"
+        )
+        dcfg["video_engine"] = settings_presets.VIDEO_ENGINE_LABEL_TO_CODE.get(
+            self.opt_video_engine.currentText(), "gemini_web_first"
+        )
+        dcfg["flow_video_model"] = settings_presets.FLOW_VIDEO_MODEL_LABEL_TO_CODE.get(
+            self.opt_flow_video_model.currentText(), "veo_3_1_lite"
+        )
+        try:
+            dcfg["flow_video_max_credits"] = max(1, min(int(self.ent_flow_video_max_credits.text().strip()), 500))
+        except ValueError:
+            dcfg["flow_video_max_credits"] = 30
+        dcfg["flow_video_confirm_before_spend"] = bool(self.chk_flow_video_confirm.isChecked())
+
         img_out = self.ent_img_out_dir.text().strip()
         if img_out:
             dcfg["image_output_dir"] = img_out

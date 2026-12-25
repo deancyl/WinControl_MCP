@@ -24,7 +24,7 @@ from runtime_common import APP_VERSION
 
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
-SKILL_VERSION = "0.4.10"
+SKILL_VERSION = "0.5.7"
 BETA_LOOP_SKILL_NAME = "wincontrol-loop"
 BETA_LOOP_SKILL_VERSION = "0.5.3"
 SKILL_MANAGED_BY = "wincontrol-mcp"
@@ -535,16 +535,27 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
         "3. **尊重控制台默认模式**：默认**不要**传 `--preset` / `--ui-mode` / `--thinking-level`，直接服从 WinControl 控制台当前配置的策略档位（默认智能平衡：常规走 `Chat · 4 Neon High`，附件/隔离改码走 `Task · 4 Neon`）；仅当用户口头点名“用 Task 模式”或“用 High/Medium/Low”时再按需追加对应覆写参数。\n"
         "4. **隔离与只读审查分工**：代码改造型任务推荐加 `--isolate`（外部 `git worktree` 隔离）或 `--allow-write \"src/**\"`；**纯只读代码审查/未提交 diff 分析严禁加 `--isolate`**（因为 worktree 仅含 `HEAD` 提交且在受限沙箱下可能触发只读拦截），直接在原工程目录执行只读委派即可。\n"
         f"5. **原会话续聊与零额度拾取**：若需针对刚完成的任务继续追问，请使用 `{rtrig}` 或 `& \"{cli_str}\" resume <task_id|last> --task-file \"<followup.md>\" --format json`；若仅需零额度拾取结果，直接运行 `& \"{cli_str}\" resume <task_id|last> --format json`（或 `& \"{cli_str}\" harvest <task_id> --format json`），切勿盲目重跑。\n"
-        "6. **出图优化模式（文生图 / 参考图生图 / 连续分镜）**：当用户要求用 WinControl 出图、画分镜或改图时，直接调用 `image` 子命令（自动走 Chat + Create image 原生生图通道、拟人节奏防软拒答、三轨无损原图直落盘至工程目录，并返回 `images[]` 元数据）：\n"
+        "6. **双引擎出图模式（默认 Google Flow 0 积分 + 续聊改图自动走 Gemini Web）**：当用户要求用 WinControl 出图、画分镜或改图时，直接调用 `image` 子命令（默认 `flow_first`：优先走 Google Flow Nano Banana 3，0 积分且不占 Gemini 5h 算力窗口，Flow 不可用时自动透明回退 Gemini 网页版；也可用 `--engine flow|gemini` 覆写；`resume` 续聊改图自动锁定 Gemini 网页版）：\n"
         "```powershell\n"
         f'& "{cli_str}" image --host-agent {ag} --cwd "<工作区路径>" --output-dir "outputs/storyboard" --filename "shot_01" --aspect "16:9" --task-file "<prompt.md>" --format json\n'
         f'# 带人设/风格参考图出下一镜（可重复传 --attach）：\n'
         f'& "{cli_str}" image --host-agent {ag} --cwd "<工作区路径>" --output-dir "outputs/storyboard" --filename "shot_02" --aspect "16:9" --attach "<ref.png>" --task-file "<prompt2.md>" --format json\n'
-        f'# 原会话局部改图（自动继承 image 模式与 output_dir）：\n'
+        f'# 原会话局部改图（自动走 Gemini Web 并继承 output_dir）：\n'
         f'& "{cli_str}" resume <task_id|last> --host-agent {ag} --cwd "<工作区路径>" --filename "shot_01_v2" --task "把光线改为温暖黄昏" --format json\n'
         "```\n"
-        "7. **强制透明汇报与省 Token 读报告**：每次委派完成后向用户汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level`、`downgraded`（出图任务汇报 `images[]` 的本地路径与分辨率）；若 `\"downgraded\": true` 或存在 `mode_escalated_reason` / `ui_mode_fallback_reason`，必须如实说明。查看报告时遵循 `report_read_hint`（`short_report_read_full` 一次读完，避免重复切片）。\n"
-        "8. **退出码规范**：`0`=成功（优先读 `summary` / `images[]` 或按需读 `report_path`）；`4`=`needs_human`（提示用户在 WinControl 控制台点击「一键置顶浏览器窗口」完成登录/授权）；`15`=`rate_limited`（尊重冷却或按 `next_steps` 切备用账号接力；若触发媒体熔断可运行 `guard-reset`）。"
+        "7. **双引擎生视频模式（0 积分 Gemini 优先 + Flow 积分硬护栏）**：当用户要求生成短视频或首尾帧动画时，调用 `video` 子命令：\n"
+        "   - 默认遵循控制台 `video_engine`（默认 `gemini_web_first`，0 积分；若命中 5h 限流绝不静默切换扣分 Flow）。\n"
+        "   - **严禁越权扣分红线**：调用 Google Flow 生视频前，**必须**先用 `--no-spend` 读取实时报价与余额并向用户汇报；**绝对禁止**在未经用户明确确认积分消耗前擅自传 `--confirm-credits`！若返回 `charged=\"maybe\"` / `Indeterminate`，**严禁自动重试**。\n"
+        "```powershell\n"
+        f'# 默认 0 积分 Gemini 网页版生视频：\n'
+        f'& "{cli_str}" video --host-agent {ag} --cwd "<工作区路径>" --output-dir "outputs/videos" --filename "clip_01" --task "<prompt>" --format json\n'
+        f'# Google Flow 只读报价演练（0 扣费）：\n'
+        f'& "{cli_str}" video --engine flow --no-spend --model veo_3_1_lite --aspect 16:9 --cwd "<工作区路径>" --task "<prompt>" --format json\n'
+        f'# 仅在用户明确确认积分后，才允许传 --confirm-credits <N> 执行扣分生成：\n'
+        f'& "{cli_str}" video --engine flow --model veo_3_1_lite --max-credits 30 --confirm-credits 10 --image-start "<start.png>" --cwd "<工作区路径>" --task "<prompt>" --format json\n'
+        "```\n"
+        "8. **强制透明汇报与省 Token 读报告**：每次委派完成后向用户汇报 `task_id`、`execution_mode`、`ui_mode`、`thinking_level`、`downgraded`（出图/视频任务汇报 `engine_used`、`fallback_reason`、`quoted_credits`、`images[]`/`videos[]` 的本地路径）；若 `\"downgraded\": true` 或存在 `mode_escalated_reason` / `ui_mode_fallback_reason`，必须如实说明。查看报告时遵循 `report_read_hint`（`short_report_read_full` 一次读完，避免重复切片）。\n"
+        "9. **退出码规范**：`0`=成功（优先读 `summary` / `images[]` / `videos[]` 或按需读 `report_path`）；`2`=配置关闭或积分预算拦截（`credit_guard_blocked`）；`4`=`needs_human`（提示用户在 WinControl 控制台点击「一键置顶浏览器窗口」完成登录/授权）；`15`=`rate_limited`（尊重冷却或按 `next_steps` 切备用账号接力；若触发媒体熔断可运行 `guard-reset`）。"
         f"{host_note}"
     )
 

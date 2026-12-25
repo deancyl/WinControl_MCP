@@ -149,13 +149,13 @@ def resolve_web_session_strategy(
     else:
         eff_thinking = str(pdef["default_thinking_level"])
 
-    if exec_mode == "image_gen":
+    if exec_mode in ("image_gen", "video_gen"):
         img_cd = get_account_image_cooldown(cooldowns, acc_id)
-        default_img_wait = float(dcfg.get("image_timeout_sec", 180) or 180)
+        default_img_wait = float(dcfg.get("video_timeout_sec" if exec_mode == "video_gen" else "image_timeout_sec", 360 if exec_mode == "video_gen" else 180) or (360 if exec_mode == "video_gen" else 180))
         max_wait_sec = float(explicit_max_wait) if (explicit_max_wait is not None and float(explicit_max_wait) > 0) else default_img_wait
-        idle_timeout_sec = float(explicit_idle_timeout) if (explicit_idle_timeout is not None and float(explicit_idle_timeout) > 0) else max(90.0, min(150.0, default_img_wait * 0.75))
+        idle_timeout_sec = float(explicit_idle_timeout) if (explicit_idle_timeout is not None and float(explicit_idle_timeout) > 0) else max(90.0, min(180.0, default_img_wait * 0.75))
         return {
-            "preset": "image_gen",
+            "preset": exec_mode,
             "ui_mode": "chat",
             "thinking_level": "",
             "fallback_chat_thinking_level": "",
@@ -609,8 +609,8 @@ def select_account_and_mode(
         readiness = cdp_driver.probe_account_readiness(a, tunnel_online=tunnel_online, public_url=public_url)
         evaluated.append((a, readiness, eff_cd_rem))
 
-    # 0. Image generation mode: independent of Cloudflare tunnel & DevMode; uses isolated `image` cooldown
-    if requested_mode == "image":
+    # 0. Image/Video generation mode: independent of Cloudflare tunnel & DevMode; uses isolated `image` cooldown
+    if requested_mode in ("image", "video"):
         img_eval = []
         for a in pool:
             acc_id = str(a.get("id", "default"))
@@ -618,9 +618,10 @@ def select_account_and_mode(
             img_eval.append((a, img_cd))
         avail = [x for x in img_eval if x[1] == 0]
         if avail:
-            return avail[0][0], "image_gen", "", ""
+            return avail[0][0], ("video_gen" if requested_mode == "video" else "image_gen"), "", ""
         min_cd = min(x[1] for x in img_eval)
-        return None, "rate_limited", "rate_limited", f"所有可用账号的生图通道均在冷却中，请约 {min_cd} 秒后重试。"
+        ch_lbl = "生视频" if requested_mode == "video" else "生图"
+        return None, "rate_limited", "rate_limited", f"所有可用账号的{ch_lbl}通道均在冷却中，请约 {min_cd} 秒后重试。"
 
     # 1. If user explicitly requested bundle mode
     if requested_mode == "bundle":
@@ -959,7 +960,7 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         "thinking_level": eff_thinking,
         "allow_write": list(args.allow_write or []),
         "forbid_write": list(args.forbid_write or []),
-        "isolate": bool(args.isolate) if eff_mode != "image" else False,
+        "isolate": bool(args.isolate) if eff_mode not in ("image", "video") else False,
         "base_ref": args.base_ref or "HEAD",
         "export_patch_only": bool(args.export_patch_only),
         "attach_files": list(args.attach or []),
@@ -1147,38 +1148,88 @@ def cmd_harvest(args: argparse.Namespace) -> int:
         return 1
 
     port = int(acc.get("cdp_port", 9222) or 9222)
-    tab = cdp_driver.open_or_attach_conversation_tab(port, conv_url)
-    is_media_task = str(task.get("execution_mode") or "").strip().lower() == "image_gen" or str(task.get("requested_mode") or "").strip().lower() == "image"
+    exec_mode_l = str(task.get("execution_mode") or "").strip().lower()
+    req_mode_l = str(task.get("requested_mode") or "").strip().lower()
+    is_video_task = exec_mode_l == "video_gen" or req_mode_l == "video"
+    is_image_task = exec_mode_l == "image_gen" or req_mode_l == "image"
+    is_media_task = is_image_task or is_video_task
     hv_cwd = Path(str(task.get("cwd") or getattr(args, "cwd", "") or os.getcwd())).resolve()
     hv_out_dir: Path | None = None
     if is_media_task:
-        raw_out = str(task.get("output_dir") or dcfg.get("image_output_dir") or "").strip()
-        cand = Path(raw_out) if raw_out else (hv_cwd / "outputs" / "wincontrol_images")
+        default_sub = "wincontrol_videos" if is_video_task else "wincontrol_images"
+        cfg_out_key = "video_output_dir" if is_video_task else "image_output_dir"
+        raw_out = str(task.get("output_dir") or dcfg.get(cfg_out_key) or "").strip()
+        cand = Path(raw_out) if raw_out else (hv_cwd / "outputs" / default_sub)
         if not cand.is_absolute():
             cand = hv_cwd / cand
         hv_out_dir = cand.resolve(strict=False)
         if not is_safe_output_dir(hv_out_dir, app_dir=BASE_DIR):
-            hv_out_dir = (hv_cwd / "outputs" / "wincontrol_images").resolve(strict=False)
-    hv = cdp_driver.harvest_gemini_conversation(
-        ws_url=str(tab["webSocketDebuggerUrl"]),
-        nonce=str(task.get("nonce", "") or ""),
-        wait_finish_sec=float(getattr(args, "wait_finish_sec", 60) or 60),
-        media_mode=is_media_task,
-        output_dir=hv_out_dir,
-        filename_stem=str(task.get("filename") or req_tid),
-        cwd=hv_cwd,
-        expected_aspect=str(task.get("aspect") or ""),
-        prefer_full_size=bool(dcfg.get("image_prefer_full_size", True)),
+            hv_out_dir = (hv_cwd / "outputs" / default_sub).resolve(strict=False)
+
+    import cdp_flow
+
+    is_flow_harvest = (
+        cdp_flow._is_flow_url(conv_url)
+        or str(task.get("engine_used") or "").strip().lower() == "flow"
     )
+    if is_flow_harvest:
+        tab = cdp_flow.open_or_reuse_flow_tab(port, project_url=conv_url)
+        flow_out_dir = hv_out_dir or (hv_cwd / "outputs" / ("wincontrol_videos" if is_video_task else "wincontrol_images")).resolve(strict=False)
+        hv = cdp_flow.harvest_flow_media(
+            ws_url=str(tab["webSocketDebuggerUrl"]),
+            media_kind="video" if is_video_task else "image",
+            output_dir=flow_out_dir,
+            filename_stem=str(task.get("filename") or req_tid),
+            cwd=hv_cwd,
+            expected_aspect=str(task.get("aspect") or ""),
+            wait_finish_sec=float(getattr(args, "wait_finish_sec", 30) or 30),
+        )
+    else:
+        tab = cdp_driver.open_or_attach_conversation_tab(port, conv_url)
+        hv = cdp_driver.harvest_gemini_conversation(
+            ws_url=str(tab["webSocketDebuggerUrl"]),
+            nonce=str(task.get("nonce", "") or ""),
+            wait_finish_sec=float(getattr(args, "wait_finish_sec", 60) or 60),
+            media_mode=is_image_task,
+            output_dir=hv_out_dir,
+            filename_stem=str(task.get("filename") or req_tid),
+            cwd=hv_cwd,
+            expected_aspect=str(task.get("aspect") or ""),
+            prefer_full_size=bool(dcfg.get("image_prefer_full_size", True)),
+        )
     if not hv.get("ok"):
         _print_result(hv, args.format)
         return int(hv.get("exit_code", 1))
 
     existing_summary = str(task.get("summary", "") or "").strip()
     full_md = str(hv.get("raw_reply") or hv.get("reply") or "")
-    hv_imgs = list(hv.get("images") or []) if is_media_task else None
+    hv_imgs = list(hv.get("images") or []) if (is_image_task or (is_flow_harvest and not is_video_task)) else None
+    hv_vids = list(hv.get("videos") or []) if is_video_task else None
+    hv_engine = str(hv.get("engine_used") or ("flow" if is_flow_harvest else "gemini_web"))
+    hv_conv_final = str(hv.get("conversation_url") or conv_url)
     manifest_path_str = ""
-    if is_media_task and hv_imgs:
+    if is_video_task and hv_vids:
+        if not bool(task.get("no_manifest", False)) and not bool(getattr(args, "no_manifest", False)) and hv_out_dir is not None:
+            try:
+                m_path, _ = media_store.update_storyboard_manifest(
+                    hv_out_dir,
+                    cwd=hv_cwd,
+                    task_id=req_tid,
+                    videos=hv_vids,
+                    media_type="video",
+                    engine=hv_engine,
+                    prompt_summary=str(task.get("prompt", "") or ""),
+                    aspect=str(task.get("aspect") or ""),
+                    conversation_url=hv_conv_final,
+                )
+                manifest_path_str = str(m_path)
+            except Exception:
+                manifest_path_str = ""
+        try:
+            receipt_store.mark_harvested(req_tid, images=hv_vids)
+        except Exception as exc:
+            _stderr_warn("harvest_mark_harvested", exc)
+    elif hv_imgs:
         if not bool(task.get("no_manifest", False)) and not bool(getattr(args, "no_manifest", False)) and hv_out_dir is not None:
             try:
                 m_path, _ = media_store.update_storyboard_manifest(
@@ -1186,9 +1237,11 @@ def cmd_harvest(args: argparse.Namespace) -> int:
                     cwd=hv_cwd,
                     task_id=req_tid,
                     images=hv_imgs,
+                    media_type="image",
+                    engine=hv_engine,
                     prompt_summary=str(task.get("prompt", "") or ""),
                     aspect=str(task.get("aspect") or ""),
-                    conversation_url=conv_url,
+                    conversation_url=hv_conv_final,
                 )
                 manifest_path_str = str(m_path)
             except Exception:
@@ -1197,23 +1250,35 @@ def cmd_harvest(args: argparse.Namespace) -> int:
             receipt_store.mark_harvested(req_tid, images=hv_imgs)
         except Exception as exc:
             _stderr_warn("harvest_mark_harvested", exc)
+
     hv_summary = existing_summary or str(hv.get("reply", ""))
-    if is_media_task and hv_imgs:
+    hv_files_changed: list[str] = list(task.get("files_changed") or [])
+    if is_video_task and hv_vids:
+        vid_paths = [str(v.get("path", "")) for v in hv_vids if v.get("path")]
+        hv_files_changed = vid_paths or hv_files_changed
+        hv_summary = f"已拾取 {len(hv_vids)} 个视频（引擎：{hv_engine}），保存至：{', '.join(vid_paths)}"
+    elif hv_imgs:
         hv_paths = [str(im.get("path", "")) for im in hv_imgs if im.get("path")]
+        hv_files_changed = hv_paths or hv_files_changed
         first_dim = f"{hv_imgs[0].get('width', 0)}x{hv_imgs[0].get('height', 0)}"
         hv_summary = f"已生成 {len(hv_imgs)} 张图片 ({first_dim})，保存至：{', '.join(hv_paths)}"
-    gw.report_done({
+
+    report_payload: dict[str, Any] = {
         "task_id": req_tid,
         "status": "completed",
         "summary": hv_summary,
         "full_markdown": full_md,
-        "files_changed": [str(im.get("path", "")) for im in (hv_imgs or []) if im.get("path")] or list(task.get("files_changed") or []),
+        "files_changed": hv_files_changed,
         "commands_run": list(task.get("commands_run") or []),
         "next_steps": str(task.get("next_steps") or ""),
         "images": hv_imgs,
         "manifest_path": manifest_path_str,
+        "engine_used": hv_engine,
         "exit_code": 0,
-    })
+    }
+    if hv_vids is not None:
+        report_payload["videos"] = hv_vids
+    gw.report_done(report_payload)
     ok_f, f_res = gw.get_task(req_tid)
     report = (f_res.get("report") if ok_f and isinstance(f_res, dict) else None) or hv
     _print_result(report, args.format)
@@ -1283,6 +1348,37 @@ def cmd_image(args: argparse.Namespace) -> int:
     setattr(args, "preset", "inherit")
     setattr(args, "ui_mode", "chat")
     setattr(args, "thinking_level", "inherit")
+    return cmd_delegate(args)
+
+
+def cmd_video(args: argparse.Namespace) -> int:
+    """Shortcut command for video generation mode (`wincontrol video ...`)."""
+    setattr(args, "mode", "video")
+    setattr(args, "isolate", False)
+    setattr(args, "base_ref", "HEAD")
+    setattr(args, "export_patch_only", False)
+    setattr(args, "allow_write", [])
+    setattr(args, "forbid_write", [])
+    setattr(args, "verify", "")
+    setattr(args, "context_file", [])
+    setattr(args, "skill", [])
+    setattr(args, "preset", "inherit")
+    setattr(args, "ui_mode", "chat")
+    setattr(args, "thinking_level", "inherit")
+    setattr(args, "resume", "")
+    setattr(args, "resume_url", "")
+    setattr(args, "style", "")
+    setattr(args, "no_text", False)
+    if not hasattr(args, "no_manifest"):
+        setattr(args, "no_manifest", False)
+    if not hasattr(args, "attach"):
+        setattr(args, "attach", [])
+    if not hasattr(args, "attach_any"):
+        setattr(args, "attach_any", False)
+    if not hasattr(args, "detach"):
+        setattr(args, "detach", False)
+    if not hasattr(args, "idle_timeout_sec"):
+        setattr(args, "idle_timeout_sec", None)
     return cmd_delegate(args)
 
 
@@ -1801,12 +1897,13 @@ def build_parser() -> argparse.ArgumentParser:
     prs.set_defaults(func=cmd_resume)
 
     # image (shortcut for --mode image)
-    pimg = sub.add_parser("image", help="Generate images via Gemini Web Create image mode and save directly into workspace")
+    pimg = sub.add_parser("image", help="Generate images via Google Flow (0-credit default) or Gemini Web and save directly into workspace")
     pimg.add_argument("--task", default="", help="Inline image prompt")
     pimg.add_argument("--task-file", default="", help="Read image prompt from UTF-8 file")
     pimg.add_argument("--cwd", default="", help="Target workspace directory")
     pimg.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/workbuddy/cursor/cli)")
     pimg.add_argument("--account", default="auto", help="Account ID/label or 'auto'")
+    pimg.add_argument("--engine", choices=["auto", "flow", "gemini"], default="auto", help="Image engine: auto (follows config image_engine, default flow_first), flow, or gemini")
     pimg.add_argument("--model", default="", help="Optional comma-separated model candidates")
     pimg.add_argument("--output-dir", default="", help="Output directory (relative to --cwd or absolute; default <cwd>/outputs/wincontrol_images)")
     pimg.add_argument("--filename", default="", help="Output filename stem (auto-numbered if exists)")
@@ -1816,12 +1913,36 @@ def build_parser() -> argparse.ArgumentParser:
     pimg.add_argument("--no-manifest", action="store_true", help="Skip updating storyboard_manifest.json")
     pimg.add_argument("--attach", action="append", default=[], help="Reference image path (repeatable)")
     pimg.add_argument("--attach-any", action="store_true", help="Allow attaching reference images outside workspace roots")
-    pimg.add_argument("--resume", default="", help="Resume an existing image conversation by task_id or 'last'")
+    pimg.add_argument("--resume", default="", help="Resume an existing image conversation by task_id or 'last' (forces gemini_web)")
     pimg.add_argument("--detach", action="store_true", help="Run in background worker and return task_id immediately")
     pimg.add_argument("--max-wait-sec", type=int, default=None)
     pimg.add_argument("--idle-timeout-sec", type=int, default=None)
     pimg.add_argument("--format", choices=["json", "text"], default="json")
     pimg.set_defaults(func=cmd_image)
+
+    # video (dual-engine video generation with credit guardrails)
+    pvid = sub.add_parser("video", help="Generate videos via Gemini Web (0-credit default) or Google Flow (explicit credit guard)")
+    pvid.add_argument("--task", default="", help="Inline video prompt")
+    pvid.add_argument("--task-file", default="", help="Read video prompt from UTF-8 file")
+    pvid.add_argument("--cwd", default="", help="Target workspace directory")
+    pvid.add_argument("--host-agent", default="cli", help="Caller agent name (antigravity/codex/claude/trae/workbuddy/cursor/cli)")
+    pvid.add_argument("--account", default="auto", help="Account ID/label or 'auto'")
+    pvid.add_argument("--engine", choices=["auto", "gemini", "flow"], default="auto", help="Video engine: auto (follows config video_engine), gemini (0 credits), or flow (credit-billed)")
+    pvid.add_argument("--model", default="", help="Flow video model (veo_3_1_lite / omni_1_2_flash_720p / omni_1_2_flash_360p)")
+    pvid.add_argument("--aspect", default="16:9", help="Video aspect ratio (16:9 or 9:16)")
+    pvid.add_argument("--image-start", default="", help="Optional start-frame image path")
+    pvid.add_argument("--image-end", default="", help="Optional end-frame image path")
+    pvid.add_argument("--attach", action="append", default=[], help="Optional ingredient/reference image path (repeatable)")
+    pvid.add_argument("--attach-any", action="store_true", help="Allow attaching reference images outside workspace roots")
+    pvid.add_argument("--output-dir", default="", help="Output directory (relative to --cwd or absolute; default <cwd>/outputs/wincontrol_videos)")
+    pvid.add_argument("--filename", default="", help="Output filename stem")
+    pvid.add_argument("--max-credits", type=int, default=None, help="Hard per-call Flow credit ceiling (default from config: 30)")
+    pvid.add_argument("--confirm-credits", type=int, default=None, help="Explicit user-confirmed credit allowance for Flow video generation")
+    pvid.add_argument("--no-spend", action="store_true", help="Dry-run: read live Flow credit quote & balance without clicking Start generation")
+    pvid.add_argument("--no-manifest", action="store_true", help="Skip updating storyboard_manifest.json")
+    pvid.add_argument("--max-wait-sec", type=int, default=None)
+    pvid.add_argument("--format", choices=["json", "text"], default="json")
+    pvid.set_defaults(func=cmd_video)
 
     # guard-reset (reset MediaPacingGuard soft-failure circuit breaker)
     pgr = sub.add_parser("guard-reset", help="Reset MediaPacingGuard soft-failure circuit breaker")

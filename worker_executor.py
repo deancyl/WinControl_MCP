@@ -57,6 +57,67 @@ class _WorkerRuntime:
     is_resume_turn: bool = False
     resume_conv_url: str = ""
     resume_exp_cid: str = ""
+    image_engine_policy: str = "flow_first"
+    video_engine_policy: str = "gemini_web_first"
+    video_model: str = "veo_3_1_lite"
+    video_resolution: str = "720p"
+    video_out_dir: Path | None = None
+    video_filename_stem: str = ""
+    video_image_start: Path | None = None
+    video_image_end: Path | None = None
+    video_max_credits: int = 30
+    video_confirm_credits: int | None = None
+    video_confirm_before_spend: bool = True
+    video_no_spend: bool = False
+
+
+FLOW_FALLBACK_ERROR_CODES = frozenset({
+    "flow_geo_blocked",
+    "flow_auth_required",
+    "flow_quota_exhausted",
+    "flow_ui_unavailable",
+    "flow_submit_not_accepted",
+})
+
+
+def _resolve_image_engine_policy(args: argparse.Namespace, dcfg: dict[str, Any], is_resume: bool) -> str:
+    """Resolve effective image engine policy: resume forces gemini_web; CLI --engine overrides config."""
+    if is_resume:
+        return "gemini_web"
+    cli_eng = str(getattr(args, "engine", "") or "auto").strip().lower()
+    if cli_eng == "flow":
+        return "flow_only"
+    if cli_eng in ("gemini", "gemini_web"):
+        return "gemini_web"
+    if cli_eng in ("flow_first", "flow_only"):
+        return cli_eng
+    cfg_eng = str(dcfg.get("image_engine", "flow_first") or "flow_first").strip().lower()
+    if cfg_eng in ("flow_first", "gemini_web", "flow_only"):
+        return cfg_eng
+    return "flow_first"
+
+
+def _resolve_video_engine_policy(args: argparse.Namespace, dcfg: dict[str, Any]) -> str:
+    """Resolve effective video engine policy: CLI --engine overrides config delegate.video_engine."""
+    cli_eng = str(getattr(args, "engine", "") or "auto").strip().lower()
+    if cli_eng == "flow":
+        return "flow"
+    if cli_eng in ("gemini", "gemini_web", "gemini_web_first"):
+        return "gemini_web_first"
+    cfg_eng = str(dcfg.get("video_engine", "gemini_web_first") or "gemini_web_first").strip().lower()
+    if cfg_eng in ("gemini_web_first", "off", "flow"):
+        return cfg_eng
+    return "gemini_web_first"
+
+
+def _normalize_flow_video_model_and_res(raw_model: str, dcfg: dict[str, Any]) -> tuple[str, str]:
+    m = str(raw_model or dcfg.get("flow_video_model", "veo_3_1_lite") or "veo_3_1_lite").strip()
+    low = m.lower()
+    if low == "omni_1_2_flash_360p":
+        return "omni_1_2_flash_360p", "360p"
+    if low == "omni_1_2_flash_720p":
+        return "omni_1_2_flash_720p", "720p"
+    return m, "720p"
 
 
 def _prepare_worker_worktree(
@@ -494,6 +555,9 @@ def _finalize_image_gen_turn(
                 cwd=ctx.effective_cwd,
                 task_id=ctx.task_id,
                 images=saved_imgs,
+                media_type="image",
+                engine=str(turn.get("engine_used") or "gemini_web"),
+                estimated_credits=turn.get("quoted_credits"),
                 prompt_summary=str(task.get("prompt", "") or ""),
                 aspect=ctx.image_aspect,
                 conversation_url=str(turn.get("conversation_url") or ""),
@@ -518,9 +582,348 @@ def _finalize_image_gen_turn(
         "images": saved_imgs,
         "manifest_path": manifest_path_str,
         "image_tool_activated": turn.get("image_tool_activated"),
+        "engine_used": str(turn.get("engine_used") or "gemini_web"),
+        "fallback_reason": str(turn.get("fallback_reason") or ""),
+        "quoted_credits": turn.get("quoted_credits"),
         "exit_code": 0,
     })
-    stderr_fn(f"completed task={ctx.task_id} mode=image_gen images={len(saved_imgs)} elapsed={int(time.monotonic() - ctx.exec_started_mono)}s")
+    stderr_fn(f"completed task={ctx.task_id} mode=image_gen engine={turn.get('engine_used', 'gemini_web')} images={len(saved_imgs)} elapsed={int(time.monotonic() - ctx.exec_started_mono)}s")
+    return 0
+
+
+def _try_flow_image_turn(
+    ctx: _WorkerRuntime,
+    task: dict[str, Any],
+    gw: _cli().GatewayClient,
+    stderr_fn: Callable[[str], None],
+    emit_notice: Callable[[str], None],
+) -> tuple[dict[str, Any] | None, str]:
+    """Attempt Flow image generation. Returns (turn_dict, '') if terminal, or (None, fallback_reason) to fall back to Gemini Web."""
+    import cdp_flow
+
+    def _on_hb() -> None:
+        gw.update_task({"task_id": ctx.task_id, "heartbeat": True})
+        now_m = time.monotonic()
+        if (now_m - float(ctx.live_prog.get("last_stderr_mono", 0.0))) >= 30.0:
+            ctx.live_prog["last_stderr_mono"] = now_m
+            elapsed = int(now_m - ctx.exec_started_mono)
+            mdl = str(ctx.live_prog.get("model") or "Nano Banana 3")
+            stderr_fn(f"running task={ctx.task_id} elapsed={elapsed}s engine=flow model={mdl}")
+
+    def _on_conv(url: str) -> None:
+        if not url:
+            return
+        gw.update_task({"task_id": ctx.task_id, "conversation_url": url, "engine_used": "flow"})
+        try:
+            _cli().media_store.MediaReceiptStore(_cli().RUNTIME_DIR).record_pending(
+                task_id=ctx.task_id,
+                account_id=ctx.acc_id,
+                conversation_url=url,
+                cwd=str(ctx.effective_cwd),
+                output_dir=str(ctx.image_out_dir or ""),
+                filename=ctx.image_filename_stem,
+                aspect=ctx.image_aspect,
+                prompt=str(task.get("prompt", "") or ""),
+            )
+        except Exception as exc:
+            _cli()._stderr_warn("flow_media_record_pending", exc)
+
+    def _clear_pending_receipt() -> None:
+        try:
+            _cli().media_store.MediaReceiptStore(_cli().RUNTIME_DIR).clear_receipt(ctx.task_id)
+        except Exception as exc:
+            _cli()._stderr_warn("flow_media_clear_pending", exc)
+
+    try:
+        tab = cdp_flow.open_or_reuse_flow_tab(ctx.port)
+        ws_url = str(tab.get("webSocketDebuggerUrl") or "")
+        if not ws_url:
+            reason = "flow_ui_unavailable"
+            if ctx.image_engine_policy == "flow_first":
+                emit_notice(f"Google Flow 标签页未就绪 ({reason})，自动回退 Gemini 网页版继续出图。")
+                return None, reason
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "engine_used": "flow",
+                "error_code": reason,
+                "charged": "no",
+                "next_action": "retry",
+                "error": "无法打开 Google Flow 标签页（flow_ui_unavailable）",
+            }, ""
+        turn = cdp_flow.run_flow_image_turn(
+            ws_url=ws_url,
+            prompt=ctx.web_prompt,
+            attach_files=ctx.all_attaches or None,
+            aspect=ctx.image_aspect or "16:9",
+            count=1,
+            output_dir=ctx.image_out_dir,
+            filename_stem=ctx.image_filename_stem,
+            cwd=ctx.effective_cwd,
+            max_credits=0,
+            timeout_sec=float(ctx.strategy.get("max_wait_sec", 240.0) or 240.0),
+            task_id=ctx.task_id,
+            on_heartbeat=_on_hb,
+            on_conversation_url=_on_conv,
+        )
+    except Exception as exc:
+        _clear_pending_receipt()
+        err_code = "flow_ui_unavailable"
+        if ctx.image_engine_policy == "flow_first":
+            emit_notice(f"Google Flow 调用异常 ({exc})，自动回退 Gemini 网页版继续出图。")
+            return None, err_code
+        return {
+            "status": "failed",
+            "exit_code": 1,
+            "engine_used": "flow",
+            "error_code": err_code,
+            "charged": "no",
+            "next_action": "retry",
+            "error": f"Google Flow 出图异常：{exc}",
+        }, ""
+
+    turn.setdefault("engine_used", "flow")
+    upd_flow: dict[str, Any] = {"task_id": ctx.task_id, "engine_used": "flow"}
+    if turn.get("resolved_model"):
+        ctx.live_prog["model"] = str(turn["resolved_model"])
+        upd_flow["resolved_model"] = str(turn["resolved_model"])
+    if turn.get("conversation_url"):
+        upd_flow["conversation_url"] = str(turn["conversation_url"])
+    gw.update_task(upd_flow)
+
+    if turn.get("status") == "completed":
+        return turn, ""
+
+    err_code = str(turn.get("error_code") or "").strip()
+    submit_state = str(turn.get("submit_state") or "").strip()
+    will_fallback = ctx.image_engine_policy == "flow_first" and err_code in FLOW_FALLBACK_ERROR_CODES
+
+    # Only keep pending receipt if actually submitted and timed out / indeterminate
+    if will_fallback or submit_state in ("NotSent", "RefusedNotBilled"):
+        _clear_pending_receipt()
+
+    if will_fallback:
+        emit_notice(f"Google Flow 不可用 ({err_code})，透明回退 Gemini 网页版继续出图。")
+        stderr_fn(f"image_fallback task={ctx.task_id} from=flow to=gemini_web reason={err_code}")
+        return None, err_code
+
+    return turn, ""
+
+
+def _execute_video_gen_branch(
+    ctx: _WorkerRuntime,
+    task: dict[str, Any],
+    args: argparse.Namespace,
+    dcfg: dict[str, Any],
+    gw: _cli().GatewayClient,
+    validated_attaches: list[Path],
+    stderr_fn: Callable[[str], None],
+) -> int:
+    """Execute `video_gen` mode with fail-closed budget & no-retry guards."""
+    raw_out = str(task.get("output_dir") or dcfg.get("video_output_dir") or "").strip()
+    if raw_out:
+        cand_out = Path(raw_out)
+        if not cand_out.is_absolute():
+            cand_out = ctx.effective_cwd / cand_out
+    else:
+        cand_out = ctx.effective_cwd / "outputs" / "wincontrol_videos"
+    ctx.video_out_dir = cand_out.resolve(strict=False)
+    if not _cli().is_safe_output_dir(ctx.video_out_dir, app_dir=_cli().BASE_DIR):
+        raise RuntimeError(f"非法的视频保存目录（安全拦截）：{ctx.video_out_dir}；请指定工程内的合法子目录。")
+    ctx.video_filename_stem = str(task.get("filename") or "").strip() or ctx.task_id
+
+    policy = ctx.video_engine_policy
+    if policy == "off":
+        msg = (
+            "自动生视频当前已关闭（video_engine='off'）。"
+            "请在控制台「系统设置 -> 画图、视频与看图」开启生视频引擎，或在命令中显式传入 `--engine gemini` 或 `--engine flow`。"
+        )
+        gw.report_done({
+            "task_id": ctx.task_id,
+            "status": "failed",
+            "error_code": "video_engine_disabled",
+            "charged": "no",
+            "next_action": "enable_video_engine",
+            "error": msg,
+            "exit_code": 2,
+        })
+        return 2
+
+    def _on_hb() -> None:
+        gw.update_task({"task_id": ctx.task_id, "heartbeat": True})
+
+    def _on_conv(url: str) -> None:
+        if url:
+            gw.update_task({"task_id": ctx.task_id, "conversation_url": url})
+
+    prompt_txt = str(task.get("prompt") or "").strip()
+    timeout_v = float(getattr(args, "max_wait_sec", None) or 360.0)
+
+    if policy == "gemini_web_first":
+        import cdp_media
+
+        tab = _cli().cdp_driver.open_or_reuse_gemini_tab(
+            ctx.port,
+            ctx.authuser,
+            new_chat=True,
+            browser_mode=ctx.bmode,
+            force_new_tab=False,
+        )
+        ws_url = str(tab.get("webSocketDebuggerUrl") or "")
+        if not ws_url:
+            raise RuntimeError("无法打开 Gemini 网页标签页执行生视频")
+        all_att = list(validated_attaches)
+        if ctx.video_image_start and ctx.video_image_start not in all_att:
+            all_att.insert(0, ctx.video_image_start)
+        turn = cdp_media.run_gemini_video_turn(
+            ws_url=ws_url,
+            prompt=prompt_txt,
+            attach_files=all_att or None,
+            output_dir=ctx.video_out_dir,
+            filename_stem=ctx.video_filename_stem,
+            cwd=ctx.effective_cwd,
+            timeout_sec=timeout_v,
+            task_id=ctx.task_id,
+            on_heartbeat=_on_hb,
+            on_conversation_url=_on_conv,
+        )
+        if turn.get("error_code") == "gemini_5h_rate_limited":
+            # Never silently switch to credit-spending Flow; return explicit command for user confirmation
+            hint_cmd = (
+                f'wincontrol video --engine flow --model {ctx.video_model} '
+                f'--max-credits {ctx.video_max_credits} --no-spend --cwd "{ctx.effective_cwd}" --task "..."'
+            )
+            err_msg = (
+                f"{turn.get('error') or 'Gemini 网页版已触发 5 小时生视频算力限流（0 积分，未扣费）。'} "
+                f"出于防误扣积分保护，未自动切换至 Google Flow。如需改用 Flow，请先用 `--no-spend` 查价或显式传 `--engine flow --confirm-credits <N>`：{hint_cmd}"
+            )
+            gw.report_done({
+                "task_id": ctx.task_id,
+                "status": "rate_limited",
+                "error_code": "gemini_5h_rate_limited",
+                "engine_used": "gemini_web",
+                "quoted_credits": 0,
+                "charged": "no",
+                "next_action": "wait_or_switch_flow",
+                "error": err_msg,
+                "next_steps": hint_cmd,
+                "exit_code": 15,
+            })
+            return 15
+    else:
+        import cdp_flow
+
+        tab = cdp_flow.open_or_reuse_flow_tab(ctx.port)
+        ws_url = str(tab.get("webSocketDebuggerUrl") or "")
+        if not ws_url:
+            raise RuntimeError("无法打开 Google Flow 标签页执行生视频")
+        turn = cdp_flow.run_flow_video_turn(
+            ws_url=ws_url,
+            prompt=prompt_txt,
+            model=ctx.video_model,
+            aspect=ctx.image_aspect or "16:9",
+            resolution=ctx.video_resolution,
+            count=1,
+            image_start=ctx.video_image_start,
+            image_end=ctx.video_image_end,
+            ingredients=validated_attaches or None,
+            output_dir=ctx.video_out_dir,
+            filename_stem=ctx.video_filename_stem,
+            cwd=ctx.effective_cwd,
+            max_credits=ctx.video_max_credits,
+            confirm_credits=ctx.video_confirm_credits,
+            confirm_before_spend=ctx.video_confirm_before_spend,
+            no_spend=ctx.video_no_spend,
+            timeout_sec=timeout_v,
+            task_id=ctx.task_id,
+            on_heartbeat=_on_hb,
+            on_conversation_url=_on_conv,
+        )
+
+    # Persist metadata
+    upd_v: dict[str, Any] = {"task_id": ctx.task_id}
+    for k in ("conversation_url", "resolved_model", "engine_used", "quoted_credits", "credit_balance", "submit_state", "charged", "next_action"):
+        if turn.get(k) is not None and turn.get(k) != "":
+            upd_v[k] = turn[k]
+    if len(upd_v) > 1:
+        gw.update_task(upd_v)
+
+    # Dry-run quote (`--no-spend`)
+    if turn.get("dry_run") and turn.get("status") == "completed":
+        q_val = turn.get("quoted_credits")
+        bal_val = turn.get("credit_balance")
+        summary = f"只读报价演练完成（未点击生成，0 扣费）：预计消耗 {q_val} 积分，当前余额 {bal_val}。"
+        gw.report_done({
+            "task_id": ctx.task_id,
+            "status": "completed",
+            "summary": summary,
+            "engine_used": turn.get("engine_used", "flow"),
+            "quoted_credits": q_val,
+            "credit_balance": bal_val,
+            "charged": "no",
+            "next_action": str(turn.get("next_action") or "confirm_or_run"),
+            "dry_run": True,
+            "exit_code": 0,
+        })
+        return 0
+
+    # Non-completed (never auto-retry if INDETERMINATE / charged == "maybe")
+    if turn.get("status") != "completed":
+        err_code = str(turn.get("error_code") or "video_gen_failed")
+        charged = str(turn.get("charged") or "no")
+        submit_state = str(turn.get("submit_state") or "")
+        exit_c = 2 if err_code == "credit_guard_blocked" else int(turn.get("exit_code", 1) or 1)
+        gw.report_done({
+            "task_id": ctx.task_id,
+            "status": "failed",
+            "error_code": err_code,
+            "engine_used": turn.get("engine_used", policy),
+            "quoted_credits": turn.get("quoted_credits"),
+            "credit_balance": turn.get("credit_balance"),
+            "submit_state": submit_state,
+            "charged": charged,
+            "next_action": str(turn.get("next_action") or ("reconcile" if charged == "maybe" else "retry")),
+            "error": str(turn.get("error") or "视频生成失败"),
+            "exit_code": exit_c,
+        })
+        return exit_c
+
+    saved_vids = list(turn.get("videos") or [])
+    manifest_path_str = ""
+    if saved_vids and not bool(task.get("no_manifest", False)) and ctx.video_out_dir is not None:
+        try:
+            m_path, _ = _cli().media_store.update_storyboard_manifest(
+                ctx.video_out_dir,
+                cwd=ctx.effective_cwd,
+                task_id=ctx.task_id,
+                videos=saved_vids,
+                media_type="video",
+                engine=str(turn.get("engine_used") or policy),
+                estimated_credits=turn.get("quoted_credits"),
+                prompt_summary=prompt_txt,
+                aspect=ctx.image_aspect,
+                conversation_url=str(turn.get("conversation_url") or ""),
+            )
+            manifest_path_str = str(m_path)
+        except Exception as exc:
+            _cli()._stderr_warn("storyboard_manifest_video", exc)
+
+    vid_paths = [str(v.get("path", "")) for v in saved_vids if v.get("path")]
+    vid_summary = f"已生成 {len(saved_vids)} 个视频（引擎：{turn.get('engine_used', policy)}），保存至：{', '.join(vid_paths)}"
+    gw.report_done({
+        "task_id": ctx.task_id,
+        "status": "completed",
+        "summary": vid_summary,
+        "full_markdown": f"# WinControl 生视频结果 ({ctx.task_id})\n\n" + "\n".join(f"- `{p}`" for p in vid_paths),
+        "files_changed": vid_paths,
+        "videos": saved_vids,
+        "manifest_path": manifest_path_str,
+        "engine_used": turn.get("engine_used", policy),
+        "quoted_credits": turn.get("quoted_credits"),
+        "charged": str(turn.get("charged") or "no"),
+        "exit_code": 0,
+    })
+    stderr_fn(f"completed task={ctx.task_id} mode=video_gen engine={turn.get('engine_used', policy)} videos={len(saved_vids)} elapsed={int(time.monotonic() - ctx.exec_started_mono)}s")
     return 0
 
 
@@ -706,6 +1109,18 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         is_resume_turn=bool(resume_conv_url and resume_exp_cid),
         resume_conv_url=resume_conv_url,
         resume_exp_cid=resume_exp_cid,
+        image_engine_policy=_resolve_image_engine_policy(args, dcfg, bool(resume_conv_url and resume_exp_cid)),
+        video_engine_policy=_resolve_video_engine_policy(args, dcfg),
+        video_model=_normalize_flow_video_model_and_res(str(getattr(args, "model", "") or ""), dcfg)[0],
+        video_resolution=_normalize_flow_video_model_and_res(str(getattr(args, "model", "") or ""), dcfg)[1],
+        video_max_credits=int(
+            getattr(args, "max_credits", None)
+            if getattr(args, "max_credits", None) is not None
+            else (dcfg.get("flow_video_max_credits", 30) or 30)
+        ),
+        video_confirm_credits=getattr(args, "confirm_credits", None),
+        video_confirm_before_spend=bool(dcfg.get("flow_video_confirm_before_spend", True)),
+        video_no_spend=bool(getattr(args, "no_spend", False)),
     )
 
     try:
@@ -727,6 +1142,28 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             redactor=redactor,
             attach_any=bool(getattr(args, "attach_any", False)),
         )
+        if exec_mode == "video_gen":
+            raw_start = str(getattr(args, "image_start", "") or "").strip()
+            raw_end = str(getattr(args, "image_end", "") or "").strip()
+            if raw_start:
+                st_list = _cli().cdp_driver.validate_attach_files(
+                    [raw_start],
+                    allowed_roots=eff_attach_roots,
+                    app_dir=_cli().BASE_DIR,
+                    redactor=redactor,
+                    attach_any=bool(getattr(args, "attach_any", False)),
+                )
+                ctx.video_image_start = st_list[0] if st_list else None
+            if raw_end:
+                end_list = _cli().cdp_driver.validate_attach_files(
+                    [raw_end],
+                    allowed_roots=eff_attach_roots,
+                    app_dir=_cli().BASE_DIR,
+                    redactor=redactor,
+                    attach_any=bool(getattr(args, "attach_any", False)),
+                )
+                ctx.video_image_end = end_list[0] if end_list else None
+            return _execute_video_gen_branch(ctx, task, args, dcfg, gw, validated_attaches, _stderr_progress)
 
         gw.update_task({
             "task_id": task_id,
@@ -751,23 +1188,34 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
 
         model_cands = list(task.get("model_candidates") or dcfg.get("default_model_candidates") or _cli().DEFAULT_MODEL_CANDIDATES)
         cbs = _make_worker_callbacks(ctx, task, gw, human_grace_sec, _stderr_progress)
-        turn = _cli()._run_turn_with_self_heal(
-            acc_id=ctx.acc_id,
-            strategy=ctx.strategy,
-            model_cands=model_cands,
-            open_tab_fn=cbs["open_tab"],
-            run_turn_fn=cbs["run_one_turn"],
-            set_cooldown_fn=lambda k, sec, r: gw.set_cooldown(k, sec, r),
-            notice_fn=_emit_notice,
-            is_resume=ctx.is_resume_turn,
-            cooldown_channel="image" if exec_mode == "image_gen" else "",
-            can_retry_send_not_submitted_fn=cbs["can_retry_send"],
-        )
-        turn = _maybe_failover_worker_account(
-            ctx, cfg, task, args, gw, turn,
-            tunnel_ok=tunnel_ok, chrome_path=chrome_path, model_cands=model_cands,
-            cbs=cbs, emit_notice=_emit_notice, stderr_fn=_stderr_progress,
-        )
+
+        fallback_reason = ""
+        turn: dict[str, Any] | None = None
+        if exec_mode == "image_gen" and ctx.image_engine_policy in ("flow_first", "flow_only"):
+            turn, fallback_reason = _try_flow_image_turn(ctx, task, gw, _stderr_progress, _emit_notice)
+
+        if turn is None:
+            turn = _cli()._run_turn_with_self_heal(
+                acc_id=ctx.acc_id,
+                strategy=ctx.strategy,
+                model_cands=model_cands,
+                open_tab_fn=cbs["open_tab"],
+                run_turn_fn=cbs["run_one_turn"],
+                set_cooldown_fn=lambda k, sec, r: gw.set_cooldown(k, sec, r),
+                notice_fn=_emit_notice,
+                is_resume=ctx.is_resume_turn,
+                cooldown_channel="image" if exec_mode == "image_gen" else "",
+                can_retry_send_not_submitted_fn=cbs["can_retry_send"],
+            )
+            turn = _maybe_failover_worker_account(
+                ctx, cfg, task, args, gw, turn,
+                tunnel_ok=tunnel_ok, chrome_path=chrome_path, model_cands=model_cands,
+                cbs=cbs, emit_notice=_emit_notice, stderr_fn=_stderr_progress,
+            )
+            if exec_mode == "image_gen":
+                turn.setdefault("engine_used", "gemini_web")
+                if fallback_reason:
+                    turn["fallback_reason"] = fallback_reason
 
         model_downgraded_reason = str(
             turn.get("model_downgraded_reason")

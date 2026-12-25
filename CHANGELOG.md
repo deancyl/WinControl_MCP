@@ -4,6 +4,32 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.5.7] - 2026-12-25
+
+### Google Flow + Gemini Web 双引擎生图/生视频与合规积分护栏 (`cdp_flow.py`, `cdp_media.py`, `worker_executor.py`, `delegate_cli.py`, `media_store.py`, `host_skills_installer.py`, `settings_presets.py`, `qt_tab_settings.py`)
+- **画图默认走 Google Flow（0 积分，不占 Gemini 5h 对话额度）**：
+  - `wincontrol image` 新增 `--engine auto|flow|gemini`，默认策略 `flow_first`：优先复用托管 Chromium 登录态走 `flow.google.com`（实测 `Nano Banana 3` 生图显示 `0 credits`），遇到地区/配额/登录/UI 不可用或提交未生效时透明回退 Gemini 网页版；`wincontrol resume` 续聊改图自动走 Gemini 网页版保留原会话上下文。
+  - 新增 `wincontrol video` 子命令，支持 Gemini 网页版 0 积分通道（`Create video`，受 5h 算力窗口限制，约 3–5 条/窗）与 Google Flow 通道（实测 `Veo 3.1 - Lite` / `Omni 1.2 Flash`，支持首尾帧与参考图）；命中 Gemini 5h 限流时绝不静默切换付费 Flow。
+- **100% 合规纯标准库 CDP 驱动 + 4 项积分防误烧硬护栏**：
+  - 新建独立模块 `cdp_flow.py`（零 Playwright/Patchright、零 Cookie 解密、零 reCAPTCHA 刷取、零私有 RPC 重放），直接基于现有 `cdp_protocol` 驱动真实 Angular Material 页面。
+  - 内建 4 项工程级积分护栏：`NotSent` / `Accepted` / `RefusedNotBilled` / `Indeterminate` 4 态防重发状态机（扣分任务点击即进入 `Indeterminate`，绝不自动重试）；提交前实时读取 `Generating will use N credits` 报价并对比 `max_credits` 与 `--confirm-credits`（未确认或超预算 fail-closed 拦截）；支持 `--no-spend` 零扣费报价演练；输出数量默认强制 `x1` 防误双倍扣分。
+- **控制台设置页升级为「画图、视频与看图」**：
+  - `settings_presets.py` 新增 `IMAGE_ENGINE_PRESETS`、`VIDEO_ENGINE_PRESETS`、`FLOW_VIDEO_MODEL_PRESETS`（白话 + 官方参考积分锚点）；将 `video_engine`、`flow_video_model`、`flow_video_max_credits`、`flow_video_confirm_before_spend` 加入 `FORBIDDEN_SCENE_KEYS`，确保切换顶部「一键选个使用习惯」绝不会意外开启扣分视频。
+  - `qt_tab_settings.py` 新增引擎下拉框与动态展开的 Google Flow 视频子面板（默认模型、单次积分上限默认 30、显式确认勾选与实时扣分警示）；修复 `_flow_video_frame` 纵向边框重叠问题。
+  - `media_store.py` 向后兼容扩展 `storyboard_manifest.json`，可选记录 `media_type` / `engine` / `estimated_credits` / `duration_sec`。
+- **真机实测根治 5 项 Flow 线上问题 + 程序内 Skill 一键升级**：
+  - 升级 `dismiss_flow_overlays()` 自动关闭底部 Cookie 横幅 `.glue-cookie-notification-bar`，解决遮挡 `Start generation` 按钮导致的 180s 空等。
+  - 新增点击前 `elementFromPoint` hit-test 遮挡检查与点击后提交生效校验（0 积分生图未生效快失败返回 `flow_submit_not_accepted` 自动回退 Gemini Web）。
+  - 修复 `_download_flow_media_bytes()` 盲点全局第一个 `Download` 按钮的问题，改为按精确 `media_url` 定位单产物卡片（`mediaCount === 1`）并自动选择最高清免费选项（排除含 `credit`/`积分` 付费项）。
+  - 新增 `cdp_flow.harvest_flow_media()`，升级 `delegate_cli.py` `cmd_harvest` 识别 `flow.google.com` URL 复用已有标签页零额度拾取，彻底解决误报 `needs_human` 与重复标签页泄漏。
+  - 补齐 `worker_executor.py` Flow 路径的 `MediaReceiptStore.record_pending`（`NotSent` 自动清理、`INDETERMINATE` 保留）与 30s 节流 `stderr` 心跳进度。
+  - `runtime_common.APP_VERSION` 与 `host_skills_installer.SKILL_VERSION` 同步升至 **`0.5.7`**；控制台「账号与接入 → ② 本地 AI 工具接入」会自动标出旧版 Skill 并将右侧按钮切为一键 **`升级迁移`**。
+- **验收与真机 0 积分实测**：
+  - 离线测试合计 **146/146 PASS**（新增 `test_v057_flow_and_video.py` **19/19 OK**，含 AST 合规扫描与 6 项根因防回归用例；`test_v051_settings_ux.py` 43/43；`test_v052_qt_gui.py` 51/51）。
+  - 3 项 0 积分真机全闭环实测通过（CDP `9223`）：Flow 0 积分出图 **2048×2048（3.19 MB，耗时 79s）**、`--no-spend` 查价 `Veo 3.1 - Lite` 预计 **10 积分**（账户余额实测前后均精确为 **1,050**，净消耗 **0**）、`harvest` **0.90s** 零额度精准拾取且标签页保持 1 个无泄漏。
+
+---
+
 ## [v0.5.6] - 2026-12-25
 
 ### 设置页「大白话 + 真实参数锚点」与防截断优化 (`settings_presets.py`, `qt_tab_settings.py`, `runtime_common.py`)
