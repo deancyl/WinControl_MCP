@@ -1,4 +1,4 @@
-﻿"""Generate multi-resolution brand icons for WinControl_MCP (ICO + PNG)."""
+"""Generate multi-resolution brand icons for WinControl_MCP (ICO + PNG)."""
 
 from __future__ import annotations
 

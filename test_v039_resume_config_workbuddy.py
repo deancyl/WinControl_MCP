@@ -426,9 +426,16 @@ class TestV039Phase3WorkBuddyAndTraeDualSkills(unittest.TestCase):
                 self.assertFalse(s2.exists())
 
     def test_tray_app_static_workbuddy_and_ui_invariants(self) -> None:
-        src = (BASE_DIR / "tray_app.py").read_text(encoding="utf-8")
+        src = "\n".join(
+            (BASE_DIR / fn).read_text(encoding="utf-8")
+            for fn in ("tray_app.py", "qt_tab_control.py", "qt_tab_accounts.py", "qt_tab_settings.py")
+        )
         self.assertIn('("workbuddy", "WorkBuddy"', src)
-        self.assertIn(f"WinControl MCP 控制台 v{delegate_cli.APP_VERSION}", src)
+        self.assertTrue(
+            (f"WinControl MCP 控制台 v{delegate_cli.APP_VERSION}" in src)
+            or ("WinControl MCP 控制台 v{delegate_cli.APP_VERSION}" in src),
+            "Missing window title version invariant",
+        )
         self.assertNotIn("SetWindowLongW(hwnd, GWL_EXSTYLE", src)
 
 

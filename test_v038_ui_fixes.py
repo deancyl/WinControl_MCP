@@ -21,7 +21,10 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 def main() -> None:
     print("=== WinControl_MCP UI Fixes & Settings Parity Tests (Qt 6) ===")
-    src = (BASE_DIR / "tray_app.py").read_text(encoding="utf-8")
+    src = "\n".join(
+        (BASE_DIR / fn).read_text(encoding="utf-8")
+        for fn in ("tray_app.py", "qt_tab_control.py", "qt_tab_accounts.py", "qt_tab_settings.py")
+    )
 
     # 1. No legacy Tk/CTk WS_EX_COMPOSITED or CTkScrollableFrame hacks
     check("no_ws_ex_composited", "WS_EX_COMPOSITED" not in src)

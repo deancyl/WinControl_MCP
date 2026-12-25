@@ -22,6 +22,7 @@ import gemini_skills
 import server
 import task_bus
 import tray_app
+import tunnel_manager
 import ui_state
 
 
@@ -125,9 +126,9 @@ class TestV049Reliability(unittest.TestCase):
                 self.assertEqual(spy.call_count, 2)
 
     def test_05_cf_cache_generation_prevents_stale_writeback(self) -> None:
-        orig_cache = tray_app._CF_PROC_CACHE
-        orig_ts = tray_app._CF_LAST_SCAN_MONO
-        orig_gen = tray_app._CF_CACHE_GEN
+        with tunnel_manager._CF_PID_CACHE_LOCK:
+            orig_cache = dict(tunnel_manager._CF_PID_CACHE)
+            orig_gen = tunnel_manager._CF_PID_CACHE_GEN
         try:
             tray_app._invalidate_cloudflared_cache()
             fake_proc = mock.Mock()
@@ -139,15 +140,15 @@ class TestV049Reliability(unittest.TestCase):
                 tray_app._invalidate_cloudflared_cache()
                 return [fake_proc]
 
-            with mock.patch("tray_app.psutil.process_iter", side_effect=racing_iter):
+            with mock.patch("tunnel_manager.psutil.process_iter", side_effect=racing_iter):
                 res = tray_app._find_cloudflared_pids()
             self.assertEqual(res, [43210])
-            self.assertEqual(tray_app._CF_PROC_CACHE, [], "Stale scan result must not overwrite post-invalidate cache")
+            self.assertEqual(tunnel_manager._CF_PID_CACHE, {}, "Stale scan result must not overwrite post-invalidate cache")
         finally:
-            with tray_app._CF_CACHE_LOCK:
-                tray_app._CF_PROC_CACHE = orig_cache
-                tray_app._CF_LAST_SCAN_MONO = orig_ts
-                tray_app._CF_CACHE_GEN = orig_gen
+            with tunnel_manager._CF_PID_CACHE_LOCK:
+                tunnel_manager._CF_PID_CACHE.clear()
+                tunnel_manager._CF_PID_CACHE.update(orig_cache)
+                tunnel_manager._CF_PID_CACHE_GEN = orig_gen
 
     def test_06_profile_cache_concurrent_access(self) -> None:
         orig_cfg = server.CONFIG_PATH

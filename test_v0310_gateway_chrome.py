@@ -146,7 +146,10 @@ class TestV0310GatewayChrome(unittest.TestCase):
         m_local.assert_called_once()
 
     def test_server_internal_ensure_chrome_route_is_guarded(self):
-        src = (ROOT / "server.py").read_text(encoding="utf-8")
+        src = "\n".join(
+            (ROOT / name).read_text(encoding="utf-8")
+            for name in ("server.py", "server_security.py", "server_internal_api.py", "tools_git_fs.py")
+        )
         self.assertIn('"/_internal/delegate/ensure_chrome"', src)
         self.assertIn('if path == "/_internal/delegate/ensure_chrome"', src)
         self.assertIn("await _asyncio.to_thread(", src)

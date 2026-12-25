@@ -32,6 +32,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QIcon, QPixmap
 
 import fs_atomic
+import runtime_common
 import settings_presets
 import tunnel_manager
 
@@ -44,7 +45,7 @@ ASSETS_DIR = BASE_DIR / "assets"
 ICON_ICO = ASSETS_DIR / "wincontrol.ico"
 ICON_PNG = ASSETS_DIR / "wincontrol.png"
 
-CREATE_NO_WINDOW = 0x08000000
+CREATE_NO_WINDOW = runtime_common.CREATE_NO_WINDOW
 TASK_NAME = "WinControl_MCP_Autostart"
 APP_USER_MODEL_ID = "WinControl.MCP.Desktop.v0.5"
 DEFAULT_L2 = ["py", "python", "git", "ffmpeg", "ffprobe", "rg", "adb", "dotnet", "cargo"]
@@ -73,7 +74,7 @@ UI_MODES = {
 VISION_MODES = dict(settings_presets.VISION_PLAIN_MODES)
 VISION_LABEL_TO_CODE = dict(settings_presets.VISION_PLAIN_LABEL_TO_CODE)
 
-NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+NO_PROXY_OPENER = runtime_common.NO_PROXY_OPENER
 _CFG_CACHE = fs_atomic.CachedJsonFile(lambda: CONFIG_PATH, missing_raises=False)
 _CF_CACHE_LOCK = threading.Lock()
 _CF_CACHE_GEN: int = 0
@@ -601,48 +602,7 @@ def find_cloudflared_pids(kind: str = "all") -> list[int]:
     norm_kind = str(kind or "all").strip().lower()
     if norm_kind not in ("all", "named", "quick"):
         norm_kind = "all"
-    if norm_kind != "all":
-        return tunnel_manager.find_cloudflared_pids_by_kind(BASE_DIR, kind=norm_kind)
-
-    global _CF_PROC_CACHE, _CF_LAST_SCAN_MONO
-    now_mono = time.monotonic()
-    with _CF_CACHE_LOCK:
-        gen_snap = _CF_CACHE_GEN
-        cached = list(_CF_PROC_CACHE)
-        last_scan = _CF_LAST_SCAN_MONO
-    if cached and (now_mono - last_scan) < 20.0:
-        alive: list[int] = []
-        all_ok = True
-        for pid, ctime in cached:
-            try:
-                proc = psutil.Process(pid)
-                if proc.is_running() and proc.name().lower() == "cloudflared.exe" and abs(proc.create_time() - ctime) < 1.5:
-                    alive.append(pid)
-                else:
-                    all_ok = False
-                    break
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                all_ok = False
-                break
-        if all_ok and alive:
-            return alive
-    elif not cached and last_scan > 0.0 and (now_mono - last_scan) < 5.0:
-        return []
-
-    found: list[tuple[int, float]] = []
-    for p in psutil.process_iter(["pid", "name", "create_time"]):
-        try:
-            if (p.info.get("name") or "").lower() == "cloudflared.exe":
-                cmd = " ".join(p.cmdline() or [])
-                if tunnel_manager.classify_cloudflared_cmdline(cmd, base_dir=BASE_DIR) in ("named", "quick"):
-                    found.append((int(p.info["pid"]), float(p.info.get("create_time") or 0.0)))
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    with _CF_CACHE_LOCK:
-        if _CF_CACHE_GEN == gen_snap:
-            _CF_PROC_CACHE = found
-            _CF_LAST_SCAN_MONO = now_mono
-    return [pid for pid, _ in found]
+    return tunnel_manager.find_cloudflared_pids_by_kind(BASE_DIR, kind=norm_kind)
 
 
 def kill_cloudflared_processes(kind: str = "all") -> list[int]:
@@ -880,3 +840,29 @@ def set_btn_variant(btn: Any, variant: str) -> None:
     btn.style().unpolish(btn)
     btn.style().polish(btn)
     btn.update()
+
+
+_LABEL_TONE_STYLES: dict[str, str] = {
+    "ok": "color: #22c55e; font-weight: 700; font-size: 12px;",
+    "ok_sm": "color: #4ade80; font-size: 11px;",
+    "info": "color: #38bdf8; font-weight: 700; font-size: 12px;",
+    "info_sm": "color: #38bdf8; font-size: 11px;",
+    "warn": "color: #fbbf24; font-weight: 700; font-size: 12px;",
+    "warn_sm": "color: #fbbf24; font-size: 11px;",
+    "orange_sm": "color: #f97316; font-size: 11px;",
+    "err": "color: #ef4444; font-weight: 700; font-size: 12px;",
+    "err_sm": "color: #f87171; font-size: 11px;",
+    "purple": "color: #c084fc; font-weight: 700; font-size: 12px;",
+    "muted": "color: #94a3b8; font-size: 12px;",
+    "muted_sm": "color: #94a3b8; font-size: 11px;",
+    "muted_bold": "color: #94a3b8; font-weight: 700; font-size: 12px;",
+}
+
+
+def set_label_tone(lbl: Any, tone: str, style_override: str = "") -> None:
+    """Apply a cached semantic tone stylesheet only when it actually changes."""
+    qss = style_override or _LABEL_TONE_STYLES.get(tone, _LABEL_TONE_STYLES["muted"])
+    if lbl.property("_wc_qss") == qss:
+        return
+    lbl.setProperty("_wc_qss", qss)
+    lbl.setStyleSheet(qss)

@@ -546,7 +546,7 @@ def delete_user_preset(name: str, *, user_dir: Path | None = None) -> bool:
 _SKILLS_CACHE_MEM: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 
 
-def load_skills_cache(cache_path: Path | None = None) -> dict[str, Any]:
+def load_skills_cache(cache_path: Path | None = None, *, readonly: bool = False) -> dict[str, Any]:
     cp = cache_path or CACHE_PATH
     cp_key = str(cp)
     with _CACHE_LOCK:
@@ -558,11 +558,11 @@ def load_skills_cache(cache_path: Path | None = None) -> dict[str, Any]:
             sig = (st.st_mtime_ns, st.st_size)
             cached = _SKILLS_CACHE_MEM.get(cp_key)
             if cached is not None and cached[0] == sig:
-                return copy.deepcopy(cached[1])
+                return cached[1] if readonly else copy.deepcopy(cached[1])
             data = json.loads(cp.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 _SKILLS_CACHE_MEM[cp_key] = (sig, copy.deepcopy(data))
-                return data
+                return _SKILLS_CACHE_MEM[cp_key][1] if readonly else data
             return {}
         except Exception:
             return {}

@@ -31,6 +31,14 @@ from typing import Any, Callable
 
 import psutil
 
+from runtime_common import (
+    APP_VERSION as _APP_VERSION,
+    CREATE_NEW_PROCESS_GROUP,
+    CREATE_NO_WINDOW,
+    DETACHED_PROCESS,
+    NO_PROXY_OPENER as _NO_PROXY_OPENER,
+)
+
 VALID_TUNNEL_MODES: tuple[str, ...] = (
     "unconfigured",
     "cf_named_local",
@@ -49,11 +57,6 @@ TUNNEL_MODE_LABELS: dict[str, str] = {
     "custom_external": "自定义外部地址",
 }
 
-CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
-DETACHED_PROCESS = 0x00000008 if os.name == "nt" else 0
-CREATE_NEW_PROCESS_GROUP = 0x00000200 if os.name == "nt" else 0
-
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _TS_CACHE_TTL_SEC = 12.0
 _TS_CACHE_LOCK = threading.Lock()
 _TS_CACHE_DATA: dict[str, Any] | None = None
@@ -177,11 +180,62 @@ def classify_cloudflared_cmdline(cmdline: str, base_dir: Path | str | None = Non
     return "named"
 
 
+_CF_PID_CACHE_TTL_SEC = 20.0
+_CF_PID_NEG_TTL_SEC = 5.0
+_CF_PID_CACHE_LOCK = threading.Lock()
+_CF_PID_CACHE_GEN: int = 0
+_CF_PID_CACHE: dict[tuple[str, str], tuple[list[tuple[int, float]], float]] = {}
+
+
+def invalidate_cf_pid_cache() -> None:
+    """Clear cached cloudflared PID scan results across all tunnel kinds."""
+    global _CF_PID_CACHE_GEN
+    with _CF_PID_CACHE_LOCK:
+        _CF_PID_CACHE_GEN += 1
+        _CF_PID_CACHE.clear()
+
+
 def find_cloudflared_pids_by_kind(base_dir: Path | str, kind: str = "all") -> list[int]:
-    """Return WinControl-managed cloudflared PIDs filtered by kind ('all'|'named'|'quick')."""
+    """Return WinControl-managed cloudflared PIDs filtered by kind ('all'|'named'|'quick').
+
+    Uses a 20s positive / 5s negative per-(base_dir, kind) cache so frequent UI polls
+    only verify cached PIDs instead of enumerating every Windows process.
+    """
     want = kind if kind in ("all", "named", "quick") else "all"
-    found: list[int] = []
-    for p in psutil.process_iter(["pid", "name"]):
+    cache_key = (str(Path(base_dir)).lower(), want)
+    now_mono = time.monotonic()
+
+    with _CF_PID_CACHE_LOCK:
+        gen_snap = _CF_PID_CACHE_GEN
+        entry = _CF_PID_CACHE.get(cache_key)
+
+    if entry is not None:
+        cached_list, last_scan = entry
+        if cached_list and (now_mono - last_scan) < _CF_PID_CACHE_TTL_SEC:
+            alive: list[int] = []
+            all_ok = True
+            for pid, ctime in cached_list:
+                try:
+                    proc = psutil.Process(pid)
+                    if (
+                        proc.is_running()
+                        and proc.name().lower() == "cloudflared.exe"
+                        and abs(proc.create_time() - ctime) < 1.5
+                    ):
+                        alive.append(pid)
+                    else:
+                        all_ok = False
+                        break
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    all_ok = False
+                    break
+            if all_ok and alive:
+                return alive
+        elif not cached_list and (now_mono - last_scan) < _CF_PID_NEG_TTL_SEC:
+            return []
+
+    found: list[tuple[int, float]] = []
+    for p in psutil.process_iter(["pid", "name", "create_time"]):
         try:
             if (p.info.get("name") or "").lower() != "cloudflared.exe":
                 continue
@@ -190,10 +244,14 @@ def find_cloudflared_pids_by_kind(base_dir: Path | str, kind: str = "all") -> li
             if cls == "other":
                 continue
             if want == "all" or cls == want:
-                found.append(int(p.info["pid"]))
+                found.append((int(p.info["pid"]), float(p.info.get("create_time") or 0.0)))
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-    return found
+
+    with _CF_PID_CACHE_LOCK:
+        if _CF_PID_CACHE_GEN == gen_snap:
+            _CF_PID_CACHE[cache_key] = (found, now_mono)
+    return [pid for pid, _ in found]
 
 
 def kill_cloudflared_by_kind(base_dir: Path | str, kind: str = "all") -> list[int]:
@@ -222,16 +280,18 @@ def kill_cloudflared_by_kind(base_dir: Path | str, kind: str = "all") -> list[in
             quick_pid_path(base_dir).unlink(missing_ok=True)
         except OSError:
             pass
+    invalidate_cf_pid_cache()
     return killed
 
 
 def invalidate_tunnel_cache() -> None:
-    """Clear cached Tailscale CLI probe data so the next poll refreshes immediately."""
+    """Clear cached Tailscale CLI probe and cloudflared PID scan data so the next poll refreshes immediately."""
     global _TS_CACHE_DATA, _TS_CACHE_PORT, _TS_CACHE_MONO
     with _TS_CACHE_LOCK:
         _TS_CACHE_DATA = None
         _TS_CACHE_PORT = -1
         _TS_CACHE_MONO = 0.0
+    invalidate_cf_pid_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -968,7 +1028,7 @@ def check_public_health(public_url: str, timeout: float = 6.0) -> dict[str, Any]
         return {"ok": False, "status_code": 0, "message_cn": "公网地址格式无效", "detail": "invalid_url"}
     req = urllib.request.Request(
         f"{base}/health",
-        headers={"User-Agent": "WinControl-TunnelManager/0.5.4", "Accept": "application/json"},
+        headers={"User-Agent": f"WinControl-TunnelManager/{_APP_VERSION}", "Accept": "application/json"},
         method="GET",
     )
     try:

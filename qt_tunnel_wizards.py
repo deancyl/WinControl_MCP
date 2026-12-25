@@ -97,11 +97,44 @@ def _make_endpoint_card(parent: QWidget) -> tuple[QFrame, QLineEdit, QPushButton
     return card, ent, btn_cp, health_lbl
 
 
+class _TunnelWizardMixin:
+    """Shared endpoint copy, finish, and async public /health probe helpers for tunnel wizards."""
+
+    _ui: qt_core.UiDispatcher
+    ent_ep: QLineEdit
+    btn_copy_ep: QPushButton
+    lbl_health: QLabel
+
+    def _set_health(self, ok: bool, msg: str) -> None:
+        col = "#22c55e" if ok else "#fbbf24"
+        self.lbl_health.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 600;")
+        self.lbl_health.setText(f"连通性检测：{msg}")
+
+    def _probe_health_async(self, pub_url: str, *, timeout: float = 8.0) -> None:
+        def _probe() -> None:
+            h = tunnel_manager.check_public_health(pub_url, timeout=timeout)
+            ok = bool(h.get("ok"))
+            msg = str(h.get("message_cn") or "")
+            self._ui.call(lambda: self._set_health(ok, msg))
+
+        threading.Thread(target=_probe, daemon=True).start()
+
+    def _copy_ep(self) -> None:
+        txt = self.ent_ep.text().strip()
+        if txt:
+            QApplication.clipboard().setText(txt)
+            self.btn_copy_ep.setText("已复制 ✓")
+
+    def _finish_and_copy(self) -> None:
+        self._copy_ep()
+        self.accept()  # type: ignore[attr-defined]
+
+
 # ===========================================================================
 # 1. Cloudflare Quick Tunnel Dialog (10s zero-account trial)
 # ===========================================================================
 
-class QuickTunnelDialog(QDialog):
+class QuickTunnelDialog(_TunnelWizardMixin, QDialog):
     """10-second ephemeral Cloudflare Quick Tunnel launcher with HTTP 429 handling."""
 
     def __init__(
@@ -240,12 +273,7 @@ class QuickTunnelDialog(QDialog):
                 ep = _build_endpoint_preview(pub_url, tok)
                 self.result_payload = {"mode": "cf_quick", "public_url": pub_url, "endpoint": ep}
                 self._ui.call(lambda: self._on_success(pub_url, ep))
-
-                # Async health probe (non-blocking)
-                h = tunnel_manager.check_public_health(pub_url, timeout=8.0)
-                h_ok = bool(h.get("ok"))
-                h_msg = str(h.get("message_cn") or "")
-                self._ui.call(lambda: self._set_health(h_ok, h_msg))
+                self._probe_health_async(pub_url, timeout=8.0)
             except Exception as exc:
                 msg = str(exc)[:240]
                 self._ui.call(lambda: self._on_failed(msg, rate_limited=False, cancelled=False))
@@ -279,21 +307,6 @@ class QuickTunnelDialog(QDialog):
         if self._on_applied:
             self._on_applied(dict(self.result_payload))
 
-    def _set_health(self, ok: bool, msg: str) -> None:
-        col = "#22c55e" if ok else "#fbbf24"
-        self.lbl_health.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 600;")
-        self.lbl_health.setText(f"连通性检测：{msg}")
-
-    def _copy_ep(self) -> None:
-        txt = self.ent_ep.text().strip()
-        if txt:
-            QApplication.clipboard().setText(txt)
-            self.btn_copy_ep.setText("已复制 ✓")
-
-    def _finish_and_copy(self) -> None:
-        self._copy_ep()
-        self.accept()
-
     def _choose_tailscale(self) -> None:
         self._cancel_event.set()
         self.switch_to_tailscale = True
@@ -315,7 +328,7 @@ class QuickTunnelDialog(QDialog):
 # 2. Tailscale Funnel Guided Wizard (free permanent *.ts.net URL)
 # ===========================================================================
 
-class TailscaleWizardDialog(QDialog):
+class TailscaleWizardDialog(_TunnelWizardMixin, QDialog):
     """Step-by-step auto-detect wizard for Tailscale Funnel (zero custom domain)."""
 
     def __init__(
@@ -587,37 +600,17 @@ class TailscaleWizardDialog(QDialog):
         self.btn_done.setVisible(True)
         if self._on_applied:
             self._on_applied(dict(self.result_payload))
-
-        def _probe() -> None:
-            h = tunnel_manager.check_public_health(cfg["public_url"], timeout=8.0)
-            col = "#22c55e" if h.get("ok") else "#fbbf24"
-            msg = str(h.get("message_cn") or "")
-            self._ui.call(lambda: (
-                self.lbl_health.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 600;"),
-                self.lbl_health.setText(f"连通性检测：{msg}"),
-            ))
-
-        threading.Thread(target=_probe, daemon=True).start()
+        self._probe_health_async(cfg["public_url"], timeout=8.0)
 
     def _on_guide_action(self) -> None:
         _open_url_safe(self._guide_action_url)
-
-    def _copy_ep(self) -> None:
-        txt = self.ent_ep.text().strip()
-        if txt:
-            QApplication.clipboard().setText(txt)
-            self.btn_copy_ep.setText("已复制 ✓")
-
-    def _finish_and_copy(self) -> None:
-        self._copy_ep()
-        self.accept()
 
 
 # ===========================================================================
 # 3. Cloudflare Domain Full-Auto Wizard (cf_named_local, ZERO dashboard clicks)
 # ===========================================================================
 
-class CloudflareAutoWizardDialog(QDialog):
+class CloudflareAutoWizardDialog(_TunnelWizardMixin, QDialog):
     """Step-by-step automated Cloudflare Named Tunnel wizard (zero Zero Trust UI clicks)."""
 
     def __init__(
@@ -950,14 +943,7 @@ class CloudflareAutoWizardDialog(QDialog):
                 ep = _build_endpoint_preview(pub_url, tok)
                 self.result_payload = {"mode": "cf_named_local", "public_url": pub_url, "endpoint": ep}
                 self._ui.call(lambda: self._on_provision_success(pub_url, ep))
-
-                h = tunnel_manager.check_public_health(pub_url, timeout=10.0)
-                col = "#22c55e" if h.get("ok") else "#fbbf24"
-                msg = str(h.get("message_cn") or "")
-                self._ui.call(lambda: (
-                    self.lbl_health.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 600;"),
-                    self.lbl_health.setText(f"连通性检测：{msg}"),
-                ))
+                self._probe_health_async(pub_url, timeout=10.0)
             except Exception as exc:
                 msg = str(exc)[:240]
                 self._ui.call(lambda: self._fail_step(self.lbl_p4, f"配置过程异常：{msg}"))
@@ -997,16 +983,6 @@ class CloudflareAutoWizardDialog(QDialog):
         self.btn_cancel.setText("关闭")
         if self._on_applied:
             self._on_applied(dict(self.result_payload))
-
-    def _copy_ep(self) -> None:
-        txt = self.ent_ep.text().strip()
-        if txt:
-            QApplication.clipboard().setText(txt)
-            self.btn_copy_ep.setText("已复制 ✓")
-
-    def _finish_and_copy(self) -> None:
-        self._copy_ep()
-        self.accept()
 
     def _on_cancel(self) -> None:
         self._cancel_event.set()

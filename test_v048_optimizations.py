@@ -20,6 +20,7 @@ import cdp_driver
 import checkpoints
 import delegate_cli
 import gemini_skills
+import qt_core
 import redaction
 import server
 import task_bus
@@ -218,13 +219,11 @@ class TestOptimizationsAndFixes(unittest.TestCase):
             self.assertEqual([x["name"] for x in d3["acc1"]["installed"]], ["v2", "v3"])
 
     def test_13_concurrent_tray_cfg_writes_and_cf_negative_cache_invalidation(self) -> None:
-        orig_cfg = tray_app.CONFIG_PATH
-        orig_cf_cache = tray_app._CF_PROC_CACHE
-        orig_cf_ts = tray_app._CF_LAST_SCAN_MONO
+        orig_cf_cache = qt_core._CF_PROC_CACHE
+        orig_cf_ts = qt_core._CF_LAST_SCAN_MONO
         with tempfile.TemporaryDirectory() as td:
             cfg_p = Path(td) / "config.json"
-            tray_app.CONFIG_PATH = cfg_p
-            tray_app._CFG_CACHE.invalidate()
+            orig_cfg = qt_core.set_config_path_for_test(cfg_p)
             errors: list[Exception] = []
             try:
                 tray_app._write_cfg({"counter": 0})
@@ -249,16 +248,15 @@ class TestOptimizationsAndFixes(unittest.TestCase):
                 self.assertEqual([p.name for p in Path(td).iterdir()], ["config.json"])
 
                 # Verify _invalidate_cloudflared_cache clears negative cache
-                tray_app._CF_PROC_CACHE = []
-                tray_app._CF_LAST_SCAN_MONO = time.monotonic()
+                qt_core._CF_PROC_CACHE = []
+                qt_core._CF_LAST_SCAN_MONO = time.monotonic()
                 tray_app._invalidate_cloudflared_cache()
-                self.assertEqual(tray_app._CF_LAST_SCAN_MONO, 0.0)
-                self.assertEqual(tray_app._CF_PROC_CACHE, [])
+                self.assertEqual(qt_core._CF_LAST_SCAN_MONO, 0.0)
+                self.assertEqual(qt_core._CF_PROC_CACHE, [])
             finally:
-                tray_app.CONFIG_PATH = orig_cfg
-                tray_app._CFG_CACHE.invalidate()
-                tray_app._CF_PROC_CACHE = orig_cf_cache
-                tray_app._CF_LAST_SCAN_MONO = orig_cf_ts
+                qt_core.set_config_path_for_test(orig_cfg)
+                qt_core._CF_PROC_CACHE = orig_cf_cache
+                qt_core._CF_LAST_SCAN_MONO = orig_cf_ts
 
     def test_14_task_bus_report_done_missing_task_no_orphan_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -292,11 +290,9 @@ class TestOptimizationsAndFixes(unittest.TestCase):
             self.assertFalse(any(p.name.endswith(".tmp") for p in Path(td).iterdir()))
 
     def test_03_tray_read_write_cfg_deepcopy_and_atomic(self) -> None:
-        orig_cfg = tray_app.CONFIG_PATH
         with tempfile.TemporaryDirectory() as td:
             cfg_p = Path(td) / "config.json"
-            tray_app.CONFIG_PATH = cfg_p
-            tray_app._CFG_CACHE.invalidate()
+            orig_cfg = qt_core.set_config_path_for_test(cfg_p)
             try:
                 tray_app._write_cfg({"delegate": {"enabled": True, "tags": ["a"]}})
                 self.assertEqual([p.name for p in Path(td).iterdir()], ["config.json"])
@@ -305,8 +301,7 @@ class TestOptimizationsAndFixes(unittest.TestCase):
                 d2 = tray_app._read_cfg()
                 self.assertEqual(d2["delegate"]["tags"], ["a"])
             finally:
-                tray_app.CONFIG_PATH = orig_cfg
-                tray_app._CFG_CACHE.invalidate()
+                qt_core.set_config_path_for_test(orig_cfg)
 
     def test_04_shared_path_guards_parity(self) -> None:
         with tempfile.TemporaryDirectory() as td:

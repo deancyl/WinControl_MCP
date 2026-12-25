@@ -224,7 +224,7 @@ class TaskBus:
             self._tasks = kept
         # Mutation methods redact incoming fields once on entry; avoid O(N) full-bus regex re-scan on heartbeats.
         payload = self.redactor.redact_json(self._tasks)[0] if redact else self._tasks
-        _atomic_write_json(self.tasks_file, payload)
+        _atomic_write_text(self.tasks_file, json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
     def _save_cooldowns_locked(self) -> None:
         now = time.time()

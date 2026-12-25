@@ -34,6 +34,7 @@ import cdp_driver
 import delegate_cli
 import fs_atomic
 import qt_core
+import settings_presets
 
 try:
     import winsound
@@ -388,7 +389,7 @@ class AccountEditorDialog(QDialog):
 
         lay.addWidget(QLabel("本账号策略覆写（可选，默认跟随全局策略档位）"))
         self._ap_map = {"跟随全局默认（推荐）": "inherit"}
-        for pk, pv in delegate_cli.SESSION_PRESETS.items():
+        for pk, pv in settings_presets.SESSION_PRESET_PLAIN.items():
             self._ap_map[pv["label"]] = pk
         rev_ap = {v: k for k, v in self._ap_map.items()}
         self.opt_ap = QComboBox()
@@ -397,7 +398,7 @@ class AccountEditorDialog(QDialog):
         self.opt_ap.setCurrentText(rev_ap.get(cur_ap, "跟随全局默认（推荐）"))
         lay.addWidget(self.opt_ap)
 
-        self.chk_dev = QCheckBox("此账号已在 Gemini 网页端开启 Developer Mode 并绑定了 WinControl")
+        self.chk_dev = QCheckBox("此账号已在 Gemini 网页端开启 Developer Mode 并绑定本应用")
         self.chk_dev.setChecked(bool((existing or {}).get("devmode_enabled", False)))
         lay.addWidget(self.chk_dev)
         lay.addStretch(1)
@@ -542,87 +543,6 @@ class AccountUrlDialog(QDialog):
         if self._on_copied:
             self._on_copied(f"已复制账号专属 URL [{tag}] 到剪贴板{suffix}")
         self.accept()
-
-
-class BindAccountDialog(QDialog):
-    """Bind or edit client alias / Gemini account name."""
-
-    def __init__(
-        self,
-        parent: QWidget | None,
-        *,
-        dispatcher: qt_core.UiDispatcher,
-        client_ids: list[str],
-        cur_account: str = "",
-        cur_task: str = "",
-        on_done: Callable[[str], None] | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._ui = dispatcher
-        self._client_ids = client_ids
-        self._cur_account = cur_account
-        self._on_done = on_done
-        self.setWindowTitle("绑定 / 修改 Gemini 账号名")
-        self.setWindowIcon(qt_core.load_app_icon())
-        self.setFixedSize(460, 260)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 14)
-        lay.setSpacing(6)
-
-        hdr = QLabel("为当前连接绑定 Gemini 账号备注（本地持久化，重启不丢失）")
-        hdr.setStyleSheet("font-size: 13px; font-weight: 700;")
-        lay.addWidget(hdr)
-        desc = QLabel("老连接无需去网页改 URL；若多个连接绑定同一账号名，它们会自动合并展示在同一个账号分组下。")
-        desc.setProperty("muted", "true")
-        desc.setWordWrap(True)
-        lay.addWidget(desc)
-
-        lay.addWidget(QLabel("Gemini 账号名（如 主号 / 副号 / 工作号）："))
-        self.ent_acc = QLineEdit(cur_account)
-        self.ent_acc.setPlaceholderText("输入账号名称（留空则取消绑定）")
-        lay.addWidget(self.ent_acc)
-
-        lay.addWidget(QLabel("任务 / 用途备注（可选，如 手机调试 / 日常问答）："))
-        self.ent_task = QLineEdit(cur_task)
-        self.ent_task.setPlaceholderText("可选备注")
-        lay.addWidget(self.ent_task)
-        lay.addStretch(1)
-
-        btns = QHBoxLayout()
-        btns.addStretch(1)
-        b_cancel = QPushButton("取消")
-        b_cancel.clicked.connect(self.reject)
-        btns.addWidget(b_cancel)
-        b_save = QPushButton("保存绑定")
-        b_save.setProperty("variant", "sky")
-        b_save.clicked.connect(self._do_save)
-        btns.addWidget(b_save)
-        lay.addLayout(btns)
-        qt_core.apply_win32_dark_titlebar(self)
-        self.ent_acc.setFocus()
-
-    def _do_save(self) -> None:
-        acc = re.sub(r"[\x00-\x1f\x7f/\\]+", "", self.ent_acc.text().strip())[:32]
-        tsk = re.sub(r"[\x00-\x1f\x7f/\\]+", "", self.ent_task.text().strip())[:32]
-        self.accept()
-
-        def _worker() -> None:
-            ok, res = qt_core.internal_post(
-                "/_internal/clients/alias",
-                {"client_ids": self._client_ids, "account": acc, "task": tsk},
-                timeout=2.5,
-            )
-            if ok:
-                msg = f"已绑定账号名: {acc}" if acc else "已取消账号绑定"
-                if acc and not self._cur_account:
-                    msg += "（提示：通用入口换 IP 会回落默认卡，建议复制账号专属 URL）"
-            else:
-                msg = f"绑定失败: {res.get('error', '未知错误')}"
-            if self._on_done:
-                self._ui.call(lambda m=msg: self._on_done(m))
-
-        threading.Thread(target=_worker, daemon=True).start()
 
 
 class OtherAgentDialog(QDialog):

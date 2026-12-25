@@ -4,6 +4,37 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.5.5] - 2026-12-25
+
+### 单项目去冗余与设置冲突修复 + 流畅度深度优化 + 核心架构模块化减重 (`runtime_common.py`, `tray_app.py`, `qt_tab_*.py`, `qt_dialogs.py`, `qt_tunnel_wizards.py`, `delegate_cli.py`, `worker_executor.py`, `loop_runner.py`, `host_skills_installer.py`, `server.py`, `server_security.py`, `tools_git_fs.py`, `server_internal_api.py`, `cdp_driver.py`, `cdp_protocol.py`, `cdp_media.py`, `tunnel_manager.py`, `tunnel_watchdog.py`, `qt_core.py`, `gemini_skills.py`, `task_bus.py`)
+- **账号接入单项目去冗余与设置冲突修复（方案 A）**：
+  - 某本地 AI 工具已开启「全局开关」后，对应 `+ 单项目` 按钮自动置灰并提示原因；已存在的冗余单项目规则行以琥珀色标注 **`[与全局重复 · 可安全移除]`** 并附说明 tooltip。
+  - 在「账号与接入」与「系统设置 → 文件夹与安全」两页补齐分工边界说明，修正 `redaction_allow_paths` 文案（仅豁免文件名拦截，不豁免内容脱敏）。
+  - 两个标注「立刻生效」的开关（`tunnel_watchdog_enabled` / `auto_temp_pass`）改为真实热写盘生效；`换新口令` 不再吞掉其他子页未保存草稿。
+  - 消除硬编码端口 `8767`；补全「老配置 / 手动填写」页保存时的 `tunnel_mode` 切换；全局版本号统一收口引用 `runtime_common.APP_VERSION` (`0.5.5`)。
+- **交互统一与细节收口（方案 B）**：
+  - `AccountEditorDialog`（`qt_dialogs.py`）策略下拉改用白话映射 `settings_presets.SESSION_PRESET_PLAIN`，`chk_dev` 文案中性化；移除全库零调用的 `BindAccountDialog`（67L）。
+  - `custom_external` 模式下隐藏重复的「测试连通性」按钮；Tailscale 设置页按钮统一为「检查 Funnel」。
+  - 修复「一键选个使用习惯」场景预设从原值切到别档再切回时误报「需要重启」的 Bug（改为对比磁盘 `disk_cfg` 并在完全一致时自动 `_clear_dirty()`），描述中注明「只调整习惯项，绝不改动网址、密钥或文件夹」。
+  - Beta 自动多轮配合开关关闭时，新增 `_sync_beta_controls_enabled(enabled)` 联动禁用全部 5 个子控件与安装按钮；Developer Mode 指引动态读取账号 `app_mention`。
+  - 抽取 `_TunnelWizardMixin` 收敛三向导重复的复制/探活样板；删除零调用的 `_open_account_url_dialog` / `_open_bind_account_dialog`；统一托盘菜单「停止全部」及「打开工作区」tooltip；修复过期单测 `test_v048_optimizations.py` (`test_03`/`test_13`)、`test_v049_reliability.py` (`test_05`) 及 `scripts/generate_icons.py` UTF-8 BOM。
+- **流畅度与响应性深度优化**：
+  - 权限档位 / 桌面遥控 / L3 与遥控租约 4 处按钮的 `internal_post` 改为后台线程异步执行（`_post_internal_async`），消除主线程最长 2s 假死。
+  - `tunnel_manager.find_cloudflared_pids_by_kind` 增加按 `(base_dir, kind)` 的 20s 正 / 5s 负 PID 缓存（实测 **1509.4 ms → 0.289 ms，提速 ~5200×**），并统一由 `qt_core.find_cloudflared_pids` 委托复用。
+  - `build_unified_accounts` 与 `summarize_local_agents` 下沉至后台线程预计算；补齐 `load_host_verifications()` `(mtime_ns, size)` 缓存、`detect_host_installed()` 60s TTL 缓存、`inspect_cloudflared_log()` `(size, mtime_ns)` 缓存及 `load_skills_cache(readonly=True)` 免 `deepcopy` 快路径。
+  - 恢复「账号与接入」Tab 周期轮询 10s CDP/Host 探测节流；切入「实时日志」Tab 改用后台线程异步读尾（offscreen 耗时 **9.9 ms → 1.0 ms**）；`_check_approvals` 增加 `(name, mtime_ns)` 缓存；窗口不可见时跳过不可见渲染。
+  - 启用 `self._ui_cache`（`_set_text_cached` / `_set_qss_cached` / `_set_enabled_cached` / `_set_btn_variant_cached`）+ `_render_local_agents_section` 签名短路，消除 `_render_lease_widgets` / 顶栏状态灯 / 本地 AI 行的无变化重复样式重排。
+  - `TaskBus._save_tasks_locked()` 改用紧凑 `separators=(",", ":")` 原子写盘，降低写放大。
+- **核心架构模块化减重（100% 向后兼容）**：
+  - 新建纯标准库 `runtime_common.py`（统一 `APP_VERSION` / `CREATE_NO_WINDOW` / `NO_PROXY_OPENER`），彻底切断 `tunnel_manager → delegate_cli` 反向依赖（`import tunnel_manager` 不再拉入 `qt_core`/`tray_app`/`PySide6`）；`delegate_cli.check_tunnel_online` 与 `tunnel_watchdog.probe_public_health` 统一复用 `tunnel_manager.check_public_health`。
+  - **`tray_app.py`**：**3,964L → 1,227L (-69.0%)**，拆出 `qt_tab_control.py` (426L)、`qt_tab_accounts.py` (790L)、`qt_tab_settings.py` (1,751L)。
+  - **`delegate_cli.py`**：**4,799L → 2,043L (-57.4%)**，拆出 `worker_executor.py` (832L)、`loop_runner.py` (756L)、`host_skills_installer.py` (1,355L)。
+  - **`server.py`**：**6,194L → 3,280L (-47.0%)**，拆出 `server_security.py` (977L)、`tools_git_fs.py` (1,674L)、`server_internal_api.py` (786L)（保留 27 个 `@mcp.tool` 注册与字节级一致 schema）。
+  - **`cdp_driver.py`**：**3,894L → 2,650L (-31.9%)**，拆出 `cdp_protocol.py` (757L)、`cdp_media.py` (948L)，`run_gemini_web_turn` 由 **489L → 81L** 分阶段子函数。
+  - **验收与实测**：全部 **39/39** 个生产 `.py` `py_compile` 通过；**27/27** 离线单测/集成套件 100% PASS（含新增 `test_v055_perf_and_b.py` 与适配拆分模块路径后的静态扫描单测）；1120×740 Qt 6 原生界面抽检零裁切/重叠。
+
+---
+
 ## [v0.5.4] - 2026-12-25
 
 ### 「连接与密码」新手零门槛重设计 + 三条内置一键向导 + 统一隧道后端引擎（保留老配置入口） (`tunnel_manager.py`, `qt_tunnel_wizards.py`, `tray_app.py`, `qt_core.py`, `settings_presets.py`, `server.py`, `start-all.ps1`, `stop-all.ps1`, `status.ps1`, `docs/manual/02-tunnel-cloudflare-tailscale.md`)

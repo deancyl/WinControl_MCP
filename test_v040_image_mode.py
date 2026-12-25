@@ -366,10 +366,14 @@ class TestV040ImageMode(unittest.TestCase):
         self.assertEqual(len(feed), 1)
         self.assertIn("出图优化(1张)", feed[0]["badge"])
 
-        # Settings Parity static guard on tray_app.py
-        tray_src = (Path(__file__).resolve().parent / "tray_app.py").read_text(encoding="utf-8")
+        # Settings Parity static guard across tray_app.py + split Qt tab mixins
+        root_dir = Path(__file__).resolve().parent
+        tray_src = "\n".join(
+            (root_dir / fn).read_text(encoding="utf-8")
+            for fn in ("tray_app.py", "qt_tab_control.py", "qt_tab_accounts.py", "qt_tab_settings.py")
+        )
         for key in ("auto_temp_pass", "image_output_dir", "image_prefer_full_size", "image_timeout_sec", "media_min_global_stagger_sec", "media_min_account_interval_sec"):
-            self.assertIn(key, tray_src, f"Missing Settings Parity key in tray_app.py: {key}")
+            self.assertIn(key, tray_src, f"Missing Settings Parity key in tray_app/qt_tab_*: {key}")
 
     def test_10_auto_temp_pass_hot_toggle(self) -> None:
         with tempfile.TemporaryDirectory() as td:

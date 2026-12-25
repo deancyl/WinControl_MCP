@@ -13,13 +13,14 @@ Pure-Python logic with injectable clock and probe function for deterministic uni
 from __future__ import annotations
 
 import json
+import threading
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
+
+import tunnel_manager
 
 
 TUNNEL_ERROR_HTTP_CODES = frozenset({530, 502, 503, 504})
@@ -81,6 +82,10 @@ class WatchdogDecision:
     cooldown_remaining_sec: float = 0.0
 
 
+_LOG_HEALTH_CACHE_LOCK = threading.Lock()
+_LOG_HEALTH_CACHE: dict[tuple[str, int, int], tuple[tuple[int, int], float, LogHealthReport]] = {}
+
+
 def inspect_cloudflared_log(
     log_path: Path,
     now_utc: float | None = None,
@@ -92,13 +97,27 @@ def inspect_cloudflared_log(
         return LogHealthReport()
 
     now_ts = float(now_utc) if now_utc is not None else time.time()
-    cutoff_ts = now_ts - max(30.0, float(window_sec))
+    win_i = int(max(30.0, float(window_sec)))
+    tail_i = max(4096, int(tail_bytes))
+    cutoff_ts = now_ts - win_i
+
+    try:
+        st = log_path.stat()
+        file_sig = (int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return LogHealthReport()
+
+    cache_key = (str(log_path), win_i, tail_i)
+    with _LOG_HEALTH_CACHE_LOCK:
+        cached = _LOG_HEALTH_CACHE.get(cache_key)
+        if cached is not None and cached[0] == file_sig and abs(now_ts - cached[1]) < 15.0:
+            return cached[2]
 
     try:
         with log_path.open("rb") as fp:
             fp.seek(0, 2)
             size = fp.tell()
-            start = max(0, size - max(4096, int(tail_bytes)))
+            start = max(0, size - tail_i)
             fp.seek(start)
             raw = fp.read()
     except Exception:
@@ -175,7 +194,7 @@ def inspect_cloudflared_log(
         log_suspect = True
         reason = "stale_fake_ip_tls_eof" if fake_ip_detected else "edge_handshake_loop"
 
-    return LogHealthReport(
+    report = LogHealthReport(
         log_suspect=log_suspect,
         reason=reason,
         fake_ip_detected=fake_ip_detected,
@@ -184,53 +203,25 @@ def inspect_cloudflared_log(
         recent_registered=recent_registered,
         last_registered_ts=last_reg_ts,
     )
+    with _LOG_HEALTH_CACHE_LOCK:
+        _LOG_HEALTH_CACHE[cache_key] = (file_sig, now_ts, report)
+    return report
 
 
 def probe_public_health(public_url: str, timeout_sec: float = 6.0) -> PublicHealthResult:
-    """Probe the configured public tunnel URL /health endpoint."""
-    base = str(public_url or "").strip().rstrip("/")
-    if not (base.startswith("http://") or base.startswith("https://")):
-        return PublicHealthResult(ok=False, status_code=0, is_tunnel_error=False, error_detail="invalid_public_url")
-
-    url = f"{base}/health"
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "WinControl-TunnelWatchdog/0.4.4", "Accept": "application/json"},
-        method="GET",
+    """Probe the configured public tunnel URL /health endpoint via tunnel_manager (no proxy)."""
+    res = tunnel_manager.check_public_health(public_url, timeout=timeout_sec)
+    ok = bool(res.get("ok", False))
+    code = int(res.get("status_code", 0) or 0)
+    detail = str(res.get("detail", "") or "")
+    if detail == "invalid_url":
+        detail = "invalid_public_url"
+    return PublicHealthResult(
+        ok=ok,
+        status_code=code,
+        is_tunnel_error=(not ok) and (code in TUNNEL_ERROR_HTTP_CODES),
+        error_detail="" if ok else detail,
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            code = int(getattr(resp, "status", 200) or 200)
-            body = resp.read(2048).decode("utf-8", errors="ignore")
-            if code == 200:
-                try:
-                    data = json.loads(body)
-                    if isinstance(data, dict) and data.get("status") == "ok":
-                        return PublicHealthResult(ok=True, status_code=200, is_tunnel_error=False)
-                except Exception:
-                    pass
-                return PublicHealthResult(ok=True, status_code=200, is_tunnel_error=False)
-            return PublicHealthResult(
-                ok=False,
-                status_code=code,
-                is_tunnel_error=code in TUNNEL_ERROR_HTTP_CODES,
-                error_detail=f"http_{code}",
-            )
-    except urllib.error.HTTPError as he:
-        code = int(getattr(he, "code", 0) or 0)
-        return PublicHealthResult(
-            ok=False,
-            status_code=code,
-            is_tunnel_error=code in TUNNEL_ERROR_HTTP_CODES,
-            error_detail=f"http_{code}",
-        )
-    except Exception as exc:
-        return PublicHealthResult(
-            ok=False,
-            status_code=0,
-            is_tunnel_error=False,
-            error_detail=str(exc)[:160],
-        )
 
 
 class TunnelWatchdog:

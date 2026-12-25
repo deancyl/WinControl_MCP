@@ -46,7 +46,10 @@ class TestV0311TempPassAndGuards(unittest.TestCase):
             self.assertFalse(delegate_cli.is_safe_temp_delegate_root(codex_dir))
 
     def test_server_effective_allowed_roots_wired_to_temp_pass(self):
-        src = (ROOT / "server.py").read_text(encoding="utf-8")
+        src = "\n".join(
+            (ROOT / name).read_text(encoding="utf-8")
+            for name in ("server.py", "server_security.py", "server_internal_api.py", "tools_git_fs.py")
+        )
         self.assertIn("def _is_safe_temp_delegate_root(", src)
         self.assertIn("TASK_BUS.get_active_delegate_cwds()", src)
         self.assertIn("_is_safe_temp_delegate_root(cp)", src)
