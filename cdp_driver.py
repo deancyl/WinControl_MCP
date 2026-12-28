@@ -1854,6 +1854,7 @@ def _prepare_turn_session(
     thinking_level: str,
     model_candidates: list[str] | None,
     attach_files: list[Path] | None,
+    strict_non_image_attach: bool = False,
     resume_existing: bool,
     expected_conversation_id: str,
     media_mode: bool,
@@ -1904,10 +1905,19 @@ def _prepare_turn_session(
     )
 
     # Native file/image attachments via CDP (direct input or Upload & tools -> Upload files + scoped preview wait)
+    attach_ok = True
     if attach_files:
-        _attach_files_to_page(cdp, selectors, attach_files, sleep_fn=sleep_fn)
+        attach_ok = bool(
+            _attach_files_to_page(
+                cdp,
+                selectors,
+                attach_files,
+                strict_non_image=strict_non_image_attach,
+                sleep_fn=sleep_fn,
+            )
+        )
 
-    return probe, mode_meta, image_tool_activated, image_tool_detail, None
+    return probe, mode_meta, image_tool_activated, image_tool_detail, (None if attach_ok else {"status": "_attach_failed"})
 
 
 def _submit_turn_prompt(
@@ -2478,6 +2488,8 @@ def run_gemini_web_turn(
     prefer_full_size: bool = True,
     shadow_probe_after_sec: float = 60.0,
     cdp_port: int = 0,
+    strict_non_image_attach: bool = False,
+    fallback_prompt_body: str = "",
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -2490,17 +2502,36 @@ def run_gemini_web_turn(
         probe, mode_meta, image_tool_activated, image_tool_detail, prep_err = _prepare_turn_session(
             cdp, selectors, probe_js,
             ui_mode=ui_mode, thinking_level=thinking_level, model_candidates=model_candidates,
-            attach_files=attach_files, resume_existing=resume_existing,
+            attach_files=attach_files, strict_non_image_attach=strict_non_image_attach,
+            resume_existing=resume_existing,
             expected_conversation_id=expected_conversation_id, media_mode=media_mode,
             task_id=task_id, diag_dir=diag_dir, on_mode_resolved=on_mode_resolved,
             on_awaiting_human=on_awaiting_human, sleep_fn=sleep_fn,
         )
+        effective_prompt = prompt
+        if isinstance(prep_err, dict) and prep_err.get("status") == "_attach_failed":
+            if fallback_prompt_body:
+                sys.stderr.write(
+                    f"[cdp_driver] WARN: strict non-image attachment failed for task={task_id}; "
+                    "falling back to direct prompt injection.\n"
+                )
+                effective_prompt = fallback_prompt_body
+                prep_err = None
+            else:
+                return {
+                    "status": "failed",
+                    "exit_code": 1,
+                    "error_code": "attachment_upload_failed",
+                    "error": "超长指令附件上传未确认成功，已中止发送以防丢失任务内容。",
+                    "reply": "",
+                    "resolved_model": "",
+                }
         if prep_err is not None or probe is None:
             return prep_err or {"status": "failed", "exit_code": 1, "error": "init_failed", "reply": "", "resolved_model": ""}
 
         sub_st, baselines, reported_conv_url, sub_err = _submit_turn_prompt(
             cdp, selectors, probe, probe_js, mode_meta,
-            prompt=prompt, mention_app=mention_app, resume_existing=resume_existing,
+            prompt=effective_prompt, mention_app=mention_app, resume_existing=resume_existing,
             media_mode=media_mode, task_id=task_id, diag_dir=diag_dir,
             on_conversation_url=on_conversation_url, sleep_fn=sleep_fn,
         )

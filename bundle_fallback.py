@@ -17,10 +17,58 @@ from pathlib import Path
 from typing import Any
 
 import checkpoints
+import fs_atomic
 import redaction
 import task_bus
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+LONG_PROMPT_TXT_CHARS_DEFAULT = 6000
+LONG_PROMPT_TXT_LINES_DEFAULT = 120
+
+
+def should_offload_prompt_to_txt(
+    prompt: str,
+    *,
+    exec_mode: str,
+    max_chars: int = LONG_PROMPT_TXT_CHARS_DEFAULT,
+    max_lines: int = LONG_PROMPT_TXT_LINES_DEFAULT,
+) -> bool:
+    """Return True when an overly long text prompt should be offloaded to a `.txt` attachment."""
+    mode = str(exec_mode or "").strip().lower()
+    if mode in ("image_gen", "video_gen"):
+        return False
+    if mode != "bundle_fallback":
+        return False
+    try:
+        char_limit = int(max_chars)
+    except (TypeError, ValueError):
+        char_limit = LONG_PROMPT_TXT_CHARS_DEFAULT
+    if char_limit <= 0:
+        return False
+    try:
+        line_limit = max(1, int(max_lines))
+    except (TypeError, ValueError):
+        line_limit = LONG_PROMPT_TXT_LINES_DEFAULT
+    text = str(prompt or "")
+    if not text.strip():
+        return False
+    return len(text) >= char_limit or text.count("\n") >= line_limit
+
+
+def write_sanitized_prompt_attachment(
+    *,
+    task_id: str,
+    prompt: str,
+    redactor: redaction.SecretRedactor,
+    out_dir: Path,
+) -> tuple[Path, int]:
+    """Redact and atomically write an oversized prompt into `.runtime/bundles/prompt_<task_id>.txt`."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_tid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(task_id or "task")).strip("_") or "task"
+    prompt_path = out_dir / f"prompt_{safe_tid}.txt"
+    red_text, count = redactor.redact_text(str(prompt or ""))
+    fs_atomic.atomic_write_text(prompt_path, red_text, retries=3, dot_prefix=False)
+    return prompt_path, int(count)
 
 _FILE_BLOCK_RE = re.compile(
     r"<<<WINCONTROL_FILE\s+path=[\"']([^\"']+)[\"']\s*>>>\r?\n(.*?)\r?\n<<<END_WINCONTROL_FILE>>>",

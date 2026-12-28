@@ -373,6 +373,7 @@ def _attach_files_to_page(
     selectors: dict[str, list[str]],
     attach_files: list[Path],
     *,
+    strict_non_image: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> bool:
     """Attach local files/reference images via direct input[type=file] or two-step Upload & tools -> Upload files,
@@ -435,8 +436,13 @@ def _attach_files_to_page(
                 pass
 
     # Scoped attachment preview wait (strictly inside input area; ignores user avatar imgs)
+    strict_flag = "false" if strict_non_image else "true"
+    att_verified = False
     att_deadline = time.time() + 25.0
-    while time.time() < att_deadline:
+    max_att_polls = 65
+    att_polls = 0
+    while att_polls < max_att_polls and time.time() < att_deadline:
+        att_polls += 1
         ok_att = cdp.eval_js(
             f"""(() => {{
               const inputScope = document.querySelector("input-area-v2, .input-area-container, form") || document.body;
@@ -450,14 +456,17 @@ def _attach_files_to_page(
                 return previewImgs.length >= expImgs;
               }}
               const chips = inputScope.querySelectorAll("uploader-file-preview, .file-preview, [data-test-id*='attachment'], [aria-label*='Remove' i]");
-              return chips.length > 0 || true;
+              return chips.length > 0 || {strict_flag};
             }})()""",
             await_promise=False,
             timeout=5.0,
         )
         if ok_att:
+            att_verified = True
             break
         sleep_fn(0.4)
+    if strict_non_image:
+        return bool(attached and att_verified)
     return attached
 
 

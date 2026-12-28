@@ -4,6 +4,28 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.0] - 2026-12-29
+
+### 无 MCP 回退模式下超长 Prompt 自动转 `.txt` 附件上传 (`bundle_fallback.py`, `cdp_media.py`, `cdp_driver.py`, `worker_executor.py`, `test_v060_long_prompt_txt.py`)
+- **白话**：在无 MCP 打包回退模式下，如果主任务指令特别长或换行很多，系统会自动脱敏存成 `.txt` 附件上传，输入框只留一小段引导头和前 200 字预览——不再卡顿、不再丢字，也不额外消耗本地 Agent Token 或增加网页端请求频率；一旦附件上传没确认成功，会自动告警并退回原样直输，绝不发出空指令。
+- **技术细节**：
+  - `bundle_fallback.py`：新增 `LONG_PROMPT_TXT_CHARS_DEFAULT = 6000`、`LONG_PROMPT_TXT_LINES_DEFAULT = 120`、`should_offload_prompt_to_txt(...)` 与 `write_sanitized_prompt_attachment(...)`（经 `SecretRedactor.redact_text` 脱敏后原子写入 `.runtime/bundles/prompt_<task_id>.txt`）；严格排除 `image_gen`、`video_gen` 与 `mcp_duplex`，并支持配置项 `delegate.long_prompt_txt_chars` / `delegate.long_prompt_txt_lines`（设 `0` 可关闭）；
+  - `cdp_media.py`：`_attach_files_to_page` 新增 `strict_non_image: bool = False`，开启严格模式时移除原非图片上传 `chips.length > 0 || true` 假阳性兜底，必须确认 `attached == True` 且输入区挂载芯片，并增加有界轮询上限；
+  - `worker_executor.py`：`_WorkerRuntime` 新增 `strict_non_image_attach` 与仅内存持有的 `prompt_txt_fallback_body`；命中阈值时将 `prompt_<task_id>.txt` 置于 `ctx.all_attaches` 首位（先于 `bundle_<task_id>.md`）；
+  - `cdp_driver.py`：`_prepare_turn_session` / `run_gemini_web_turn` 新增 `strict_non_image_attach` 与 `fallback_prompt_body`，严格非图片附件上传失败时告警并回退直接注入原完整正文，无回退正文时 fail-closed 返回 `attachment_upload_failed`。
+
+### `wincontrol ping` 休眠浏览器语义优化与 Beta 闭环技能同步 (`host_skills_installer.py`)
+- **白话**：修复了“托管浏览器只是没启动（休眠中），AI 却误以为账号不可用而停下来让用户去控制台手动点开浏览器”的体验痛点。现在 `ping` 会明确告诉本地 AI 当前账号已初始化且支持自动拉起，直接发起 `loop start --step` 即可自动唤醒浏览器。
+- **技术细节**：
+  - `cmd_ping` 新增顶层 `configured_accounts`、`initialized_accounts`、`auto_launch_supported`，并在每个账号条目中补充 `profile_initialized` 与 `auto_launch_supported`；当 `ready_accounts == 0` 且 `initialized_accounts > 0` 时返回明确说明文案；
+  - `BETA_LOOP_SKILL_VERSION` 由 `0.5.3` 升至 `0.5.4`，`_render_beta_loop_skill` 明确写入「`ready_accounts: 0` 但 `auto_launch_supported: true` / `profile_initialized: true` 不是阻塞，直接推进 `loop start --step`」规则，并通过 `install-rule --all-connected` 同步至本机全部已接入客户端。
+
+### 回归测试验收 (`test_v060_long_prompt_txt.py`, `test_v057_flow_and_video.py`)
+- 新增 `test_v060_long_prompt_txt.py` **7/7 OK**（覆盖字符/换行双阈值、模式隔离、密钥脱敏落盘、非图片芯片严格校验、上传失败安全回退直输、worker 引导头组装）；
+- 联合既有回归套件 `test_v057_flow_and_video.py` **43/43 OK** + `test_v040_image_mode.py` **10/10 OK** + `test_v033_cdp_resilience.py` **15/15 PASS** 全部通过。
+
+---
+
 ## [v0.5.9] - 2026-12-25
 
 ### Google Flow 专属项目隔离（不污染个人项目） (`cdp_flow.py`, `worker_executor.py`, `delegate_cli.py`)

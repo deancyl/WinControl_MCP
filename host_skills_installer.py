@@ -26,7 +26,7 @@ SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
 SKILL_VERSION = "0.5.7"
 BETA_LOOP_SKILL_NAME = "wincontrol-loop"
-BETA_LOOP_SKILL_VERSION = "0.5.3"
+BETA_LOOP_SKILL_VERSION = "0.5.4"
 SKILL_MANAGED_BY = "wincontrol-mcp"
 
 
@@ -225,18 +225,29 @@ def cmd_ping(args: argparse.Namespace) -> int:
     dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
     delegate_enabled = bool(dcfg.get("enabled", True))
     ready_accounts = 0
+    initialized_accounts = 0
     accounts_summary: list[dict[str, Any]] = []
     for acc in _cli().get_accounts(cfg):
         port = int(acc.get("cdp_port", 9222) or 9222)
         cdp_ok, _ = _cli().cdp_driver.is_cdp_reachable(port)
+        try:
+            prof_init = bool(_cli().cdp_driver.is_account_profile_initialized(acc))
+        except Exception:
+            prof_init = False
         if cdp_ok:
             ready_accounts += 1
+        if prof_init:
+            initialized_accounts += 1
         accounts_summary.append({
             "id": str(acc.get("id", "")),
             "label": str(acc.get("label", "")),
             "cdp_port": port,
             "cdp_reachable": bool(cdp_ok),
+            "profile_initialized": prof_init,
+            "auto_launch_supported": True,
         })
+    configured_accounts = len(accounts_summary)
+    auto_launch_ready = bool(initialized_accounts > 0 or ready_accounts > 0)
 
     host_agent = (getattr(args, "host_agent", "") or "cli").strip().lower()
     verify_rec = None
@@ -265,6 +276,9 @@ def cmd_ping(args: argparse.Namespace) -> int:
         "gateway_url": gw.base_url,
         "delegate_enabled": delegate_enabled,
         "ready_accounts": ready_accounts,
+        "configured_accounts": configured_accounts,
+        "initialized_accounts": initialized_accounts,
+        "auto_launch_supported": auto_launch_ready,
         "accounts": accounts_summary,
         "capabilities": {
             "image_gen": True,
@@ -297,7 +311,12 @@ def cmd_ping(args: argparse.Namespace) -> int:
         },
         "verified_at": verify_rec["last_verified_at"] if verify_rec else 0.0,
         "note": (
-            "WinControl 网关连通正常，已在控制台点亮该客户端的「已验证」状态。"
+            (
+                "WinControl 网关连通正常，托管浏览器当前未启动（休眠中），但已配置已登录账号，"
+                "发起 delegate / loop start --step 时将自动通过网关拉起，无需手动打开控制台。"
+                if (ready_accounts == 0 and initialized_accounts > 0)
+                else "WinControl 网关连通正常，已在控制台点亮该客户端的「已验证」状态。"
+            )
             if gw_ok and delegate_enabled
             else ("WinControl 网关在线，但「省额委派模式」总开关当前为关闭状态。" if gw_ok else "WinControl 本地网关未运行，请先启动 WinControl 服务。")
         ),
@@ -376,6 +395,7 @@ def _render_beta_loop_skill(agent: str, cli_bat: Path) -> str:
         f'& "{cli_str}" ping --host-agent {ag} --format json\n'
         "```\n"
         "- 若返回 `beta_loop_enabled: false` 或 HTTP `403 beta_loop_disabled`，**立刻停止**并提示用户在 WinControl 控制台「系统设置 → 自动多轮配合」开启开关，严禁重试或绕过。\n"
+        "- **浏览器休眠不是阻塞**：若 `ready_accounts: 0`（`cdp_reachable: false`）但 `auto_launch_supported: true` 或账号 `profile_initialized: true`，仅表示托管浏览器当前未启动；`loop start --step` 会经由网关自动拉起 Chrome，**不要**停下来要求用户先去控制台手动打开浏览器。\n"
         "- **单入口双模式（默认沿用控制台选项，临时可口头切换）**：\n"
         "  - `web_readonly`（**稳妥审查**）：网页端只读出主意、本地 AI 改代码；适合高风险安全审计、架构对抗审查、疑难排障。\n"
         "  - `web_lead`（**省额主力**）：网页端在隔离 `git worktree` 副本中主导读/改/自测，网关锁定测试文件防作弊并本地独立重跑 `--verify` 导出 `.patch`；**必须提供 `--verify`**。适合多文件开发/重构/常规 Bug 修复（**严禁本地先通读源码造成双倍 Token！**）。\n"

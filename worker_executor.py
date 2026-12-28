@@ -72,6 +72,8 @@ class _WorkerRuntime:
     last_engine_used: str = ""
     last_submit_state: str = ""
     last_charged: str = ""
+    strict_non_image_attach: bool = False
+    prompt_txt_fallback_body: str = ""
 
 
 FLOW_FALLBACK_ERROR_CODES = frozenset({
@@ -211,16 +213,51 @@ def _build_worker_prompt_and_attaches(
         redactor=redactor,
         out_dir=_cli().RUNTIME_DIR / "bundles",
     )
-    ctx.all_attaches = [bundle_path, *validated_attaches]
-    ctx.web_prompt = (
+    raw_prompt = str(task.get("prompt", "") or "")
+    full_bundle_prompt = (
         f"你正在以 WinControl 本地打包降级模式执行委派任务（task_id={ctx.task_id}，已附带脱敏上下文包，含 {n_files} 个文件）。\n"
-        f"任务要求：\n{task.get('prompt', '')}\n\n"
+        f"任务要求：\n{raw_prompt}\n\n"
         f"输出规范：\n"
         f"1. 请在回复末尾用纯文本标记 {ctx.start_tag} 与 {ctx.end_tag} 包裹你的最终结论摘要。\n"
         f"2. 如果需要修改或新建本地文件，请在回复中使用如下格式包裹完整文件内容：\n"
         f"<<<WINCONTROL_FILE path=\"相对路径\">>>\n文件内容\n<<<END_WINCONTROL_FILE>>>\n"
         f"3. 严禁在待写入文件中输出 `[REDACTED` 占位符。"
     )
+    max_txt_chars = dcfg.get("long_prompt_txt_chars", _cli().bundle_fallback.LONG_PROMPT_TXT_CHARS_DEFAULT)
+    max_txt_lines = dcfg.get("long_prompt_txt_lines", _cli().bundle_fallback.LONG_PROMPT_TXT_LINES_DEFAULT)
+    if _cli().bundle_fallback.should_offload_prompt_to_txt(
+        raw_prompt,
+        exec_mode=ctx.exec_mode,
+        max_chars=max_txt_chars,
+        max_lines=max_txt_lines,
+    ):
+        prompt_path, _ = _cli().bundle_fallback.write_sanitized_prompt_attachment(
+            task_id=ctx.task_id,
+            prompt=raw_prompt,
+            redactor=redactor,
+            out_dir=_cli().RUNTIME_DIR / "bundles",
+        )
+        preview = " ".join(raw_prompt.split())[:200]
+        ctx.all_attaches = [prompt_path, bundle_path, *validated_attaches]
+        ctx.strict_non_image_attach = True
+        ctx.prompt_txt_fallback_body = full_bundle_prompt
+        ctx.web_prompt = (
+            f"你正在以 WinControl 本地打包降级模式执行委派任务（task_id={ctx.task_id}）。\n"
+            f"由于任务指令较长（{len(raw_prompt)} 字符），完整任务指令已脱敏存放于附件 `{prompt_path.name}`；"
+            f"本地上下文包位于附件 `{bundle_path.name}`（含 {n_files} 个文件）。\n"
+            f"请先完整阅读 `{prompt_path.name}`，再结合 `{bundle_path.name}` 执行。\n"
+            f"任务预览：{preview}...\n\n"
+            f"输出规范：\n"
+            f"1. 请在回复末尾用纯文本标记 {ctx.start_tag} 与 {ctx.end_tag} 包裹你的最终结论摘要。\n"
+            f"2. 如果需要修改或新建本地文件，请在回复中使用如下格式包裹完整文件内容：\n"
+            f"<<<WINCONTROL_FILE path=\"相对路径\">>>\n文件内容\n<<<END_WINCONTROL_FILE>>>\n"
+            f"3. 严禁在待写入文件中输出 `[REDACTED` 占位符。"
+        )
+    else:
+        ctx.all_attaches = [bundle_path, *validated_attaches]
+        ctx.strict_non_image_attach = False
+        ctx.prompt_txt_fallback_body = ""
+        ctx.web_prompt = full_bundle_prompt
     return None
 
 
@@ -399,6 +436,8 @@ def _make_worker_callbacks(
             expected_aspect=ctx.image_aspect,
             prefer_full_size=ctx.image_prefer_full,
             cdp_port=ctx.port,
+            strict_non_image_attach=ctx.strict_non_image_attach,
+            fallback_prompt_body=ctx.prompt_txt_fallback_body,
         )
 
     return {
