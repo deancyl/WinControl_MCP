@@ -490,6 +490,78 @@ class GatewayClient:
         ok, res = self._req("POST", "/_internal/delegate/media_guard", payload, timeout=5.0)
         return ok, res if isinstance(res, dict) else {}
 
+    def acquire_slot(
+        self,
+        task_id: str,
+        account_id: str,
+        *,
+        max_concurrent: int | None = None,
+        wait_timeout_sec: float | None = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "action": "acquire",
+            "task_id": task_id,
+            "account_id": account_id,
+        }
+        if max_concurrent is not None:
+            payload["max_concurrent"] = int(max_concurrent)
+        if wait_timeout_sec is not None:
+            payload["wait_timeout_sec"] = float(wait_timeout_sec)
+        t_out = max(6.0, float(wait_timeout_sec or 0.0) + 5.0)
+        ok, res = self._req("POST", "/_internal/delegate/slot", payload, timeout=t_out)
+        return ok, res if isinstance(res, dict) else {}
+
+    def release_slot(self, task_id: str) -> tuple[bool, dict[str, Any]]:
+        ok, res = self._req(
+            "POST",
+            "/_internal/delegate/slot",
+            {"action": "release", "task_id": task_id},
+            timeout=5.0,
+        )
+        return ok, res if isinstance(res, dict) else {}
+
+    def claim_tab_lease(
+        self,
+        task_id: str,
+        tab_id: str,
+        *,
+        cdp_port: int = 0,
+        account_id: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        ok, res = self._req(
+            "POST",
+            "/_internal/delegate/tab_lease",
+            {
+                "action": "claim",
+                "task_id": task_id,
+                "tab_id": tab_id,
+                "cdp_port": int(cdp_port or 0),
+                "account_id": str(account_id or ""),
+            },
+            timeout=5.0,
+        )
+        return ok, res if isinstance(res, dict) else {}
+
+    def release_tab_lease(self, task_id: str) -> tuple[bool, dict[str, Any]]:
+        ok, res = self._req(
+            "POST",
+            "/_internal/delegate/tab_lease",
+            {"action": "release", "task_id": task_id},
+            timeout=5.0,
+        )
+        return ok, res if isinstance(res, dict) else {}
+
+    def list_leased_tabs(self, cdp_port: int = 0, exclude_task_id: str = "") -> list[str]:
+        ok, res = self._req(
+            "POST",
+            "/_internal/delegate/tab_lease",
+            {"action": "list", "cdp_port": int(cdp_port or 0), "exclude_task_id": exclude_task_id},
+            timeout=5.0,
+        )
+        if ok and isinstance(res, dict) and isinstance(res.get("leased_tab_ids"), list):
+            return [str(x) for x in res["leased_tab_ids"] if x]
+        return []
+
     def ensure_chrome(self, account_id: str, *, visible: bool = False, open_url: str = "") -> tuple[bool, Any]:
         return self._req(
             "POST",
@@ -881,6 +953,10 @@ def cmd_delegate(args: argparse.Namespace) -> int:
     eff_preset = getattr(args, "preset", "inherit") or "inherit"
     eff_mode = getattr(args, "mode", "auto") or "auto"
     eff_output_dir = str(getattr(args, "output_dir", "") or "").strip()
+    eff_tool = str(getattr(args, "tool", "none") or "none").strip().lower()
+    if eff_tool in ("canvas", "deep_research") and eff_mode == "auto":
+        # Pure generation / research tools bypass @WinControl chip mcp_duplex routing.
+        eff_mode = "bundle"
 
     if resume_ref:
         src_task, src_err = _resolve_resume_source(gw, resume_ref, target_cwd if args.cwd else None)
@@ -976,9 +1052,14 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         "worker_pid": os.getpid(),
     })
     if not ok_c or not isinstance(c_res, dict) or not c_res.get("task"):
-        err_code = str(c_res.get("error", "") or "") if isinstance(c_res, dict) else ""
+        err_code = str(c_res.get("error_code") or c_res.get("error") or "") if isinstance(c_res, dict) else ""
         err_msg = (c_res.get("message") or err_code or str(c_res)) if isinstance(c_res, dict) else str(c_res)
-        exit_c = 2 if err_code == "delegate_disabled" else 1
+        if err_code == "delegate_disabled":
+            exit_c = 2
+        elif err_code == "account_concurrency_limit":
+            exit_c = 16
+        else:
+            exit_c = 1
         _print_result(
             {"ok": False, "status": "failed", "exit_code": exit_c, "error_code": err_code, "error": err_msg},
             args.format,
@@ -1010,6 +1091,16 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             worker_cmd.append("--attach-any")
         if resume_url:
             worker_cmd.extend(["--resume-url", resume_url])
+        if getattr(args, "tool", "none") and getattr(args, "tool", "none") != "none":
+            worker_cmd.extend(["--tool", str(args.tool)])
+        if getattr(args, "allow_tool_fallback", False):
+            worker_cmd.append("--allow-tool-fallback")
+        if getattr(args, "artifact_name", ""):
+            worker_cmd.extend(["--artifact-name", str(args.artifact_name)])
+        if getattr(args, "output_dir", ""):
+            worker_cmd.extend(["--output-dir", str(args.output_dir)])
+        if getattr(args, "show_browser", False):
+            worker_cmd.append("--show-browser")
         for cf in (args.context_file or []):
             worker_cmd.extend(["--context-file", cf])
         proc = subprocess.Popen(
@@ -1052,6 +1143,13 @@ def _normalize_cli_report(report: dict[str, Any], task: dict[str, Any] | None) -
         task_bus.merge_media_meta(out, task, overwrite=False, include_baseline=False)
         if not out.get("videos") and isinstance(task.get("videos"), list) and task.get("videos"):
             out["videos"] = list(task["videos"])[:12]
+        for tk in ("tool_requested", "tool_used", "tool_fallback_reason"):
+            if not out.get(tk) and task.get(tk):
+                out[tk] = str(task[tk])
+        if not out.get("artifacts") and isinstance(task.get("artifacts"), list) and task.get("artifacts"):
+            out["artifacts"] = list(task["artifacts"])[:12]
+        if not out.get("sources") and isinstance(task.get("sources"), list) and task.get("sources"):
+            out["sources"] = list(task["sources"])[:20]
     if out.get("status") != "completed":
         ok_hv, _ = task_bus.is_task_harvestable(out)
         if not ok_hv:
@@ -1270,6 +1368,13 @@ def cmd_harvest(args: argparse.Namespace) -> int:
         hv_out_dir = cand.resolve(strict=False)
         if not is_safe_output_dir(hv_out_dir, app_dir=BASE_DIR):
             hv_out_dir = (hv_cwd / "outputs" / default_sub).resolve(strict=False)
+    elif str(getattr(args, "output_dir", "") or "").strip():
+        cand = Path(str(getattr(args, "output_dir", "")).strip())
+        if not cand.is_absolute():
+            cand = hv_cwd / cand
+        hv_out_dir = cand.resolve(strict=False)
+        if not is_safe_output_dir(hv_out_dir, app_dir=BASE_DIR):
+            hv_out_dir = None
 
     if is_flow_harvest:
         claimed_other = receipt_store.get_claimed_asset_keys(conversation_url=conv_url, exclude_task_id=req_tid)
@@ -1294,6 +1399,8 @@ def cmd_harvest(args: argparse.Namespace) -> int:
             nonce=str(task.get("nonce", "") or ""),
             wait_finish_sec=float(getattr(args, "wait_finish_sec", 60) or 60),
             media_mode=is_image_task,
+            tool=str(getattr(args, "tool", "none") or "none"),
+            artifact_name=str(getattr(args, "artifact_name", "") or "").strip(),
             output_dir=hv_out_dir,
             filename_stem=str(task.get("filename") or req_tid),
             cwd=hv_cwd,
@@ -1937,7 +2044,11 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--allow-write", action="append", default=[], help="Allowed write glob (repeatable)")
     pd.add_argument("--forbid-write", action="append", default=[], help="Forbidden write glob (repeatable)")
     pd.add_argument("--verify", default="", help="Verification command to run in bundle fallback mode")
-    pd.add_argument("--output-dir", default="", help="Output directory for image mode (relative to --cwd or absolute)")
+    pd.add_argument("--output-dir", default="", help="Output directory for image/canvas mode (relative to --cwd or absolute)")
+    pd.add_argument("--tool", choices=["none", "canvas", "deep_research"], default="none", help="Optional Gemini Web tool switch (default: none)")
+    pd.add_argument("--allow-tool-fallback", action="store_true", help="Fallback to plain chat mode if --tool switch is unconfirmed")
+    pd.add_argument("--artifact-name", default="", help="Optional Canvas artifact filename stem")
+    pd.add_argument("--show-browser", action="store_true", help="Bring Chrome window to foreground to watch progress (default: silent background)")
     pd.add_argument("--filename", default="", help="Output filename stem for image mode (auto-numbered on collision)")
     pd.add_argument("--aspect", default="", help="Target aspect ratio hint for image mode (e.g. 16:9, 9:16, 1:1)")
     pd.add_argument("--style", default="", help="Optional art style hint for image mode")
@@ -1956,6 +2067,11 @@ def build_parser() -> argparse.ArgumentParser:
     pwk.add_argument("--idle-timeout-sec", type=int, default=None)
     pwk.add_argument("--attach-any", action="store_true")
     pwk.add_argument("--resume-url", default="")
+    pwk.add_argument("--tool", choices=["none", "canvas", "deep_research"], default="none")
+    pwk.add_argument("--allow-tool-fallback", action="store_true")
+    pwk.add_argument("--artifact-name", default="")
+    pwk.add_argument("--show-browser", action="store_true")
+    pwk.add_argument("--output-dir", default="")
     pwk.add_argument("--context-file", action="append", default=[])
     pwk.set_defaults(func=cmd_worker)
 
@@ -1971,6 +2087,9 @@ def build_parser() -> argparse.ArgumentParser:
     phv.add_argument("task_id", nargs="?", default="", help="Task ID or 'last' (omit when using --list-pending / --clear-receipt)")
     phv.add_argument("--cwd", default="", help="Optional workspace hint when task_id is 'last' or filtering --list-pending")
     phv.add_argument("--url", default="", help="Optional explicit conversation URL override")
+    phv.add_argument("--tool", choices=["none", "canvas", "deep_research"], default="none", help="Optional tool mode for harvesting Canvas artifacts or DR sources")
+    phv.add_argument("--output-dir", default="", help="Output directory for harvested Canvas artifacts")
+    phv.add_argument("--artifact-name", default="", help="Optional harvested Canvas artifact filename stem")
     phv.add_argument("--wait-finish-sec", type=int, default=60, help="Max seconds to wait if Gemini is still finishing")
     phv.add_argument("--list-pending", action="store_true", help="List 7-day pending media receipts awaiting zero-quota harvest")
     phv.add_argument("--clear-receipt", default="", help="Clear a local pending media receipt by task_id or 'all'")
@@ -2002,7 +2121,11 @@ def build_parser() -> argparse.ArgumentParser:
     prs.add_argument("--allow-write", action="append", default=[])
     prs.add_argument("--forbid-write", action="append", default=[])
     prs.add_argument("--verify", default="")
-    prs.add_argument("--output-dir", default="", help="Optional output directory override when resuming image task")
+    prs.add_argument("--output-dir", default="", help="Optional output directory override when resuming image/canvas task")
+    prs.add_argument("--tool", choices=["none", "canvas", "deep_research"], default="none", help="Optional Gemini Web tool switch")
+    prs.add_argument("--allow-tool-fallback", action="store_true")
+    prs.add_argument("--artifact-name", default="", help="Optional Canvas artifact filename stem")
+    prs.add_argument("--show-browser", action="store_true", help="Bring Chrome window to foreground to watch progress (default: silent background)")
     prs.add_argument("--filename", default="", help="Optional filename stem override when resuming image task")
     prs.add_argument("--aspect", default="", help="Optional aspect ratio hint")
     prs.add_argument("--style", default="", help="Optional style hint")

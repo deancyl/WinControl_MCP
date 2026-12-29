@@ -4,6 +4,36 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.1] - 2026-12-29
+
+### 多任务并发隔离（默认上限 3 条，互不打架） (`task_bus.py`, `server_internal_api.py`, `worker_executor.py`, `delegate_cli.py`, `test_v061_multitask.py`)
+- **白话**：以前多个任务同时派发时可能抢同一个浏览器标签页、互相覆盖草稿，或者一个任务结束时顺手把另一个任务的临时目录通行证收走。现在默认支持单账号最多 **3 条任务并发执行**，每条任务独占自己的独立标签页，第 4 条会明确排队或提示已达上限；临时工作区权限改为引用计数管理，互不干扰。
+- **技术细节**：
+  - `task_bus.py`：新增 `DEFAULT_MAX_CONCURRENT_PER_ACCOUNT = 3` 与 `AccountConcurrencyLimitError`（`error_code="account_concurrency_limit"`）；新增线程安全且可重启重建的每账号并发槽位（`acquire_account_slot` / `release_account_slot` / `get_account_concurrency_state`，支持 `wait_timeout_sec`）及独占标签页租约（`claim_tab_lease` / `release_tab_lease` / `get_leased_tab_ids`）；将 `temp_pass` 升级为按 `(host_agent, norm_cwd)` 的引用计数表（Windows 路径大小写与斜杠归一化），仅归零时收回；终态/取消/孤儿回收统一经 `_release_task_leases_locked` 幂等释放；
+  - `server_internal_api.py`：`/_internal/delegate/create` 接入 `delegate.max_concurrent_per_account`（默认 `3`）与 `concurrency_wait_timeout_sec`（超限返回 HTTP `429` + `account_concurrency_limit`）；新增 `/_internal/delegate/slot` 与 `/_internal/delegate/tab_lease` 接口；
+  - `worker_executor.py` & `delegate_cli.py`：新增 `_acquire_isolated_tab`，非 `resume` 任务恒传 `force_new=True` 并原子申请 tab 租约（撞车重试最多 3 次），`resume` 保持复用原会话；占槽超限返回明确 `exit_code=16`；failover 切备用账号前先校验并占用备用槽位；补齐 `tool_requested` / `tool_used` / `tool_fallback_reason` / `artifacts` / `sources` 5 字段在网关上报、脱敏持久化、`build_compact_report` 与 `_normalize_cli_report` 中的端到端透传。
+
+### Gemini Web Canvas 与 Deep Research 模式支持 (`cdp_canvas.py`, `cdp_driver.py`, `worker_executor.py`, `delegate_cli.py`, `test_v061_canvas.py`)
+- **白话**：新增显式 `--tool canvas` / `--tool deep_research` 模式（默认 `none`，不影响既有对话、打包、生图与生视频流程）。Canvas 模式下会自动打开工具菜单切换到 Canvas、在后台等待右侧面板生成完毕，并直接读取底层编辑器的**完整无损源码**（即使长网页或带内联 SVG 也不会因为虚拟滚动被截断），按 `v1 -> v2` 版本号原子保存到本地目录，不把大段 HTML 塞回对话上下文；Deep Research 支持提取参考信源链接。
+- **技术细节**：
+  - 新增纯 stdlib 模块 `cdp_canvas.py`：工具开关 `normalize_tool_name` / `activate_tool_on_page`（白名单 + 排除词防误点 + 二次 DOM 确认 + 菜单项最长 `1.6s` 轮询）；`_click_point_safely` 遇 `TimeoutError` 自动降级为 `document.elementFromPoint(x, y).click()`；
+  - 无损工件提取 `extract_canvas_artifact_on_page` 优先读取 Gemini Canvas 底层 Monaco 完整模型 **`window.monaco.editor.getModels()`**（`method: "editor_model"`，彻底解决 `.view-line` 虚拟滚动截断），其次回退 `textarea` / `.cm-content` / `.view-line` / `pre code`；基于 stdlib `HTMLParser` 的 `compute_close_checks` 校验 `doctype`、`</html>`、`wx-article-content` 闭合与 `<svg>` 平衡；`save_canvas_artifact` 支持 `v1 -> v2` 版本化原子落盘；`summarize_for_stdout` 剥离大工件正文仅回传元数据与文件路径；
+  - `cdp_driver.py` / `worker_executor.py` / `delegate_cli.py`：`delegate` / `resume` / `harvest` 新增 `--tool {none,canvas,deep_research}`、`--allow-tool-fallback`、`--artifact-name`（`harvest` 同步支持 `--output-dir`）；`--tool canvas|deep_research` 在 `--mode auto` 下自动路由至 `bundle`；`_poll_turn_until_done` 将 Canvas 面板变化纳入 `dom_sig` 防 `idle_timeout` 误杀；修复 `_run_one_turn` 作用域误引 `args` 的问题（统一收敛至 `_WorkerRuntime`）。
+
+### 默认后台静默执行与隐藏页点击超时根治 (`cdp_protocol.py`, `cdp_driver.py`, `worker_executor.py`, `delegate_cli.py`, `test_v057_flow_and_video.py`)
+- **白话**：以前浏览器窗口在后台或被遮挡时，鼠标点击指令会反复卡超时长达 3~5 分钟；而且每次调用都会强行把浏览器弹到前台抢焦点。现在 Gemini Web 调用**默认在后台静默完成、不再弹出抢焦点**；遇到后台渲染暂停导致的点击超时会秒级自动切换为网页原生 DOM focus/click 继续执行；想实时看进度时随时加 `--show-browser` 或在控制台点「打开网页」即可。
+- **技术细节**：
+  - `cdp_protocol.py`：`mouse_move` / `human_move_and_click` / `trusted_click` 单步 `Input.dispatchMouseEvent` 默认超时从 `10.0s` 降至 `2.5s`（点击 `3.0s`），增加 `move_deadline` 总超时保护与 `mousePressed`/`mouseReleased` 成对释放保护；`ensure_window_visible()` 补充二次 `document.visibilityState` 校验告警；
+  - `cdp_driver.py`：全链路（`_prepare_turn_session` / `_select_ui_mode_on_page` / `_select_model_on_page` / `_select_thinking_level_on_page` / `_insert_mention_and_prompt` / `_submit_with_verification`）捕获 `TimeoutError` 并快速降级（DOM focus / `elementFromPoint().click()` / 单次 `Enter` 后直跳原子 DOM `b.click()`）；新增 `allow_foreground: bool = False` 控制是否允许置顶/恢复窗口；
+  - `worker_executor.py` & `delegate_cli.py`：新增 `--show-browser` 与配置项 `delegate.show_browser_window`（默认 `false`），默认静默启动/运行后台 Chrome（Google Flow `cdp_flow.py` 保持原有可见性保障逻辑不变）。
+
+### 回归测试与实机验收
+- 新增 `test_v061_multitask.py` 与 `test_v061_canvas.py`，并在 `test_v057_flow_and_video.py` 补充后台隐藏页超时降级与 `allow_foreground` 默认静默断言；
+- 针对性回归：`py_compile` + `unittest test_v061_multitask test_v061_canvas test_v057_flow_and_video test_v060_long_prompt_txt test_v0311_temp_pass_and_guards` **`84/84 OK`**，另 `test_v033_cdp_resilience.py` **15/15 PASS**、`test_v034_modes_thinking.py` **23/23 PASS**；
+- 实机验收（后台 `vis=hidden` Chrome + 网关重启）：并发槽位 `1/3`~`3/3` 成功且第 4 条 HTTP `429` (`account_concurrency_limit`) 拦截、`tab_lease` 同端口互斥生效；真实 Canvas 端到端生成 `53s` 完成并经 `window.monaco.editor.getModels()` 无损提取完整 HTML5 + 内联 `<svg>`（`has_doctype=True`、`has_html_close=True`、`svg_balanced=True`）。
+
+---
+
 ## [v0.6.0] - 2026-12-29
 
 ### 无 MCP 回退模式下超长 Prompt 自动转 `.txt` 附件上传 (`bundle_fallback.py`, `cdp_media.py`, `cdp_driver.py`, `worker_executor.py`, `test_v060_long_prompt_txt.py`)

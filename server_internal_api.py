@@ -44,6 +44,8 @@ _INTERNAL_PATHS: frozenset[str] = frozenset({
     "/_internal/delegate/tasks",
     "/_internal/delegate/task",
     "/_internal/delegate/create",
+    "/_internal/delegate/slot",
+    "/_internal/delegate/tab_lease",
     "/_internal/delegate/update",
     "/_internal/delegate/report",
     "/_internal/delegate/media_guard",
@@ -452,7 +454,24 @@ async def _handle_internal_delegate(
                 status_code=403,
             )
         body = await _read_json_body(receive)
-        t = s.TASK_BUS.create_task(
+        cfg_now = s._load_config()
+        dcfg = cfg_now.get("delegate") if isinstance(cfg_now.get("delegate"), dict) else {}
+        max_concurrent = max(
+            1,
+            int(
+                dcfg.get("max_concurrent_per_account", task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT)
+                or task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT
+            ),
+        )
+        wait_slot_timeout = max(
+            0.0,
+            float(
+                body.get("wait_slot_timeout_sec")
+                if body.get("wait_slot_timeout_sec") is not None
+                else (dcfg.get("concurrency_wait_timeout_sec", 0) or 0)
+            ),
+        )
+        create_kwargs = dict(
             prompt=str(body.get("prompt", "") or ""),
             cwd=str(body.get("cwd", str(s.DEFAULT_ROOT)) or str(s.DEFAULT_ROOT)),
             host_agent=str(body.get("host_agent", "cli") or "cli"),
@@ -478,8 +497,78 @@ async def _handle_internal_delegate(
             loop_id=str(body.get("loop_id", "") or ""),
             loop_readonly=bool(body.get("loop_readonly", False)),
             worker_pid=body.get("worker_pid"),
+            max_concurrent_per_account=max_concurrent,
+            wait_slot_timeout_sec=wait_slot_timeout,
         )
+        try:
+            if wait_slot_timeout > 0:
+                loop = _asyncio.get_running_loop()
+                t = await loop.run_in_executor(None, lambda: s.TASK_BUS.create_task(**create_kwargs))
+            else:
+                t = s.TASK_BUS.create_task(**create_kwargs)
+        except task_bus.AccountConcurrencyLimitError as exc:
+            return JSONResponse(exc.to_payload(), status_code=429)
         return JSONResponse({"ok": True, "task": t})
+    if path == "/_internal/delegate/slot":
+        cfg_now = s._load_config()
+        dcfg = cfg_now.get("delegate") if isinstance(cfg_now.get("delegate"), dict) else {}
+        default_max = max(
+            1,
+            int(
+                dcfg.get("max_concurrent_per_account", task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT)
+                or task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT
+            ),
+        )
+        if method == "GET":
+            qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
+            acc_q = (qs.get("account_id", [""])[0] or "").strip()
+            return JSONResponse(s.TASK_BUS.get_account_concurrency_state(account_id=acc_q, max_concurrent=default_max))
+        body = await _read_json_body(receive)
+        action = str(body.get("action", "state") or "state").strip().lower()
+        tid = str(body.get("task_id", "") or "").strip()
+        acc_id = str(body.get("account_id", "") or "").strip()
+        max_c = max(1, int(body.get("max_concurrent") or default_max))
+        if action == "acquire":
+            wait_t = max(
+                0.0,
+                float(
+                    body.get("wait_timeout_sec")
+                    if body.get("wait_timeout_sec") is not None
+                    else (dcfg.get("concurrency_wait_timeout_sec", 0) or 0)
+                ),
+            )
+            if wait_t > 0:
+                loop = _asyncio.get_running_loop()
+                ok_s, info_s = await loop.run_in_executor(
+                    None,
+                    lambda: s.TASK_BUS.acquire_account_slot(
+                        tid, acc_id, max_concurrent=max_c, wait_timeout_sec=wait_t
+                    ),
+                )
+            else:
+                ok_s, info_s = s.TASK_BUS.acquire_account_slot(
+                    tid, acc_id, max_concurrent=max_c, wait_timeout_sec=0.0
+                )
+            return JSONResponse(info_s, status_code=200 if ok_s else 429)
+        if action == "release":
+            return JSONResponse(s.TASK_BUS.release_account_slot(tid))
+        return JSONResponse(s.TASK_BUS.get_account_concurrency_state(account_id=acc_id, max_concurrent=max_c))
+    if path == "/_internal/delegate/tab_lease" and method == "POST":
+        body = await _read_json_body(receive)
+        action = str(body.get("action", "list") or "list").strip().lower()
+        tid = str(body.get("task_id", "") or "").strip()
+        cdp_port = int(body.get("cdp_port", 0) or 0)
+        if action == "claim":
+            tab_id = str(body.get("tab_id", "") or "").strip()
+            acc_id = str(body.get("account_id", "") or "").strip()
+            ok_l, info_l = s.TASK_BUS.claim_tab_lease(tid, tab_id, cdp_port=cdp_port, account_id=acc_id)
+            return JSONResponse(info_l, status_code=200 if ok_l else 409)
+        if action == "release":
+            released = s.TASK_BUS.release_tab_lease(tid)
+            return JSONResponse({"ok": True, "task_id": tid, "released": released})
+        exclude_tid = str(body.get("exclude_task_id", tid) or "").strip()
+        leased = s.TASK_BUS.get_leased_tab_ids(cdp_port=cdp_port, exclude_task_id=exclude_tid)
+        return JSONResponse({"ok": True, "cdp_port": cdp_port, "leased_tab_ids": leased})
     if path == "/_internal/delegate/update" and method == "POST":
         body = await _read_json_body(receive)
         tid = str(body.get("task_id", "") or "").strip()
@@ -530,6 +619,11 @@ async def _handle_internal_delegate(
             videos=body.get("videos") if isinstance(body.get("videos"), list) else None,
             manifest_path=str(body.get("manifest_path", "") or ""),
             image_tool_activated=body.get("image_tool_activated") if isinstance(body.get("image_tool_activated"), bool) else None,
+            tool_requested=str(body.get("tool_requested", "") or ""),
+            tool_used=str(body.get("tool_used", "") or ""),
+            tool_fallback_reason=str(body.get("tool_fallback_reason", "") or ""),
+            artifacts=body.get("artifacts") if isinstance(body.get("artifacts"), list) else None,
+            sources=body.get("sources") if isinstance(body.get("sources"), list) else None,
             **task_bus.extract_media_meta(body, include_baseline=True),
         )
         if not t:

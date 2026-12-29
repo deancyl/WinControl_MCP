@@ -972,6 +972,196 @@ class TestV059RootCauseHardening(unittest.TestCase):
         self.assertIn(("Browser.getWindowForTarget", {}), calls)
         self.assertIn(("Browser.setWindowBounds", {"windowId": 42, "bounds": {"windowState": "normal"}}), calls)
 
+    def test_mouse_move_fast_fails_on_first_step_timeout(self) -> None:
+        import cdp_protocol
+
+        sent: list[dict] = []
+
+        def _fake_send(method: str, params: dict | None = None, timeout: float = 10.0):
+            sent.append({"method": method, "params": params, "timeout": timeout})
+            raise TimeoutError("timed out")
+
+        cli = object.__new__(cdp_protocol.CdpClient)
+        cli._has_mouse_pos = True
+        cli._mouse_x = 10.0
+        cli._mouse_y = 10.0
+        cli.send = _fake_send  # type: ignore[method-assign]
+        with self.assertRaises(TimeoutError):
+            cli.mouse_move(100.0, 100.0, steps=7, event_timeout=2.5, sleep_fn=lambda _: None)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["timeout"], 2.5)
+
+    def test_human_move_and_click_skips_mouse_released_on_press_timeout(self) -> None:
+        import cdp_protocol
+
+        events: list[str] = []
+
+        def _fake_send(method: str, params: dict | None = None, timeout: float = 10.0):
+            ev_type = (params or {}).get("type", "")
+            events.append(ev_type)
+            if ev_type == "mousePressed":
+                raise TimeoutError("press timed out")
+            return {}
+
+        cli = object.__new__(cdp_protocol.CdpClient)
+        cli._has_mouse_pos = True
+        cli._mouse_x = 10.0
+        cli._mouse_y = 10.0
+        cli.send = _fake_send  # type: ignore[method-assign]
+        with self.assertRaises(TimeoutError):
+            cli.human_move_and_click(50.0, 50.0, steps=2, event_timeout=2.5, sleep_fn=lambda _: None)
+        self.assertIn("mousePressed", events)
+        self.assertNotIn("mouseReleased", events)
+
+    def test_submit_with_verification_breaks_to_dom_click_after_mouse_timeout(self) -> None:
+        import cdp_driver
+
+        calls = {"mouse": 0, "enter": 0, "dom_click": 0, "vis_recover": 0}
+
+        class _TimeoutSubmitCdp:
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 4.0):
+                if "b.click()" in expr:
+                    calls["dom_click"] += 1
+                    return True
+                if "editorTextLen" in expr:
+                    return {"editorTextLen": 0 if calls["dom_click"] > 0 else 10, "isGenerating": False}
+                return False
+
+            def mouse_click(self, x: float, y: float):
+                calls["mouse"] += 1
+                raise TimeoutError("mouse timed out")
+
+            def press_key(self, key: str, code: str = "", windows_vk: int = 0, modifiers: int = 0):
+                calls["enter"] += 1
+                return None
+
+            def ensure_window_visible(self, sleep_fn=None):
+                calls["vis_recover"] += 1
+                return True
+
+        with mock.patch.object(cdp_driver, "_find_send_button_point", return_value={"x": 100.0, "y": 200.0, "disabled": False}):
+            ok_bg, _ = cdp_driver._submit_with_verification(
+                _TimeoutSubmitCdp(),
+                selectors=cdp_driver.DEFAULT_SELECTORS,
+                probe_js="editorTextLen",
+                baseline_responses=0,
+                baseline_users=0,
+                had_conv_id=False,
+                sleep_fn=lambda _: None,
+            )
+        self.assertTrue(ok_bg)
+        self.assertEqual(calls["vis_recover"], 0)
+        calls.update({"mouse": 0, "enter": 0, "dom_click": 0, "vis_recover": 0})
+        with mock.patch.object(cdp_driver, "_find_send_button_point", return_value={"x": 100.0, "y": 200.0, "disabled": False}):
+            ok, _ = cdp_driver._submit_with_verification(
+                _TimeoutSubmitCdp(),
+                selectors=cdp_driver.DEFAULT_SELECTORS,
+                probe_js="editorTextLen",
+                baseline_responses=0,
+                baseline_users=0,
+                had_conv_id=False,
+                allow_foreground=True,
+                sleep_fn=lambda _: None,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(calls["mouse"], 1)
+        self.assertEqual(calls["vis_recover"], 1)
+        self.assertEqual(calls["enter"], 1)
+        self.assertEqual(calls["dom_click"], 1)
+
+    def test_submit_with_verification_skips_enter_when_both_timeout(self) -> None:
+        import cdp_driver
+
+        calls = {"mouse": 0, "enter": 0, "dom_click": 0}
+
+        class _BothTimeoutCdp:
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 4.0):
+                if "b.click()" in expr:
+                    calls["dom_click"] += 1
+                    return True
+                if "editorTextLen" in expr:
+                    return {"editorTextLen": 0 if calls["dom_click"] > 0 else 10, "isGenerating": False}
+                return False
+
+            def mouse_click(self, x: float, y: float):
+                calls["mouse"] += 1
+                raise TimeoutError("mouse timed out")
+
+            def press_key(self, key: str, code: str = "", windows_vk: int = 0, modifiers: int = 0):
+                calls["enter"] += 1
+                raise TimeoutError("enter timed out")
+
+        with mock.patch.object(cdp_driver, "_find_send_button_point", return_value={"x": 100.0, "y": 200.0, "disabled": False}):
+            ok, _ = cdp_driver._submit_with_verification(
+                _BothTimeoutCdp(),
+                selectors=cdp_driver.DEFAULT_SELECTORS,
+                probe_js="editorTextLen",
+                baseline_responses=0,
+                baseline_users=0,
+                had_conv_id=False,
+                sleep_fn=lambda _: None,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(calls["mouse"], 1)
+        self.assertEqual(calls["enter"], 1)
+        self.assertEqual(calls["dom_click"], 1)
+
+    def test_select_ui_mode_model_and_insert_handle_mouse_timeout(self) -> None:
+        import cdp_driver
+
+        class _MouseTimeoutCdp:
+            def __init__(self) -> None:
+                self.dom_clicks = 0
+                self.inserted: list[str] = []
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 4.0):
+                if "document.elementFromPoint" in expr:
+                    self.dom_clicks += 1
+                    return True
+                if "hasModePicker" in expr or "pickerPoint" in expr:
+                    return {"ok": True, "pickerPoint": {"x": 10.0, "y": 10.0}, "pickerText": "Auto"}
+                return [{"text": "Task", "x": 10.0, "y": 10.0, "pressed": False, "disabled": False}]
+
+            def mouse_click(self, x: float, y: float):
+                raise TimeoutError("mouse timed out")
+
+            def mouse_move(self, x: float, y: float):
+                raise TimeoutError("hover timed out")
+
+            def press_key(self, key: str, code: str = "", windows_vk: int = 0, modifiers: int = 0):
+                return None
+
+            def insert_text(self, text: str):
+                self.inserted.append(text)
+
+        fake = _MouseTimeoutCdp()
+        mode, reason = cdp_driver._select_ui_mode_on_page(fake, cdp_driver.DEFAULT_SELECTORS, "task", sleep_fn=lambda _: None)
+        self.assertEqual((mode, reason), ("chat", "task_switch_unconfirmed"))
+
+        model, menu_open = cdp_driver._select_model_on_page(fake, cdp_driver.DEFAULT_SELECTORS, ["Neon"], sleep_fn=lambda _: None)
+        self.assertEqual((model, menu_open), ("Auto", False))
+
+        thinking = cdp_driver._select_thinking_level_on_page(fake, cdp_driver.DEFAULT_SELECTORS, "high", sleep_fn=lambda _: None)
+        self.assertEqual(thinking, "")
+
+        with (
+            mock.patch.object(cdp_driver, "_focus_and_clear_editor", return_value={"x": 20.0, "y": 20.0}),
+            mock.patch.object(cdp_driver, "_find_mention_option", return_value={"x": 30.0, "y": 30.0}),
+            mock.patch.object(cdp_driver, "_find_send_button_point", return_value={"x": 40.0, "y": 40.0, "disabled": False}),
+        ):
+            ok_ins, chip_ok, err = cdp_driver._insert_mention_and_prompt(
+                fake,
+                selectors=cdp_driver.DEFAULT_SELECTORS,
+                mention_app="WinControl",
+                prompt="hello",
+                sleep_fn=lambda _: None,
+            )
+        self.assertTrue(ok_ins)
+        self.assertTrue(chip_ok)
+        self.assertEqual(err, "")
+        self.assertGreaterEqual(fake.dom_clicks, 1)
+        self.assertIn("hello", fake.inserted)
+
     def test_wait_flow_start_button_ready_waits_for_disabled_to_enable(self) -> None:
         probes = [
             {"found": True, "disabled": True, "occluded": False, "x": 1, "y": 1, "boxX": 0, "boxY": 0, "width": 20, "height": 20},

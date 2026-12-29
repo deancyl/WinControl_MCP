@@ -456,27 +456,56 @@ class CdpClient:
             raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
         return res.get("result", {}).get("value")
 
-    def mouse_move(self, x: float, y: float, *, steps: int = 1, sleep_fn: Callable[[float], None] = time.sleep) -> None:
+    def mouse_move(
+        self,
+        x: float,
+        y: float,
+        *,
+        steps: int = 1,
+        event_timeout: float = 2.5,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         """Trusted CDP mouse move with optional multi-step human-like trajectory."""
         tx, ty = float(x), float(y)
         n_steps = max(1, int(steps or 1))
+        ev_timeout = max(0.5, float(event_timeout))
         if n_steps > 1 and self._has_mouse_pos:
             sx, sy = self._mouse_x, self._mouse_y
+            move_deadline = time.monotonic() + max(1.0, ev_timeout * 2.0)
             for i in range(1, n_steps + 1):
+                if i > 1 and time.monotonic() >= move_deadline:
+                    self.send(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mouseMoved", "x": tx, "y": ty},
+                        timeout=ev_timeout,
+                    )
+                    break
                 t = i / n_steps
                 # Smoothstep easing for natural cursor acceleration/deceleration
                 ease = t * t * (3.0 - 2.0 * t)
                 cx = sx + (tx - sx) * ease
                 cy = sy + (ty - sy) * ease
-                self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy}, timeout=10.0)
+                self.send(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseMoved", "x": cx, "y": cy},
+                    timeout=ev_timeout,
+                )
                 if i < n_steps:
                     sleep_fn(random.uniform(0.008, 0.018))
         else:
             try:
-                self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": tx, "y": ty}, timeout=10.0)
+                self.send(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseMoved", "x": tx, "y": ty},
+                    timeout=ev_timeout,
+                )
             except TimeoutError:
                 sleep_fn(0.15)
-                self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": tx, "y": ty}, timeout=10.0)
+                self.send(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseMoved", "x": tx, "y": ty},
+                    timeout=ev_timeout,
+                )
         self._mouse_x, self._mouse_y = tx, ty
         self._has_mouse_pos = True
 
@@ -487,10 +516,13 @@ class CdpClient:
         *,
         box: dict[str, float] | None = None,
         steps: int | None = None,
+        event_timeout: float = 2.5,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         """Compliant human-paced trajectory move + natural in-box offset click (no instant 0ms teleport)."""
         tx, ty = float(x), float(y)
+        ev_timeout = max(0.5, float(event_timeout))
+        click_timeout = max(ev_timeout, 3.0)
         if isinstance(box, dict) and float(box.get("width", 0) or 0) > 6 and float(box.get("height", 0) or 0) > 6:
             bx = float(box.get("x", tx))
             by = float(box.get("y", ty))
@@ -506,19 +538,27 @@ class CdpClient:
             self._mouse_x = max(10.0, tx - random.uniform(40.0, 120.0))
             self._mouse_y = max(10.0, ty - random.uniform(25.0, 90.0))
             self._has_mouse_pos = True
-        self.mouse_move(tx, ty, steps=n_steps, sleep_fn=sleep_fn)
+        self.mouse_move(tx, ty, steps=n_steps, event_timeout=ev_timeout, sleep_fn=sleep_fn)
         sleep_fn(random.uniform(0.06, 0.14))
-        self.send(
-            "Input.dispatchMouseEvent",
-            {"type": "mousePressed", "x": tx, "y": ty, "button": "left", "buttons": 1, "clickCount": 1},
-            timeout=10.0,
-        )
-        sleep_fn(random.uniform(0.025, 0.055))
-        self.send(
-            "Input.dispatchMouseEvent",
-            {"type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1},
-            timeout=10.0,
-        )
+        pressed = False
+        try:
+            self.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": tx, "y": ty, "button": "left", "buttons": 1, "clickCount": 1},
+                timeout=click_timeout,
+            )
+            pressed = True
+            sleep_fn(random.uniform(0.025, 0.055))
+        finally:
+            if pressed:
+                try:
+                    self.send(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1},
+                        timeout=click_timeout,
+                    )
+                except Exception as exc:
+                    sys.stderr.write(f"[cdp_driver] WARN: mouseReleased failed: {exc}\n")
 
     def trusted_click(
         self,
@@ -528,31 +568,41 @@ class CdpClient:
         human: bool = True,
         box: dict[str, float] | None = None,
         steps: int | None = None,
+        event_timeout: float = 3.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         """Dispatch a trusted left click (`buttons: 1` down, `buttons: 0` up)."""
         if human:
-            self.human_move_and_click(x, y, box=box, steps=steps, sleep_fn=sleep_fn)
+            self.human_move_and_click(x, y, box=box, steps=steps, event_timeout=event_timeout, sleep_fn=sleep_fn)
             return
         tx, ty = float(x), float(y)
-        self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": tx, "y": ty}, timeout=10.0)
+        ev_timeout = max(0.5, float(event_timeout))
+        self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": tx, "y": ty}, timeout=ev_timeout)
         sleep_fn(0.08)
-        self.send(
-            "Input.dispatchMouseEvent",
-            {"type": "mousePressed", "x": tx, "y": ty, "button": "left", "buttons": 1, "clickCount": 1},
-            timeout=10.0,
-        )
-        sleep_fn(0.05)
-        self.send(
-            "Input.dispatchMouseEvent",
-            {"type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1},
-            timeout=10.0,
-        )
+        pressed = False
+        try:
+            self.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": tx, "y": ty, "button": "left", "buttons": 1, "clickCount": 1},
+                timeout=ev_timeout,
+            )
+            pressed = True
+            sleep_fn(0.05)
+        finally:
+            if pressed:
+                try:
+                    self.send(
+                        "Input.dispatchMouseEvent",
+                        {"type": "mouseReleased", "x": tx, "y": ty, "button": "left", "buttons": 0, "clickCount": 1},
+                        timeout=ev_timeout,
+                    )
+                except Exception as exc:
+                    sys.stderr.write(f"[cdp_driver] WARN: mouseReleased failed: {exc}\n")
         self._mouse_x, self._mouse_y = tx, ty
         self._has_mouse_pos = True
 
     def ensure_window_visible(self, *, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
-        """Bring tab to front and restore OS-minimized/tiny browser windows via standard CDP Browser domain."""
+        """Bring tab to front and restore OS-minimized/tiny/hidden browser windows via standard CDP Browser domain."""
         try:
             self.send("Page.bringToFront", timeout=4.0)
         except Exception as exc:
@@ -577,6 +627,16 @@ class CdpClient:
                     )
                     sleep_fn(0.25)
                     self.send("Page.bringToFront", timeout=4.0)
+                vp2 = self.eval_js(
+                    "(() => ({vis: document.visibilityState || ''}))()",
+                    await_promise=False,
+                    timeout=3.0,
+                ) or {}
+                vis2 = str(vp2.get("vis") or "")
+                if vis2 and vis2 != "visible":
+                    sys.stderr.write(
+                        f"[cdp_driver] WARN: page still not visible after ensure_window_visible (vis={vis2})\n"
+                    )
             return True
         except Exception as exc:
             sys.stderr.write(f"[cdp_driver] WARN: ensure_window_visible failed: {exc}\n")

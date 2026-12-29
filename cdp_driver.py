@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+import cdp_canvas
 import cdp_media
 import cdp_protocol
 import fs_atomic  # noqa: F401
@@ -591,6 +592,7 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
     }}
   }}
 
+  {cdp_canvas.build_reply_text_with_fences_js_fn()}
   let lastReply = "";
   let responseCount = 0;
   for (const q of S.response_containers) {{
@@ -598,7 +600,7 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
     if (nodes.length > 0) {{
       responseCount = nodes.length;
       const last = nodes[nodes.length - 1];
-      lastReply = (last.innerText || last.textContent || "").trim();
+      lastReply = extractReplyWithFences(last);
       break;
     }}
   }}
@@ -706,6 +708,18 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
   }}
 
   const convMatch = url.match(/\\/app\\/([a-zA-Z0-9_-]{{8,}})/);
+  let canvasVisible = false;
+  let canvasTextLen = 0;
+  let canvasNodeCount = 0;
+  for (const cpSel of (S.canvas_panel || [])) {{
+    for (const cp of document.querySelectorAll(cpSel)) {{
+      if (isVisible(cp)) {{
+        canvasVisible = true;
+        canvasTextLen = Math.max(canvasTextLen, (cp.innerText || cp.textContent || "").length);
+        canvasNodeCount = Math.max(canvasNodeCount, cp.querySelectorAll("*").length);
+      }}
+    }}
+  }}
 
   return {{
     readyState,
@@ -730,6 +744,9 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
     thinkingTextLen,
     taskStepCount,
     lastReply,
+    canvasVisible,
+    canvasTextLen,
+    canvasNodeCount,
     generatedImageCount: generatedImages.length,
     totalGeneratedImageCount,
     generatedImages,
@@ -1054,7 +1071,11 @@ def _select_ui_mode_on_page(
             return "chat", "task_quota_disabled"
         if target_btn.get("pressed"):
             return "task", ""
-        cdp.mouse_click(float(target_btn["x"]), float(target_btn["y"]))
+        try:
+            cdp.mouse_click(float(target_btn["x"]), float(target_btn["y"]))
+        except TimeoutError as exc:
+            sys.stderr.write(f"[cdp_driver] WARN: task mode mouse_click timed out: {exc}\n")
+            return "chat", "task_switch_unconfirmed"
         verify_deadline = time.time() + 2.8
         while time.time() < verify_deadline:
             sleep_fn(0.35)
@@ -1067,8 +1088,11 @@ def _select_ui_mode_on_page(
     # want == "chat"
     task_btn = _find_btn("task", btns)
     if task_btn and task_btn.get("pressed") and target_btn and not target_btn.get("disabled"):
-        cdp.mouse_click(float(target_btn["x"]), float(target_btn["y"]))
-        sleep_fn(0.55)
+        try:
+            cdp.mouse_click(float(target_btn["x"]), float(target_btn["y"]))
+            sleep_fn(0.55)
+        except TimeoutError as exc:
+            sys.stderr.write(f"[cdp_driver] WARN: chat mode mouse_click timed out: {exc}\n")
     return "chat", ""
 
 
@@ -1095,7 +1119,11 @@ def _select_model_on_page(
     pt = sel_info["pickerPoint"]
     picker_text = str(sel_info.get("pickerText", "") or "")
 
-    cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+    try:
+        cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+    except TimeoutError as exc:
+        sys.stderr.write(f"[cdp_driver] WARN: model picker mouse_click timed out: {exc}\n")
+        return picker_text, False
     sleep_fn(0.55)
     opts = cdp.eval_js(_list_model_options_js(selectors.get("model_menu_items")), await_promise=False, timeout=5.0) or []
     if not isinstance(opts, list):
@@ -1117,7 +1145,11 @@ def _select_model_on_page(
                     sleep_fn(0.2)
                     return resolved, False
                 return resolved, True
-            cdp.mouse_click(float(matched["x"]), float(matched["y"]))
+            try:
+                cdp.mouse_click(float(matched["x"]), float(matched["y"]))
+            except TimeoutError as exc:
+                sys.stderr.write(f"[cdp_driver] WARN: model option mouse_click timed out: {exc}\n")
+                return picker_text, False
             sleep_fn(0.45)
             return resolved, False
 
@@ -1155,7 +1187,11 @@ def _select_thinking_level_on_page(
         if not sel_info.get("ok") or not sel_info.get("pickerPoint"):
             return ""
         pt = sel_info["pickerPoint"]
-        cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+        try:
+            cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+        except TimeoutError as exc:
+            sys.stderr.write(f"[cdp_driver] WARN: thinking picker mouse_click timed out: {exc}\n")
+            return ""
         sleep_fn(0.55)
 
     def _try_pick_level() -> str:
@@ -1174,7 +1210,11 @@ def _select_thinking_level_on_page(
                 cdp.press_key("Escape", "Escape", 27)
                 sleep_fn(0.15)
                 return lvl
-            cdp.mouse_click(float(it["x"]), float(it["y"]))
+            try:
+                cdp.mouse_click(float(it["x"]), float(it["y"]))
+            except TimeoutError as exc:
+                sys.stderr.write(f"[cdp_driver] WARN: thinking item mouse_click timed out: {exc}\n")
+                return ""
             sleep_fn(0.4)
             cdp.press_key("Escape", "Escape", 27)
             sleep_fn(0.15)
@@ -1193,16 +1233,24 @@ def _select_thinking_level_on_page(
         None,
     )
     if trigger:
-        if hasattr(cdp, "mouse_move"):
-            cdp.mouse_move(float(trigger["x"]), float(trigger["y"]))
-        else:
-            cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": float(trigger["x"]), "y": float(trigger["y"])}, timeout=5.0)
+        try:
+            if hasattr(cdp, "mouse_move"):
+                cdp.mouse_move(float(trigger["x"]), float(trigger["y"]))
+            else:
+                cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": float(trigger["x"]), "y": float(trigger["y"])}, timeout=5.0)
+        except TimeoutError as exc:
+            sys.stderr.write(f"[cdp_driver] WARN: thinking trigger hover timed out: {exc}\n")
+            return ""
         sleep_fn(0.45)
         picked = _try_pick_level()
         if picked:
             return picked
 
-        cdp.mouse_click(float(trigger["x"]), float(trigger["y"]))
+        try:
+            cdp.mouse_click(float(trigger["x"]), float(trigger["y"]))
+        except TimeoutError as exc:
+            sys.stderr.write(f"[cdp_driver] WARN: thinking trigger click timed out: {exc}\n")
+            return ""
         sleep_fn(0.45)
         picked = _try_pick_level()
         if picked:
@@ -1387,6 +1435,7 @@ def _insert_mention_and_prompt(
     mention_app: str,
     prompt: str,
     use_human_typing: bool = False,
+    allow_foreground: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[bool, bool, str]:
     """Two-stage insertion: select @App mention chip first, then insert prompt body.
@@ -1397,7 +1446,43 @@ def _insert_mention_and_prompt(
     if not input_pt:
         return False, False, "无法定位 Gemini 输入框"
 
-    cdp.mouse_click(float(input_pt["x"]), float(input_pt["y"]))
+    def _safe_focus_editor_click(pt: dict[str, Any]) -> None:
+        try:
+            cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+        except TimeoutError as exc:
+            sys.stderr.write(f"[cdp_driver] WARN: editor mouse_click timed out, falling back to DOM focus: {exc}\n")
+            if allow_foreground and hasattr(cdp, "ensure_window_visible"):
+                try:
+                    cdp.ensure_window_visible(sleep_fn=sleep_fn)
+                except Exception:
+                    pass
+            try:
+                cdp.eval_js(
+                    "(() => { const el = document.querySelector(\"div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true'], div[role='textbox'][contenteditable='true']\"); if (el) el.focus(); })()",
+                    await_promise=False,
+                    timeout=3.0,
+                )
+            except Exception:
+                pass
+
+    def _safe_click_mention_option(opt_pt: dict[str, Any]) -> bool:
+        try:
+            cdp.mouse_click(float(opt_pt["x"]), float(opt_pt["y"]))
+            return True
+        except TimeoutError as exc:
+            sys.stderr.write(f"[cdp_driver] WARN: mention option mouse_click timed out, falling back to DOM click: {exc}\n")
+            try:
+                return bool(
+                    cdp.eval_js(
+                        f"(() => {{ const el = document.elementFromPoint({float(opt_pt['x'])}, {float(opt_pt['y'])}); if (el) {{ el.click(); return true; }} return false; }})()",
+                        await_promise=False,
+                        timeout=3.0,
+                    )
+                )
+            except Exception:
+                return False
+
+    _safe_focus_editor_click(input_pt)
     sleep_fn(0.15)
 
     mention_clean = (mention_app or "").strip().lstrip("@")
@@ -1409,9 +1494,9 @@ def _insert_mention_and_prompt(
         while time.time() < opt_deadline:
             opt_pt = _find_mention_option(cdp, selectors, mention_clean)
             if opt_pt:
-                cdp.mouse_click(float(opt_pt["x"]), float(opt_pt["y"]))
-                sleep_fn(0.35)
-                chip_confirmed = True
+                if _safe_click_mention_option(opt_pt):
+                    sleep_fn(0.35)
+                    chip_confirmed = True
                 break
             sleep_fn(0.25)
 
@@ -1419,7 +1504,7 @@ def _insert_mention_and_prompt(
         if not chip_confirmed:
             pt2 = _focus_and_clear_editor(cdp, selectors)
             if pt2:
-                cdp.mouse_click(float(pt2["x"]), float(pt2["y"]))
+                _safe_focus_editor_click(pt2)
                 sleep_fn(0.15)
             cdp.insert_text("@")
             sleep_fn(0.35)
@@ -1428,9 +1513,9 @@ def _insert_mention_and_prompt(
             while time.time() < opt_deadline2:
                 opt_pt = _find_mention_option(cdp, selectors, mention_clean)
                 if opt_pt:
-                    cdp.mouse_click(float(opt_pt["x"]), float(opt_pt["y"]))
-                    sleep_fn(0.35)
-                    chip_confirmed = True
+                    if _safe_click_mention_option(opt_pt):
+                        sleep_fn(0.35)
+                        chip_confirmed = True
                     break
                 sleep_fn(0.25)
 
@@ -1492,6 +1577,7 @@ def _submit_with_verification(
     had_conv_id: bool,
     sleep_fn: Callable[[float], None] = time.sleep,
     send_ready_timeout: float = 20.0,
+    allow_foreground: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """Wait for Send button readiness and run up to 3 Click/Enter attempts with 4-way submission verification."""
     # 1. Wait for send button to become enabled (e.g., while attachments finish uploading)
@@ -1517,14 +1603,26 @@ def _submit_with_verification(
         return False, st
 
     last_st: dict[str, Any] = {}
+    mouse_timed_out = False
     for _ in range(3):
         pt = _find_send_button_point(cdp, selectors)
-        if pt and not pt.get("disabled"):
-            cdp.mouse_click(float(pt["x"]), float(pt["y"]))
-            sleep_fn(0.95)
-            ok_sub, last_st = _is_submitted()
-            if ok_sub:
-                return True, last_st
+        if pt and not pt.get("disabled") and not mouse_timed_out:
+            try:
+                cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+                sleep_fn(0.95)
+                ok_sub, last_st = _is_submitted()
+                if ok_sub:
+                    return True, last_st
+            except TimeoutError as exc:
+                mouse_timed_out = True
+                sys.stderr.write(
+                    f"[cdp_driver] WARN: send mouse_click timed out, falling back to Enter/DOM click: {exc}\n"
+                )
+                if allow_foreground and hasattr(cdp, "ensure_window_visible"):
+                    try:
+                        cdp.ensure_window_visible(sleep_fn=sleep_fn)
+                    except Exception:
+                        pass
 
         # Fallback: focus editor and press Enter (only if no @Mention overlay is open)
         overlay_open = bool(
@@ -1540,11 +1638,21 @@ def _submit_with_verification(
                 await_promise=False,
                 timeout=3.0,
             )
-            cdp.press_key("Enter", "Enter", 13)
+            try:
+                cdp.press_key("Enter", "Enter", 13)
+            except TimeoutError as exc:
+                sys.stderr.write(
+                    f"[cdp_driver] WARN: send Enter press_key timed out, jumping to DOM click fallback: {exc}\n"
+                )
+                break
             sleep_fn(0.95)
             ok_sub, last_st = _is_submitted()
             if ok_sub:
                 return True, last_st
+            if mouse_timed_out:
+                break
+        elif mouse_timed_out:
+            break
 
     # Last-chance atomic DOM click fallback: only if stop_button is hidden, send_button enabled, and editor non-empty
     send_sels_json = json.dumps(selectors["send_button"], ensure_ascii=False)
@@ -1704,6 +1812,8 @@ def _configure_turn_mode_and_image_tool(
     model_candidates: list[str] | None,
     resume_existing: bool,
     media_mode: bool,
+    tool: str = "none",
+    allow_tool_fallback: bool = False,
     on_mode_resolved: Callable[[dict[str, str]], None] | None,
     sleep_fn: Callable[[float], None],
 ) -> tuple[dict[str, Any], dict[str, str], bool, str]:
@@ -1755,6 +1865,18 @@ def _configure_turn_mode_and_image_tool(
         elif resolved_ui_mode == "task":
             resolved_thinking_level = "task_native"
 
+    tool_requested = cdp_canvas.normalize_tool_name(tool)
+    tool_used = ""
+    tool_fallback_reason = ""
+    if not media_mode and tool_requested != "none":
+        ok_tool, detail_tool = cdp_canvas.activate_tool_on_page(
+            cdp, selectors, tool_requested, sleep_fn=sleep_fn
+        )
+        if ok_tool:
+            tool_used = tool_requested
+        else:
+            tool_fallback_reason = str(detail_tool or f"{tool_requested}_switch_unconfirmed")
+
     model_downgraded_reason = detect_model_downgrade_to_auto(model_candidates, resolved_model)
     mode_meta = {
         "resolved_ui_mode": resolved_ui_mode,
@@ -1762,6 +1884,9 @@ def _configure_turn_mode_and_image_tool(
         "resolved_thinking_level": resolved_thinking_level,
         "ui_mode_fallback_reason": ui_mode_fallback_reason,
         "model_downgraded_reason": model_downgraded_reason,
+        "tool_requested": tool_requested,
+        "tool_used": tool_used,
+        "tool_fallback_reason": tool_fallback_reason,
     }
     if on_mode_resolved:
         try:
@@ -1858,6 +1983,9 @@ def _prepare_turn_session(
     resume_existing: bool,
     expected_conversation_id: str,
     media_mode: bool,
+    tool: str = "none",
+    allow_tool_fallback: bool = False,
+    allow_foreground: bool = False,
     task_id: str,
     diag_dir: Path | None,
     on_mode_resolved: Callable[[dict[str, str]], None] | None,
@@ -1872,10 +2000,17 @@ def _prepare_turn_session(
             cdp.send("Network.enable", timeout=5.0)
         except Exception:
             pass
-    try:
-        cdp.send("Page.bringToFront", timeout=5.0)
-    except Exception:
-        pass
+    if allow_foreground:
+        if hasattr(cdp, "ensure_window_visible"):
+            try:
+                cdp.ensure_window_visible(sleep_fn=sleep_fn)
+            except Exception:
+                pass
+        else:
+            try:
+                cdp.send("Page.bringToFront", timeout=5.0)
+            except Exception:
+                pass
 
     probe, init_err = _wait_for_editor_ready(
         cdp, probe_js, task_id=task_id, diag_dir=diag_dir, on_awaiting_human=on_awaiting_human, sleep_fn=sleep_fn
@@ -1901,8 +2036,43 @@ def _prepare_turn_session(
         cdp, selectors, probe, probe_js,
         ui_mode=ui_mode, thinking_level=thinking_level, model_candidates=model_candidates,
         resume_existing=resume_existing, media_mode=media_mode,
+        tool=tool, allow_tool_fallback=allow_tool_fallback,
         on_mode_resolved=on_mode_resolved, sleep_fn=sleep_fn,
     )
+
+    req_tool = mode_meta.get("tool_requested", "none")
+    if not media_mode and req_tool != "none" and not mode_meta.get("tool_used") and not allow_tool_fallback:
+        diag_p = capture_dom_diagnostics(
+            cdp,
+            task_id=task_id,
+            stage="tool_switch_unconfirmed",
+            diag_dir=diag_dir,
+            extra={
+                "tool_requested": req_tool,
+                "tool_fallback_reason": mode_meta.get("tool_fallback_reason", ""),
+            },
+        )
+        return (
+            None,
+            mode_meta,
+            False,
+            "",
+            {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "tool_switch_unconfirmed",
+                "error": f"未能确认开启 Gemini Web 工具 `{req_tool}`（{mode_meta.get('tool_fallback_reason', '')}）。如需自动回退普通模式请传 --allow-tool-fallback。",
+                "reply": "",
+                "resolved_model": mode_meta.get("resolved_model", ""),
+                "resolved_ui_mode": mode_meta.get("resolved_ui_mode", "chat"),
+                "resolved_thinking_level": mode_meta.get("resolved_thinking_level", ""),
+                "ui_mode_fallback_reason": mode_meta.get("ui_mode_fallback_reason", ""),
+                "tool_requested": req_tool,
+                "tool_used": "",
+                "tool_fallback_reason": mode_meta.get("tool_fallback_reason", ""),
+                "diag_path": diag_p,
+            },
+        )
 
     # Native file/image attachments via CDP (direct input or Upload & tools -> Upload files + scoped preview wait)
     attach_ok = True
@@ -1931,6 +2101,7 @@ def _submit_turn_prompt(
     mention_app: str,
     resume_existing: bool,
     media_mode: bool,
+    allow_foreground: bool = False,
     task_id: str,
     diag_dir: Path | None,
     on_conversation_url: Callable[[str], None] | None,
@@ -1967,6 +2138,7 @@ def _submit_turn_prompt(
         mention_app="" if media_mode else mention_app,
         prompt=prompt,
         use_human_typing=media_mode,
+        allow_foreground=allow_foreground,
         sleep_fn=sleep_fn,
     )
     if not ok_ins:
@@ -1997,6 +2169,7 @@ def _submit_turn_prompt(
         baseline_users=baseline_users,
         had_conv_id=had_conv_id,
         sleep_fn=sleep_fn,
+        allow_foreground=allow_foreground,
     )
     if not submitted:
         diag_p = capture_dom_diagnostics(
@@ -2119,6 +2292,58 @@ def _check_chat_pending_stall(
     }
 
 
+def _finalize_canvas_and_sources(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    *,
+    result: dict[str, Any],
+    mode_meta: dict[str, str],
+    tool: str,
+    canvas_visible: bool,
+    output_dir: Path | None,
+    cwd: Path | None,
+    artifact_name: str,
+    prev_artifact_path: str,
+    task_id: str,
+    sleep_fn: Callable[[float], None],
+) -> dict[str, Any]:
+    """Attach tool metadata, harvest Canvas artifacts (with zero-context-echo summary), and DR sources."""
+    req_tool = mode_meta.get("tool_requested") or cdp_canvas.normalize_tool_name(tool)
+    used_tool = mode_meta.get("tool_used", "")
+    fallback_reason = mode_meta.get("tool_fallback_reason", "")
+    result["tool_requested"] = req_tool
+    result["tool_used"] = used_tool
+    result["tool_fallback_reason"] = fallback_reason
+
+    want_canvas = (req_tool == "canvas" or used_tool == "canvas" or (canvas_visible and output_dir is not None))
+    if want_canvas and canvas_visible:
+        raw_art = cdp_canvas.extract_canvas_artifact_on_page(cdp, selectors, sleep_fn=sleep_fn)
+        if raw_art and raw_art.get("content"):
+            eff_out = output_dir or (
+                (cwd / "outputs" / "wincontrol_canvas") if cwd else (Path(tempfile.gettempdir()) / "wincontrol_canvas")
+            )
+            stem = artifact_name or task_id or ""
+            art_meta = cdp_canvas.save_canvas_artifact(
+                str(raw_art["content"]),
+                title=str(raw_art.get("title") or "canvas_artifact"),
+                fmt=str(raw_art.get("format") or "txt"),
+                output_dir=eff_out,
+                artifact_name=stem,
+                prev_path=prev_artifact_path,
+                extraction_method=str(raw_art.get("extraction_method") or "code_view"),
+            )
+            result["artifacts"] = [art_meta]
+            result["reply"] = cdp_canvas.summarize_for_stdout(str(result.get("reply") or ""), result["artifacts"])
+            if not used_tool:
+                result["tool_used"] = "canvas"
+
+    if req_tool == "deep_research" or used_tool == "deep_research":
+        sources = cdp_canvas.extract_grounding_sources_on_page(cdp)
+        if sources:
+            result["sources"] = sources
+    return result
+
+
 def _poll_turn_until_done(
     cdp: Any,
     selectors: dict[str, list[str]],
@@ -2148,6 +2373,9 @@ def _poll_turn_until_done(
     task_id: str,
     resume_existing: bool,
     media_mode: bool,
+    tool: str = "none",
+    artifact_name: str = "",
+    prev_artifact_path: str = "",
     output_dir: Path | None,
     filename_stem: str,
     cwd: Path | None,
@@ -2283,7 +2511,20 @@ def _poll_turn_until_done(
         ]
         total_img_cnt = int(st.get("totalGeneratedImageCount", 0) or 0)
         new_img_count = len(new_gen_imgs) if new_gen_imgs else max(0, total_img_cnt - baseline_img_total)
-        dom_sig = (len(raw_reply_str), think_len, task_steps, resp_cnt, is_gen, new_img_count)
+        canvas_visible = bool(st.get("canvasVisible"))
+        canvas_text_len = int(st.get("canvasTextLen", 0) or 0)
+        canvas_node_count = int(st.get("canvasNodeCount", 0) or 0)
+        dom_sig = (
+            len(raw_reply_str),
+            think_len,
+            task_steps,
+            resp_cnt,
+            is_gen,
+            new_img_count,
+            canvas_visible,
+            canvas_text_len,
+            canvas_node_count,
+        )
         if dom_sig != last_dom_sig:
             last_dom_sig = dom_sig
             last_progress_at = now
@@ -2364,34 +2605,58 @@ def _poll_turn_until_done(
         if not media_mode and cur_reply and not is_task_transitional and not is_stale_baseline and not is_foreign_session:
             extracted = extract_nonce_result(cur_reply, nonce)
             if extracted is not None and not is_gen:
-                return {
-                    "status": "completed",
-                    "exit_code": 0,
-                    "reply": extracted,
-                    "raw_reply": cur_reply,
-                    "resolved_model": resolved_model,
-                    "resolved_ui_mode": resolved_ui_mode,
-                    "resolved_thinking_level": resolved_thinking_level,
-                    "ui_mode_fallback_reason": ui_mode_fallback_reason,
-                    "conversation_url": reported_conv_url,
-                }
-
-        if not media_mode and has_new_reply and not is_gen and cur_reply and not is_task_transitional and not is_stale_baseline:
-            if cur_reply == last_reply:
-                stable_ticks += 1
-                needed_ticks = 2 if (resolved_ui_mode == "task" and has_copy_btn) else (6 if resolved_ui_mode == "task" else 4)
-                if stable_ticks >= needed_ticks:
-                    return {
+                return _finalize_canvas_and_sources(
+                    cdp, selectors,
+                    result={
                         "status": "completed",
                         "exit_code": 0,
-                        "reply": cur_reply,
+                        "reply": extracted,
                         "raw_reply": cur_reply,
                         "resolved_model": resolved_model,
                         "resolved_ui_mode": resolved_ui_mode,
                         "resolved_thinking_level": resolved_thinking_level,
                         "ui_mode_fallback_reason": ui_mode_fallback_reason,
                         "conversation_url": reported_conv_url,
-                    }
+                    },
+                    mode_meta=mode_meta,
+                    tool=tool,
+                    canvas_visible=canvas_visible,
+                    output_dir=output_dir,
+                    cwd=cwd,
+                    artifact_name=artifact_name,
+                    prev_artifact_path=prev_artifact_path,
+                    task_id=task_id,
+                    sleep_fn=sleep_fn,
+                )
+
+        if not media_mode and has_new_reply and not is_gen and cur_reply and not is_task_transitional and not is_stale_baseline:
+            if cur_reply == last_reply:
+                stable_ticks += 1
+                needed_ticks = 2 if (resolved_ui_mode == "task" and has_copy_btn) else (6 if resolved_ui_mode == "task" else 4)
+                if stable_ticks >= needed_ticks:
+                    return _finalize_canvas_and_sources(
+                        cdp, selectors,
+                        result={
+                            "status": "completed",
+                            "exit_code": 0,
+                            "reply": cur_reply,
+                            "raw_reply": cur_reply,
+                            "resolved_model": resolved_model,
+                            "resolved_ui_mode": resolved_ui_mode,
+                            "resolved_thinking_level": resolved_thinking_level,
+                            "ui_mode_fallback_reason": ui_mode_fallback_reason,
+                            "conversation_url": reported_conv_url,
+                        },
+                        mode_meta=mode_meta,
+                        tool=tool,
+                        canvas_visible=canvas_visible,
+                        output_dir=output_dir,
+                        cwd=cwd,
+                        artifact_name=artifact_name,
+                        prev_artifact_path=prev_artifact_path,
+                        task_id=task_id,
+                        sleep_fn=sleep_fn,
+                    )
             else:
                 last_reply = cur_reply
                 stable_ticks = 0
@@ -2481,6 +2746,10 @@ def run_gemini_web_turn(
     resume_existing: bool = False,
     expected_conversation_id: str = "",
     media_mode: bool = False,
+    tool: str = "none",
+    allow_tool_fallback: bool = False,
+    artifact_name: str = "",
+    prev_artifact_path: str = "",
     output_dir: Path | None = None,
     filename_stem: str = "",
     cwd: Path | None = None,
@@ -2490,6 +2759,7 @@ def run_gemini_web_turn(
     cdp_port: int = 0,
     strict_non_image_attach: bool = False,
     fallback_prompt_body: str = "",
+    allow_foreground: bool = False,
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -2505,6 +2775,8 @@ def run_gemini_web_turn(
             attach_files=attach_files, strict_non_image_attach=strict_non_image_attach,
             resume_existing=resume_existing,
             expected_conversation_id=expected_conversation_id, media_mode=media_mode,
+            tool=tool, allow_tool_fallback=allow_tool_fallback,
+            allow_foreground=allow_foreground,
             task_id=task_id, diag_dir=diag_dir, on_mode_resolved=on_mode_resolved,
             on_awaiting_human=on_awaiting_human, sleep_fn=sleep_fn,
         )
@@ -2532,7 +2804,8 @@ def run_gemini_web_turn(
         sub_st, baselines, reported_conv_url, sub_err = _submit_turn_prompt(
             cdp, selectors, probe, probe_js, mode_meta,
             prompt=effective_prompt, mention_app=mention_app, resume_existing=resume_existing,
-            media_mode=media_mode, task_id=task_id, diag_dir=diag_dir,
+            media_mode=media_mode, allow_foreground=allow_foreground,
+            task_id=task_id, diag_dir=diag_dir,
             on_conversation_url=on_conversation_url, sleep_fn=sleep_fn,
         )
         if sub_err is not None:
@@ -2549,7 +2822,9 @@ def run_gemini_web_turn(
             poll_gateway_progress=poll_gateway_progress, on_conversation_url=on_conversation_url,
             on_awaiting_human=on_awaiting_human, on_human_resolved=on_human_resolved,
             on_heartbeat=on_heartbeat, diag_dir=diag_dir, task_id=task_id,
-            resume_existing=resume_existing, media_mode=media_mode, output_dir=output_dir,
+            resume_existing=resume_existing, media_mode=media_mode,
+            tool=tool, artifact_name=artifact_name, prev_artifact_path=prev_artifact_path,
+            output_dir=output_dir,
             filename_stem=filename_stem, cwd=cwd, expected_aspect=expected_aspect,
             prefer_full_size=prefer_full_size, shadow_probe_after_sec=shadow_probe_after_sec,
             cdp_port=cdp_port, cdp_factory=cdp_factory, sleep_fn=sleep_fn,
@@ -2564,6 +2839,9 @@ def harvest_gemini_conversation(
     nonce: str = "",
     wait_finish_sec: float = 60.0,
     media_mode: bool = False,
+    tool: str = "none",
+    artifact_name: str = "",
+    prev_artifact_path: str = "",
     output_dir: Path | None = None,
     filename_stem: str = "",
     cwd: Path | None = None,
@@ -2588,6 +2866,7 @@ def harvest_gemini_conversation(
 
         deadline = time.time() + max(5.0, float(wait_finish_sec))
         last_reply = ""
+        last_canvas_visible = False
         stable_ticks = 0
         img_stable_ticks = 0
         last_img_sig = ""
@@ -2595,6 +2874,7 @@ def harvest_gemini_conversation(
         while time.time() < deadline:
             st = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or {}
             final_url = str(st.get("url", "") or final_url)
+            last_canvas_visible = bool(st.get("canvasVisible"))
             if media_mode:
                 _collect_network_image_requests(cdp, net_reqs)
             if st.get("needsLogin") or st.get("hasCaptcha"):
@@ -2646,7 +2926,7 @@ def harvest_gemini_conversation(
                     stable_ticks += 1
                     if stable_ticks >= 2:
                         extracted = extract_nonce_result(cur_reply, nonce) if nonce else None
-                        return {
+                        res = {
                             "ok": True,
                             "status": "completed",
                             "exit_code": 0,
@@ -2654,14 +2934,44 @@ def harvest_gemini_conversation(
                             "raw_reply": cur_reply,
                             "conversation_url": final_url,
                         }
+                        req_tool = cdp_canvas.normalize_tool_name(tool)
+                        if last_canvas_visible and (req_tool == "canvas" or output_dir is not None):
+                            _finalize_canvas_and_sources(
+                                cdp, selectors,
+                                result=res,
+                                mode_meta={"tool_requested": req_tool, "tool_used": "canvas" if req_tool == "canvas" else "", "tool_fallback_reason": ""},
+                                tool=req_tool,
+                                canvas_visible=True,
+                                output_dir=output_dir,
+                                cwd=cwd,
+                                artifact_name=artifact_name or filename_stem,
+                                prev_artifact_path=prev_artifact_path,
+                                task_id=filename_stem or f"harvest_{int(time.time())}",
+                                sleep_fn=sleep_fn,
+                            )
+                        elif req_tool == "deep_research":
+                            _finalize_canvas_and_sources(
+                                cdp, selectors,
+                                result=res,
+                                mode_meta={"tool_requested": req_tool, "tool_used": req_tool, "tool_fallback_reason": ""},
+                                tool=req_tool,
+                                canvas_visible=False,
+                                output_dir=output_dir,
+                                cwd=cwd,
+                                artifact_name=artifact_name or filename_stem,
+                                prev_artifact_path=prev_artifact_path,
+                                task_id=filename_stem or f"harvest_{int(time.time())}",
+                                sleep_fn=sleep_fn,
+                            )
+                        return res
                 else:
                     last_reply = cur_reply
                     stable_ticks = 0
             sleep_fn(1.0)
 
-        if not media_mode and last_reply:
-            extracted = extract_nonce_result(last_reply, nonce) if nonce else None
-            return {
+        if not media_mode and (last_reply or (last_canvas_visible and (cdp_canvas.normalize_tool_name(tool) == "canvas" or output_dir is not None))):
+            extracted = extract_nonce_result(last_reply, nonce) if (nonce and last_reply) else None
+            res = {
                 "ok": True,
                 "status": "completed",
                 "exit_code": 0,
@@ -2669,6 +2979,36 @@ def harvest_gemini_conversation(
                 "raw_reply": last_reply,
                 "conversation_url": final_url,
             }
+            req_tool = cdp_canvas.normalize_tool_name(tool)
+            if last_canvas_visible and (req_tool == "canvas" or output_dir is not None):
+                _finalize_canvas_and_sources(
+                    cdp, selectors,
+                    result=res,
+                    mode_meta={"tool_requested": req_tool, "tool_used": "canvas" if req_tool == "canvas" else "", "tool_fallback_reason": ""},
+                    tool=req_tool,
+                    canvas_visible=True,
+                    output_dir=output_dir,
+                    cwd=cwd,
+                    artifact_name=artifact_name or filename_stem,
+                    prev_artifact_path=prev_artifact_path,
+                    task_id=filename_stem or f"harvest_{int(time.time())}",
+                    sleep_fn=sleep_fn,
+                )
+            elif req_tool == "deep_research":
+                _finalize_canvas_and_sources(
+                    cdp, selectors,
+                    result=res,
+                    mode_meta={"tool_requested": req_tool, "tool_used": req_tool, "tool_fallback_reason": ""},
+                    tool=req_tool,
+                    canvas_visible=False,
+                    output_dir=output_dir,
+                    cwd=cwd,
+                    artifact_name=artifact_name or filename_stem,
+                    prev_artifact_path=prev_artifact_path,
+                    task_id=filename_stem or f"harvest_{int(time.time())}",
+                    sleep_fn=sleep_fn,
+                )
+            return res
         return {
             "ok": False,
             "status": "failed",

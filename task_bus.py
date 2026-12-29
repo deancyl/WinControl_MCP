@@ -60,6 +60,59 @@ ACTIVE_STATES: frozenset[str] = frozenset({
     "awaiting_human",
 })
 
+DEFAULT_MAX_CONCURRENT_PER_ACCOUNT = 3
+
+
+class AccountConcurrencyLimitError(RuntimeError):
+    """Raised when an account exceeds its configured concurrent task limit."""
+
+    def __init__(
+        self,
+        account_id: str,
+        active_count: int,
+        max_concurrent: int,
+        message: str = "",
+    ) -> None:
+        self.account_id = str(account_id or "")
+        self.active_count = int(active_count)
+        self.max_concurrent = int(max_concurrent)
+        self.error_code = "account_concurrency_limit"
+        msg = message or (
+            f"账号 '{self.account_id}' 已达并发上限 ({self.active_count}/{self.max_concurrent})，"
+            "请等待当前任务完成或调大 delegate.max_concurrent_per_account 后重试。"
+        )
+        super().__init__(msg)
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error_code": self.error_code,
+            "account_id": self.account_id,
+            "active_count": self.active_count,
+            "max_concurrent": self.max_concurrent,
+            "message": str(self),
+            "error": str(self),
+        }
+
+
+def _norm_account_key(account_id: str) -> str:
+    return str(account_id or "").strip().lower()
+
+
+def _norm_cwd_key(cwd: str) -> str:
+    raw = str(cwd or "").strip()
+    if not raw:
+        return ""
+    try:
+        resolved = str(Path(raw).resolve(strict=False))
+    except Exception:
+        resolved = raw
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def _norm_tab_key(cdp_port: int, tab_id: str) -> tuple[int, str]:
+    return (int(cdp_port or 0), str(tab_id or "").strip())
+
 HARVESTABLE_SUBMIT_STATES: frozenset[str] = frozenset({
     "Accepted",
     "Indeterminate",
@@ -269,6 +322,12 @@ class TaskBus:
         self._media_consecutive_soft_fails: int = 0
         self._media_circuit_open_until: float = 0.0
         self._media_circuit_reason: str = ""
+        # v0.6.1 multi-task concurrency: per-account slots, exclusive tab leases, and refcounted temp_pass
+        self._account_slots: dict[str, set[str]] = {}
+        self._tab_leases: dict[tuple[int, str], str] = {}
+        self._task_tab_key: dict[str, tuple[int, str]] = {}
+        self._temp_pass_refs: dict[tuple[str, str], set[str]] = {}
+        self._temp_pass_display: dict[tuple[str, str], tuple[str, str]] = {}
         self._load()
 
     @staticmethod
@@ -302,6 +361,7 @@ class TaskBus:
                     self._save_tasks_locked()
                 except OSError as exc:
                     sys.stderr.write(f"[task_bus] WARN: failed to persist compacted tasks.json: {exc}\n")
+            self._rebuild_concurrency_indexes_locked()
             if self.cooldowns_file.exists():
                 try:
                     data = json.loads(self.cooldowns_file.read_text(encoding="utf-8"))
@@ -334,6 +394,275 @@ class TaskBus:
         }
         _atomic_write_json(self.cooldowns_file, self._cooldowns)
 
+    def _rebuild_concurrency_indexes_locked(self) -> None:
+        self._account_slots.clear()
+        self._tab_leases.clear()
+        self._task_tab_key.clear()
+        self._temp_pass_refs.clear()
+        self._temp_pass_display.clear()
+        for tid, t in self._tasks.items():
+            if not isinstance(t, dict) or t.get("status") not in ACTIVE_STATES:
+                continue
+            acc_raw = str(t.get("resolved_account") or "").strip()
+            if not acc_raw:
+                req_acc = str(t.get("account_id") or "").strip()
+                if req_acc and req_acc.lower() != "auto":
+                    acc_raw = req_acc
+            acc_k = _norm_account_key(acc_raw)
+            if acc_k:
+                self._account_slots.setdefault(acc_k, set()).add(tid)
+            tab_id = str(t.get("tab_id") or "").strip()
+            tab_port = int(t.get("tab_port") or 0)
+            if tab_id:
+                tk = _norm_tab_key(tab_port, tab_id)
+                if tk not in self._tab_leases:
+                    self._tab_leases[tk] = tid
+                    self._task_tab_key[tid] = tk
+            self._sync_temp_pass_locked(tid)
+
+    def _sync_temp_pass_locked(self, task_id: str) -> None:
+        """Maintain task-scoped refcount table for `(host_agent, norm_cwd)`."""
+        t = self._tasks.get(task_id)
+        # First drop any existing ref owned by this task_id (handles cwd updates & terminal transitions)
+        for key in list(self._temp_pass_refs.keys()):
+            holders = self._temp_pass_refs[key]
+            if task_id in holders:
+                holders.discard(task_id)
+                if not holders:
+                    self._temp_pass_refs.pop(key, None)
+                    self._temp_pass_display.pop(key, None)
+        if not t or t.get("status") not in ACTIVE_STATES:
+            return
+        host = str(t.get("host_agent") or "cli").strip().lower()
+        cwd_s = str(t.get("effective_cwd") or t.get("cwd") or "").strip()
+        cwd_k = _norm_cwd_key(cwd_s)
+        if not cwd_k:
+            return
+        key = (host, cwd_k)
+        self._temp_pass_refs.setdefault(key, set()).add(task_id)
+        if key not in self._temp_pass_display:
+            self._temp_pass_display[key] = (host, cwd_s)
+
+    def _release_task_leases_locked(self, task_id: str) -> None:
+        """Release account slot, exclusive tab lease, and temp_pass refcount for a task."""
+        for acc_k in list(self._account_slots.keys()):
+            holders = self._account_slots[acc_k]
+            if task_id in holders:
+                holders.discard(task_id)
+                if not holders:
+                    self._account_slots.pop(acc_k, None)
+        old_tk = self._task_tab_key.pop(task_id, None)
+        if old_tk is not None and self._tab_leases.get(old_tk) == task_id:
+            self._tab_leases.pop(old_tk, None)
+        self._sync_temp_pass_locked(task_id)
+
+    def _active_account_holders_locked(self, account_id: str, *, exclude_task_id: str = "") -> set[str]:
+        acc_k = _norm_account_key(account_id)
+        if not acc_k:
+            return set()
+        holders = set(self._account_slots.get(acc_k, ()))
+        # Keep in sync with any task whose status transitioned without going through slot API
+        for tid in list(holders):
+            t = self._tasks.get(tid)
+            if t is not None and t.get("status") not in ACTIVE_STATES:
+                holders.discard(tid)
+        for tid, t in self._tasks.items():
+            if t.get("status") not in ACTIVE_STATES:
+                continue
+            resolved = _norm_account_key(t.get("resolved_account") or "")
+            if resolved == acc_k:
+                holders.add(tid)
+        if exclude_task_id:
+            holders.discard(exclude_task_id)
+        return holders
+
+    def acquire_account_slot(
+        self,
+        task_id: str,
+        account_id: str,
+        *,
+        max_concurrent: int = DEFAULT_MAX_CONCURRENT_PER_ACCOUNT,
+        wait_timeout_sec: float = 0.0,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Atomically acquire a concurrency slot on `account_id` for `task_id`."""
+        acc_k = _norm_account_key(account_id)
+        limit = max(1, int(max_concurrent or DEFAULT_MAX_CONCURRENT_PER_ACCOUNT))
+        if not acc_k or acc_k == "auto":
+            return True, {"ok": True, "account_id": account_id, "active_count": 0, "max_concurrent": limit}
+        deadline = time.time() + max(0.0, float(wait_timeout_sec or 0.0))
+        with self._cond:
+            while True:
+                holders = self._active_account_holders_locked(acc_k)
+                if task_id in holders:
+                    return True, {
+                        "ok": True,
+                        "task_id": task_id,
+                        "account_id": account_id,
+                        "active_count": len(holders),
+                        "max_concurrent": limit,
+                        "already_held": True,
+                    }
+                if len(holders) < limit:
+                    # Release any slot this task held on a previous account (failover)
+                    for old_acc in list(self._account_slots.keys()):
+                        if old_acc != acc_k and task_id in self._account_slots[old_acc]:
+                            self._account_slots[old_acc].discard(task_id)
+                            if not self._account_slots[old_acc]:
+                                self._account_slots.pop(old_acc, None)
+                    self._account_slots.setdefault(acc_k, set()).add(task_id)
+                    t = self._tasks.get(task_id)
+                    if t is not None and t.get("status") in ACTIVE_STATES:
+                        t["resolved_account"] = str(account_id)
+                        t["updated_at"] = time.time()
+                        self._save_tasks_locked()
+                    self._cond.notify_all()
+                    return True, {
+                        "ok": True,
+                        "task_id": task_id,
+                        "account_id": account_id,
+                        "active_count": len(holders) + 1,
+                        "max_concurrent": limit,
+                    }
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    err = AccountConcurrencyLimitError(account_id, len(holders), limit)
+                    return False, err.to_payload()
+                self._cond.wait(timeout=min(remaining, 0.5))
+
+    def release_account_slot(self, task_id: str) -> dict[str, Any]:
+        """Release any concurrency slot held by `task_id` (idempotent)."""
+        released_accounts: list[str] = []
+        with self._cond:
+            for acc_k in list(self._account_slots.keys()):
+                if task_id in self._account_slots[acc_k]:
+                    self._account_slots[acc_k].discard(task_id)
+                    released_accounts.append(acc_k)
+                    if not self._account_slots[acc_k]:
+                        self._account_slots.pop(acc_k, None)
+            if released_accounts:
+                self._cond.notify_all()
+        return {"ok": True, "task_id": task_id, "released_accounts": released_accounts}
+
+    def get_account_concurrency_state(
+        self,
+        account_id: str = "",
+        *,
+        max_concurrent: int = DEFAULT_MAX_CONCURRENT_PER_ACCOUNT,
+    ) -> dict[str, Any]:
+        limit = max(1, int(max_concurrent or DEFAULT_MAX_CONCURRENT_PER_ACCOUNT))
+        with self._lock:
+            if account_id:
+                holders = sorted(self._active_account_holders_locked(account_id))
+                return {
+                    "ok": True,
+                    "account_id": account_id,
+                    "active_count": len(holders),
+                    "max_concurrent": limit,
+                    "task_ids": holders,
+                }
+            counts: dict[str, dict[str, Any]] = {}
+            all_keys: set[str] = set(self._account_slots.keys())
+            for t in self._tasks.values():
+                if t.get("status") in ACTIVE_STATES:
+                    rk = _norm_account_key(t.get("resolved_account") or "")
+                    if rk:
+                        all_keys.add(rk)
+            for ak in sorted(all_keys):
+                holders = sorted(self._active_account_holders_locked(ak))
+                if holders:
+                    counts[ak] = {"active_count": len(holders), "max_concurrent": limit, "task_ids": holders}
+            return {"ok": True, "max_concurrent": limit, "accounts": counts}
+
+    def claim_tab_lease(
+        self,
+        task_id: str,
+        tab_id: str,
+        *,
+        cdp_port: int = 0,
+        account_id: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        """Atomically reserve `(cdp_port, tab_id)` exclusively for `task_id`."""
+        tid_clean = str(tab_id or "").strip()
+        if not tid_clean:
+            return False, {"ok": False, "error_code": "invalid_tab_id", "message": "tab_id 不能为空"}
+        tk = _norm_tab_key(cdp_port, tid_clean)
+        with self._lock:
+            owner = self._tab_leases.get(tk)
+            if owner and owner != task_id:
+                owner_task = self._tasks.get(owner)
+                if owner_task is None or owner_task.get("status") in ACTIVE_STATES:
+                    return False, {
+                        "ok": False,
+                        "error_code": "tab_already_leased",
+                        "owner_task_id": owner,
+                        "tab_id": tid_clean,
+                        "cdp_port": int(cdp_port or 0),
+                        "message": f"标签页 {tid_clean} (CDP:{int(cdp_port or 0)}) 已被任务 {owner} 独占。",
+                    }
+                # Stale owner reached terminal state; reclaim safely
+                self._task_tab_key.pop(owner, None)
+            old_tk = self._task_tab_key.get(task_id)
+            if old_tk is not None and old_tk != tk and self._tab_leases.get(old_tk) == task_id:
+                self._tab_leases.pop(old_tk, None)
+            self._tab_leases[tk] = task_id
+            self._task_tab_key[task_id] = tk
+            t = self._tasks.get(task_id)
+            if t is not None and t.get("status") in ACTIVE_STATES:
+                t["tab_id"] = tid_clean
+                t["tab_port"] = int(cdp_port or 0)
+                t["updated_at"] = time.time()
+                self._save_tasks_locked()
+            return True, {
+                "ok": True,
+                "task_id": task_id,
+                "tab_id": tid_clean,
+                "cdp_port": int(cdp_port or 0),
+                "account_id": account_id,
+            }
+
+    def release_tab_lease(self, task_id: str) -> bool:
+        """Release any tab lease held by `task_id` (idempotent)."""
+        with self._lock:
+            old_tk = self._task_tab_key.pop(task_id, None)
+            if old_tk is None:
+                return False
+            if self._tab_leases.get(old_tk) == task_id:
+                self._tab_leases.pop(old_tk, None)
+                return True
+            return False
+
+    def get_leased_tab_ids(self, *, cdp_port: int = 0, exclude_task_id: str = "") -> list[str]:
+        """Return currently leased tab IDs (optionally filtered by CDP port and excluding one task)."""
+        port_i = int(cdp_port or 0)
+        with self._lock:
+            out: list[str] = []
+            for (p, tid), owner in self._tab_leases.items():
+                if port_i and p != port_i:
+                    continue
+                if exclude_task_id and owner == exclude_task_id:
+                    continue
+                owner_task = self._tasks.get(owner)
+                if owner_task is not None and owner_task.get("status") not in ACTIVE_STATES:
+                    continue
+                out.append(tid)
+            return out
+
+    def get_temp_pass_refcount(self, cwd: str, host_agent: str = "") -> int:
+        """Return active task reference count holding a temp_pass on `cwd` (optionally scoped by `host_agent`)."""
+        cwd_k = _norm_cwd_key(cwd)
+        if not cwd_k:
+            return 0
+        host_filter = str(host_agent or "").strip().lower()
+        with self._lock:
+            holders: set[str] = set()
+            for (h, ck), tids in self._temp_pass_refs.items():
+                if ck != cwd_k:
+                    continue
+                if host_filter and h != host_filter:
+                    continue
+                holders.update(tids)
+            return len(holders)
+
     def create_task(
         self,
         *,
@@ -362,6 +691,8 @@ class TaskBus:
         loop_id: str = "",
         loop_readonly: bool = False,
         worker_pid: int | None = None,
+        max_concurrent_per_account: int | None = None,
+        wait_slot_timeout_sec: float = 0.0,
     ) -> dict[str, Any]:
         now = time.time()
         tid = f"dl_{time.strftime('%Y%m%d_%H%M%S', time.localtime(now))}_{uuid.uuid4().hex[:6]}"
@@ -437,8 +768,28 @@ class TaskBus:
         }
         task, red_count = self.redactor.redact_json(task)
         task["redacted_secrets"] = red_count
-        with self._lock:
+        req_acc_k = _norm_account_key(account_id or "")
+        enforce_limit = (
+            max_concurrent_per_account is not None
+            and req_acc_k != ""
+            and req_acc_k != "auto"
+        )
+        deadline = time.time() + max(0.0, float(wait_slot_timeout_sec or 0.0))
+        with self._cond:
+            if enforce_limit:
+                limit = max(1, int(max_concurrent_per_account or DEFAULT_MAX_CONCURRENT_PER_ACCOUNT))
+                while True:
+                    holders = self._active_account_holders_locked(req_acc_k)
+                    if len(holders) < limit:
+                        break
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        raise AccountConcurrencyLimitError(account_id, len(holders), limit)
+                    self._cond.wait(timeout=min(remaining, 0.5))
             self._tasks[tid] = task
+            if req_acc_k and req_acc_k != "auto":
+                self._account_slots.setdefault(req_acc_k, set()).add(tid)
+            self._sync_temp_pass_locked(tid)
             self._save_tasks_locked()
             self._cond.notify_all()
         return dict(task)
@@ -476,6 +827,9 @@ class TaskBus:
             if t.get("status") in TERMINAL_STATES:
                 self._compact_terminal_task(t)
                 self._last_hb_persist.pop(task_id, None)
+                self._release_task_leases_locked(task_id)
+            else:
+                self._sync_temp_pass_locked(task_id)
             self._save_tasks_locked()
             self._cond.notify_all()
             return dict(t)
@@ -587,6 +941,11 @@ class TaskBus:
         dry_run: bool | None = None,
         baseline_captured: bool | None = None,
         baseline_media_urls: list[str] | None = None,
+        tool_requested: str = "",
+        tool_used: str = "",
+        tool_fallback_reason: str = "",
+        artifacts: list[dict[str, Any]] | None = None,
+        sources: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Called by Gemini Web (`win_report_task_done`) or Bundle Fallback runner."""
         norm_status = status if status in TERMINAL_STATES else "completed"
@@ -604,6 +963,8 @@ class TaskBus:
         red_cmds, c6 = self.redactor.redact_json(list(commands_run or []))
         red_images, c7 = self.redactor.redact_json(list(images)) if images is not None else (None, 0)
         red_videos, c8 = self.redactor.redact_json(list(videos)) if videos is not None else (None, 0)
+        red_artifacts, c9 = self.redactor.redact_json(list(artifacts)) if artifacts is not None else (None, 0)
+        red_sources, c10 = self.redactor.redact_json(list(sources)) if sources is not None else (None, 0)
 
         with self._lock:
             if task_id not in self._tasks:
@@ -645,6 +1006,16 @@ class TaskBus:
                 t["images"] = red_images
             if red_videos is not None:
                 t["videos"] = red_videos
+            if tool_requested:
+                t["tool_requested"] = str(tool_requested)
+            if tool_used:
+                t["tool_used"] = str(tool_used)
+            if tool_fallback_reason:
+                t["tool_fallback_reason"] = str(tool_fallback_reason)
+            if red_artifacts is not None:
+                t["artifacts"] = red_artifacts
+            if red_sources is not None:
+                t["sources"] = red_sources
             if manifest_path:
                 t["manifest_path"] = str(manifest_path)
             if image_tool_activated is not None:
@@ -670,9 +1041,10 @@ class TaskBus:
             t["human_event"] = None
             t["finished_at"] = now
             t["updated_at"] = now
-            t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8
+            t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10
             self._compact_terminal_task(t)
             self._last_hb_persist.pop(task_id, None)
+            self._release_task_leases_locked(task_id)
             self._save_tasks_locked()
             self._cond.notify_all()
             return dict(t)
@@ -742,28 +1114,29 @@ class TaskBus:
             return out
 
     def get_active_delegate_cwds(self) -> list[str]:
-        """Pure in-memory fast path returning active delegated task working directories (temp pass)."""
+        """Pure in-memory fast path returning active delegated task working directories (refcounted temp pass)."""
         with self._lock:
             out: list[str] = []
-            for t in self._tasks.values():
-                if t.get("status") in ACTIVE_STATES:
-                    cwd_s = str(t.get("effective_cwd") or t.get("cwd") or "").strip()
-                    if cwd_s and cwd_s not in out:
-                        out.append(cwd_s)
+            seen_keys: set[str] = set()
+            for (host_k, cwd_k), holders in self._temp_pass_refs.items():
+                if not holders or cwd_k in seen_keys:
+                    continue
+                _, disp_cwd = self._temp_pass_display.get((host_k, cwd_k), (host_k, ""))
+                if disp_cwd:
+                    seen_keys.add(cwd_k)
+                    out.append(disp_cwd)
             return out
 
     def get_active_delegate_temp_pass_entries(self) -> list[tuple[str, str]]:
-        """Return [(host_agent, cwd), ...] for active delegated tasks so server can require global-switch opt-in."""
+        """Return [(host_agent, cwd), ...] for active delegated tasks (refcounted, case-normalized dedup)."""
         with self._lock:
             out: list[tuple[str, str]] = []
-            seen: set[tuple[str, str]] = set()
-            for t in self._tasks.values():
-                if t.get("status") in ACTIVE_STATES:
-                    host = str(t.get("host_agent") or "cli").strip().lower()
-                    cwd_s = str(t.get("effective_cwd") or t.get("cwd") or "").strip()
-                    if cwd_s and (host, cwd_s) not in seen:
-                        seen.add((host, cwd_s))
-                        out.append((host, cwd_s))
+            for key, holders in self._temp_pass_refs.items():
+                if not holders:
+                    continue
+                disp = self._temp_pass_display.get(key)
+                if disp and disp[1]:
+                    out.append(disp)
             return out
 
     def get_last_verified_success(self) -> dict[str, Any] | None:
@@ -862,6 +1235,7 @@ class TaskBus:
                     t["updated_at"] = now
                     self._compact_terminal_task(t)
                     self._last_hb_persist.pop(tid, None)
+                    self._release_task_leases_locked(tid)
                     reaped.append(tid)
                     changed = True
                 elif (now - hb) > stale_heartbeat_sec and t.get("status") == "queued":
@@ -872,6 +1246,7 @@ class TaskBus:
                     t["updated_at"] = now
                     self._compact_terminal_task(t)
                     self._last_hb_persist.pop(tid, None)
+                    self._release_task_leases_locked(tid)
                     reaped.append(tid)
                     changed = True
             if changed:
@@ -1026,6 +1401,16 @@ class TaskBus:
             report["images"] = list(task["images"])[:12]
         if isinstance(task.get("videos"), list) and task.get("videos"):
             report["videos"] = list(task["videos"])[:12]
+        if task.get("tool_requested"):
+            report["tool_requested"] = str(task["tool_requested"])
+        if task.get("tool_used"):
+            report["tool_used"] = str(task["tool_used"])
+        if task.get("tool_fallback_reason"):
+            report["tool_fallback_reason"] = str(task["tool_fallback_reason"])
+        if isinstance(task.get("artifacts"), list) and task.get("artifacts"):
+            report["artifacts"] = list(task["artifacts"])[:12]
+        if isinstance(task.get("sources"), list) and task.get("sources"):
+            report["sources"] = list(task["sources"])[:20]
         merge_media_meta(report, task, overwrite=True, include_baseline=False)
         if task.get("manifest_path"):
             report["manifest_path"] = str(task["manifest_path"])

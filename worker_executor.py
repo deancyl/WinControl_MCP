@@ -74,6 +74,11 @@ class _WorkerRuntime:
     last_charged: str = ""
     strict_non_image_attach: bool = False
     prompt_txt_fallback_body: str = ""
+    tool_requested: str = "none"
+    allow_tool_fallback: bool = False
+    artifact_name: str = ""
+    artifact_output_dir: str = ""
+    show_browser: bool = False
 
 
 FLOW_FALLBACK_ERROR_CODES = frozenset({
@@ -261,6 +266,44 @@ def _build_worker_prompt_and_attaches(
     return None
 
 
+def _acquire_isolated_tab(
+    ctx: _WorkerRuntime,
+    gw: _cli().GatewayClient,
+    open_fn: Callable[[bool], dict[str, Any]],
+    *,
+    is_resume: bool = False,
+    force_new: bool = False,
+    max_attempts: int = 3,
+) -> dict[str, Any]:
+    """Open an isolated tab and register its exclusive lease on TaskBus.
+
+    For non-resume tasks, always passes `force_new=True` so concurrent tasks never
+    share a blank `/u/0/app` tab or stomp on each other's drafts.
+    """
+    claim_fn = getattr(gw, "claim_tab_lease", None)
+    last_owner = ""
+    attempts = 1 if is_resume else max(1, int(max_attempts))
+    for _ in range(attempts):
+        req_new = bool(force_new) if is_resume else True
+        tab = open_fn(req_new)
+        if not isinstance(tab, dict):
+            return tab
+        tab_id = str(tab.get("id") or tab.get("webSocketDebuggerUrl") or "").strip()
+        if not callable(claim_fn) or not tab_id:
+            return tab
+        ok_l, res_l = claim_fn(ctx.task_id, tab_id, cdp_port=ctx.port, account_id=ctx.acc_id)
+        if ok_l:
+            return tab
+        # Only retry on tab_already_leased; older servers returning 404/connection error fail open gracefully
+        if isinstance(res_l, dict) and res_l.get("error_code") == "tab_already_leased":
+            last_owner = str(res_l.get("owner_task_id") or "")
+            continue
+        return tab
+    raise RuntimeError(
+        f"无法为任务 {ctx.task_id} 分配独立标签页（CDP:{ctx.port} 连续 {attempts} 次命中已占用标签页 owner={last_owner}）。"
+    )
+
+
 def _make_worker_callbacks(
     ctx: _WorkerRuntime,
     task: dict[str, Any],
@@ -374,13 +417,25 @@ def _make_worker_callbacks(
 
     def _open_tab(force_new: bool) -> dict[str, Any]:
         if ctx.is_resume_turn:
-            return _cli().cdp_driver.open_or_attach_conversation_tab(ctx.port, ctx.resume_conv_url)
-        return _cli().cdp_driver.open_or_reuse_gemini_tab(
-            ctx.port,
-            ctx.authuser,
-            new_chat=True,
-            browser_mode=ctx.bmode,
-            force_new_tab=force_new,
+            return _acquire_isolated_tab(
+                ctx,
+                gw,
+                lambda _fn: _cli().cdp_driver.open_or_attach_conversation_tab(ctx.port, ctx.resume_conv_url),
+                is_resume=True,
+                force_new=force_new,
+            )
+        return _acquire_isolated_tab(
+            ctx,
+            gw,
+            lambda req_new: _cli().cdp_driver.open_or_reuse_gemini_tab(
+                ctx.port,
+                ctx.authuser,
+                new_chat=True,
+                browser_mode=ctx.bmode,
+                force_new_tab=req_new,
+            ),
+            is_resume=False,
+            force_new=True,
         )
 
     def _can_retry_send_not_submitted() -> bool:
@@ -406,6 +461,18 @@ def _make_worker_callbacks(
         timeout_sec: float,
         idle_timeout_sec: float,
     ) -> dict[str, Any]:
+        req_tool = str(ctx.tool_requested or "none").strip().lower()
+        allow_tool_fb = bool(ctx.allow_tool_fallback)
+        art_name = str(ctx.artifact_name or "").strip()
+        raw_art_out = str(ctx.artifact_output_dir or task.get("output_dir") or "").strip()
+        eff_out_dir = ctx.image_out_dir
+        if eff_out_dir is None and raw_art_out:
+            cand_out = Path(raw_art_out)
+            if not cand_out.is_absolute():
+                cand_out = ctx.effective_cwd / cand_out
+            cand_resolved = cand_out.resolve(strict=False)
+            if _cli().is_safe_output_dir(cand_resolved, app_dir=_cli().BASE_DIR):
+                eff_out_dir = cand_resolved
         return _cli().cdp_driver.run_gemini_web_turn(
             ws_url=ws_url,
             prompt=ctx.web_prompt,
@@ -430,7 +497,10 @@ def _make_worker_callbacks(
             resume_existing=ctx.is_resume_turn,
             expected_conversation_id=ctx.resume_exp_cid,
             media_mode=(ctx.exec_mode == "image_gen"),
-            output_dir=ctx.image_out_dir,
+            tool=req_tool,
+            allow_tool_fallback=allow_tool_fb,
+            artifact_name=art_name,
+            output_dir=eff_out_dir,
             filename_stem=ctx.image_filename_stem,
             cwd=ctx.effective_cwd,
             expected_aspect=ctx.image_aspect,
@@ -438,6 +508,7 @@ def _make_worker_callbacks(
             cdp_port=ctx.port,
             strict_non_image_attach=ctx.strict_non_image_attach,
             fallback_prompt_body=ctx.prompt_txt_fallback_body,
+            allow_foreground=bool(ctx.show_browser),
         )
 
     return {
@@ -495,13 +566,22 @@ def _maybe_failover_worker_account(
         return turn
 
     prev_acc_id = ctx.acc_id
+    dcfg_fo = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+    alt_acc_id = str(alt_acc.get("id", "default"))
+    acquire_fn = getattr(gw, "acquire_slot", None)
+    if callable(acquire_fn):
+        max_c_fo = max(1, int(dcfg_fo.get("max_concurrent_per_account", _cli().task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT) or _cli().task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT))
+        ok_slot_fo, slot_fo = acquire_fn(ctx.task_id, alt_acc_id, max_concurrent=max_c_fo, wait_timeout_sec=0.0)
+        if not ok_slot_fo and isinstance(slot_fo, dict) and slot_fo.get("error_code") == "account_concurrency_limit":
+            emit_notice(f"备用账号 {alt_acc_id} 已达并发上限 ({slot_fo.get('active_count')}/{slot_fo.get('max_concurrent')})，跳过切换。")
+            return turn
     ok_alt_ch, alt_ch_msg = _cli()._ensure_account_chrome(gw, alt_acc, chrome_path=chrome_path, visible=False)
     if not ok_alt_ch:
         emit_notice(f"备用账号 {alt_acc.get('id', '')} 浏览器未就绪，跳过切换：{alt_ch_msg}")
         return turn
 
     ctx.acc = alt_acc
-    ctx.acc_id = str(alt_acc.get("id", "default"))
+    ctx.acc_id = alt_acc_id
     ctx.port = int(alt_acc.get("cdp_port", 9222) or 9222)
     ctx.authuser = alt_acc.get("authuser")
     ctx.bmode = str(alt_acc.get("browser_mode", "managed_profile") or "managed_profile")
@@ -779,7 +859,13 @@ def _try_flow_image_turn(
 
     try:
         dedicated_url = cdp_flow.load_dedicated_flow_project_url(_cli().RUNTIME_DIR, ctx.acc_id)
-        tab = cdp_flow.open_or_reuse_flow_tab(ctx.port, project_url=dedicated_url)
+        tab = _acquire_isolated_tab(
+            ctx,
+            gw,
+            lambda req_new: cdp_flow.open_or_reuse_flow_tab(ctx.port, project_url=dedicated_url, force_new_tab=req_new),
+            is_resume=False,
+            force_new=True,
+        )
         ws_url = str(tab.get("webSocketDebuggerUrl") or "")
         if not ws_url:
             reason = "flow_ui_unavailable"
@@ -933,12 +1019,18 @@ def _execute_video_gen_branch(
     if policy == "gemini_web_first":
         import cdp_media
 
-        tab = _cli().cdp_driver.open_or_reuse_gemini_tab(
-            ctx.port,
-            ctx.authuser,
-            new_chat=True,
-            browser_mode=ctx.bmode,
-            force_new_tab=False,
+        tab = _acquire_isolated_tab(
+            ctx,
+            gw,
+            lambda req_new: _cli().cdp_driver.open_or_reuse_gemini_tab(
+                ctx.port,
+                ctx.authuser,
+                new_chat=True,
+                browser_mode=ctx.bmode,
+                force_new_tab=req_new,
+            ),
+            is_resume=False,
+            force_new=True,
         )
         ws_url = str(tab.get("webSocketDebuggerUrl") or "")
         if not ws_url:
@@ -996,7 +1088,13 @@ def _execute_video_gen_branch(
             stderr_fn=stderr_fn,
         )
         dedicated_url = cdp_flow.load_dedicated_flow_project_url(_cli().RUNTIME_DIR, ctx.acc_id)
-        tab = cdp_flow.open_or_reuse_flow_tab(ctx.port, project_url=dedicated_url)
+        tab = _acquire_isolated_tab(
+            ctx,
+            gw,
+            lambda req_new: cdp_flow.open_or_reuse_flow_tab(ctx.port, project_url=dedicated_url, force_new_tab=req_new),
+            is_resume=False,
+            force_new=True,
+        )
         ws_url = str(tab.get("webSocketDebuggerUrl") or "")
         if not ws_url:
             raise RuntimeError("无法打开 Google Flow 标签页执行生视频")
@@ -1178,14 +1276,18 @@ def _finalize_non_image_turn(
         ctx.wt_info = None
 
     if not turn.get("external_closed"):
-        gw.report_done({
+        done_payload: dict[str, Any] = {
             "task_id": ctx.task_id,
             "status": "completed",
             "summary": str(turn.get("reply", "")),
             "full_markdown": str(turn.get("raw_reply") or turn.get("reply") or ""),
             "files_changed": files_changed,
             "exit_code": 0,
-        })
+        }
+        for extra_k in ("tool_requested", "tool_used", "tool_fallback_reason", "artifacts", "sources"):
+            if extra_k in turn and turn.get(extra_k) not in (None, ""):
+                done_payload[extra_k] = turn[extra_k]
+        gw.report_done(done_payload)
     else:
         web_raw = str(turn.get("raw_reply") or "").strip()
         ext_t = turn.get("external_task") if isinstance(turn.get("external_task"), dict) else {}
@@ -1248,6 +1350,28 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         return 2
 
     acc_id = str(acc.get("id", "default"))
+    max_concurrent = max(
+        1,
+        int(
+            dcfg.get("max_concurrent_per_account", _cli().task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT)
+            or _cli().task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT
+        ),
+    )
+    wait_slot_timeout = max(0.0, float(dcfg.get("concurrency_wait_timeout_sec", 0) or 0))
+    acquire_slot_fn = getattr(gw, "acquire_slot", None)
+    if callable(acquire_slot_fn):
+        ok_slot, slot_res = acquire_slot_fn(
+            task_id, acc_id, max_concurrent=max_concurrent, wait_timeout_sec=wait_slot_timeout
+        )
+        if not ok_slot and isinstance(slot_res, dict) and slot_res.get("error_code") == "account_concurrency_limit":
+            gw.report_done({
+                "task_id": task_id,
+                "status": "failed",
+                "error_code": "account_concurrency_limit",
+                "error": str(slot_res.get("message") or slot_res.get("error") or f"账号 '{acc_id}' 已达并发上限"),
+                "exit_code": 16,
+            })
+            return 16
     gw.update_task({"task_id": task_id, "resolved_account": acc_id, "execution_mode": exec_mode, "status": "dispatched"})
     if exec_mode == "bundle_fallback" and dg_reason:
         gw.update_task({"task_id": task_id, "downgrade_reason": dg_reason, "fix_hint": dg_fix})
@@ -1327,10 +1451,15 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         video_confirm_credits=getattr(args, "confirm_credits", None),
         video_confirm_before_spend=bool(dcfg.get("flow_video_confirm_before_spend", True)),
         video_no_spend=bool(getattr(args, "no_spend", False)),
+        tool_requested=str(getattr(args, "tool", "none") or "none").strip().lower(),
+        allow_tool_fallback=bool(getattr(args, "allow_tool_fallback", False)),
+        artifact_name=str(getattr(args, "artifact_name", "") or "").strip(),
+        artifact_output_dir=str(getattr(args, "output_dir", "") or "").strip(),
+        show_browser=bool(getattr(args, "show_browser", False) or dcfg.get("show_browser_window", False)),
     )
 
     try:
-        ok_ch, ch_msg = _cli()._ensure_account_chrome(gw, ctx.acc, chrome_path=chrome_path, visible=False)
+        ok_ch, ch_msg = _cli()._ensure_account_chrome(gw, ctx.acc, chrome_path=chrome_path, visible=bool(ctx.show_browser))
         if not ok_ch:
             raise RuntimeError(ch_msg)
 
@@ -1513,3 +1642,16 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             err_payload["charged"] = ctx.last_charged
         gw.report_done(err_payload)
         return 1
+    finally:
+        rel_tab_fn = getattr(gw, "release_tab_lease", None)
+        if callable(rel_tab_fn):
+            try:
+                rel_tab_fn(task_id)
+            except Exception:
+                pass
+        rel_slot_fn = getattr(gw, "release_slot", None)
+        if callable(rel_slot_fn):
+            try:
+                rel_slot_fn(task_id)
+            except Exception:
+                pass
