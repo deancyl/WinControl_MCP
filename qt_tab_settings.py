@@ -890,6 +890,18 @@ class SettingsTabMixin:
         pace_r.addStretch(1)
         g.addLayout(pace_r, 2, 1)
 
+        g.addWidget(QLabel("批量与质量"), 3, 0)
+        omni_r = QHBoxLayout()
+        omni_r.setSpacing(12)
+        self.chk_img_min_px_guard = QCheckBox("拦截 <1024px 模糊缩略图并自动重试")
+        self.chk_img_min_px_guard.clicked.connect(lambda: self._mark_dirty(restart=False))
+        omni_r.addWidget(self.chk_img_min_px_guard)
+        self.chk_flow_batch_reuse = QCheckBox("批量出图复用单个后台 Flow 标签页")
+        self.chk_flow_batch_reuse.clicked.connect(lambda: self._mark_dirty(restart=False))
+        omni_r.addWidget(self.chk_flow_batch_reuse)
+        omni_r.addStretch(1)
+        g.addLayout(omni_r, 3, 1)
+
         self._img_custom_frame = QFrame()
         self._img_custom_frame.setProperty("role", "subcard")
         icl = QHBoxLayout(self._img_custom_frame)
@@ -1355,6 +1367,9 @@ class SettingsTabMixin:
             "image_timeout_sec": _si(self.ent_img_timeout, 180),
             "media_min_global_stagger_sec": _si(self.ent_media_stagger, 12),
             "media_min_account_interval_sec": _si(self.ent_media_acc_interval, 25),
+            "image_min_px": 1024 if self.chk_img_min_px_guard.isChecked() else 0,
+            "image_degraded_retry": 1 if self.chk_img_min_px_guard.isChecked() else 0,
+            "flow_batch_reuse_tab": bool(self.chk_flow_batch_reuse.isChecked()),
         }
 
 
@@ -1393,6 +1408,9 @@ class SettingsTabMixin:
             "image_timeout_sec": int(disk_dcfg.get("image_timeout_sec", 180) or 180),
             "media_min_global_stagger_sec": int(disk_dcfg.get("media_min_global_stagger_sec", 12) or 12),
             "media_min_account_interval_sec": int(disk_dcfg.get("media_min_account_interval_sec", 25) or 25),
+            "image_min_px": int(disk_dcfg.get("image_min_px", 0) or 0),
+            "image_degraded_retry": int(disk_dcfg.get("image_degraded_retry", 0) or 0),
+            "flow_batch_reuse_tab": bool(disk_dcfg.get("flow_batch_reuse_tab", True)),
         }
         need_restart = int(vals["max_sync_timeout_sec"]) != int(disk_scene["max_sync_timeout_sec"])
         self._loading_cfg = True
@@ -1401,6 +1419,8 @@ class SettingsTabMixin:
             self.chk_auto_temp_pass.setChecked(bool(vals["auto_temp_pass"]))
             self.chk_redaction.setChecked(bool(vals["redaction_enabled"]))
             self.chk_img_full.setChecked(bool(vals["image_prefer_full_size"]))
+            self.chk_img_min_px_guard.setChecked(int(vals["image_min_px"]) >= 1024 or int(vals["image_degraded_retry"]) > 0)
+            self.chk_flow_batch_reuse.setChecked(bool(vals["flow_batch_reuse_tab"]))
             self.ent_timeout.setText(str(vals["max_sync_timeout_sec"]))
             self.ent_max_out.setText(str(vals["max_output_chars"]))
             self.ent_human_grace.setText(str(vals["human_grace_sec"]))
@@ -1568,6 +1588,11 @@ class SettingsTabMixin:
 
             self.ent_img_out_dir.setText(str(dcfg.get("image_output_dir", "") or "").strip())
             self.chk_img_full.setChecked(bool(dcfg.get("image_prefer_full_size", True)))
+            self.chk_img_min_px_guard.setChecked(
+                int(dcfg.get("image_min_px", 0) or 0) >= 1024
+                or int(dcfg.get("image_degraded_retry", 0) or 0) > 0
+            )
+            self.chk_flow_batch_reuse.setChecked(bool(dcfg.get("flow_batch_reuse_tab", True)))
             self.ent_img_timeout.setText(str(int(dcfg.get("image_timeout_sec", 180) or 180)))
             self.ent_media_stagger.setText(str(int(dcfg.get("media_min_global_stagger_sec", 12) or 12)))
             self.ent_media_acc_interval.setText(str(int(dcfg.get("media_min_account_interval_sec", 25) or 25)))
@@ -1700,6 +1725,9 @@ class SettingsTabMixin:
         else:
             dcfg.pop("image_output_dir", None)
         dcfg["image_prefer_full_size"] = bool(self.chk_img_full.isChecked())
+        dcfg["image_min_px"] = 1024 if self.chk_img_min_px_guard.isChecked() else 0
+        dcfg["image_degraded_retry"] = 1 if self.chk_img_min_px_guard.isChecked() else 0
+        dcfg["flow_batch_reuse_tab"] = bool(self.chk_flow_batch_reuse.isChecked())
         try:
             dcfg["image_timeout_sec"] = max(45, min(int(self.ent_img_timeout.text().strip()), 600))
         except ValueError:

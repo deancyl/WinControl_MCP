@@ -1948,6 +1948,9 @@ def run_flow_image_turn(
     dedicated_title: str = DEFAULT_DEDICATED_PROJECT_TITLE,
     allow_foreground: bool = False,
     exclude_claimed_keys: set[str] | None = None,
+    cdp: cdp_protocol.CdpClient | None = None,
+    skip_workspace_ensure: bool = False,
+    skip_close: bool = False,
     on_heartbeat: Callable[[], None] | None = None,
     on_conversation_url: Callable[[str], None] | None = None,
     on_baseline_media: Callable[[list[str]], None] | None = None,
@@ -1956,7 +1959,8 @@ def run_flow_image_turn(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Run one Google Flow Image generation turn via pure CDP (defaults to Nano Banana 3, x1, 0 credits)."""
-    cdp = cdp_factory(ws_url) if cdp_factory is not None else cdp_protocol.CdpClient(ws_url, timeout=15.0)
+    if cdp is None:
+        cdp = cdp_factory(ws_url) if cdp_factory is not None else cdp_protocol.CdpClient(ws_url, timeout=15.0)
     eff_model = (model or "").strip() or "Nano Banana 3"
     eff_resolution = (resolution or "").strip() or "2k"
     target_count = max(1, min(4, int(count or 1)))
@@ -1989,28 +1993,38 @@ def run_flow_image_turn(
 
     try:
         _emit_submit(SubmitState.NOT_SENT)
-        cdp.send("Page.enable", timeout=5.0)
-        cdp.send("Runtime.enable", timeout=5.0)
+        if skip_workspace_ensure:
+            cur_href = ""
+            try:
+                cur_href = str(cdp.eval_js("location.href", timeout=4.0) or "").strip()
+            except Exception:
+                cur_href = ""
+            conv_url = cur_href or dedicated_project_url or ""
+            if on_conversation_url and conv_url:
+                on_conversation_url(conv_url)
+        else:
+            cdp.send("Page.enable", timeout=5.0)
+            cdp.send("Runtime.enable", timeout=5.0)
 
-        ok_ws, err_code, ws_detail = _ensure_flow_workspace(
-            cdp,
-            dedicated_project_url=dedicated_project_url,
-            create_dedicated=create_dedicated,
-            dedicated_title=dedicated_title,
-            sleep_fn=sleep_fn,
-        )
-        if not ok_ws:
-            return _res(
-                status="failed",
-                exit_code=1,
-                error_code=err_code,
-                error=ws_detail,
-                charged="no",
-                next_action="reauth" if err_code == "flow_auth_required" else "fallback_gemini",
+            ok_ws, err_code, ws_detail = _ensure_flow_workspace(
+                cdp,
+                dedicated_project_url=dedicated_project_url,
+                create_dedicated=create_dedicated,
+                dedicated_title=dedicated_title,
+                sleep_fn=sleep_fn,
             )
-        conv_url = ws_detail
-        if on_conversation_url and conv_url:
-            on_conversation_url(conv_url)
+            if not ok_ws:
+                return _res(
+                    status="failed",
+                    exit_code=1,
+                    error_code=err_code,
+                    error=ws_detail,
+                    charged="no",
+                    next_action="reauth" if err_code == "flow_auth_required" else "fallback_gemini",
+                )
+            conv_url = ws_detail
+            if on_conversation_url and conv_url:
+                on_conversation_url(conv_url)
 
         # Skip account balance overlay (~1s) for normal 0-credit image runs
         if no_spend or int(max_credits or 0) > 0:
@@ -2265,7 +2279,8 @@ def run_flow_image_turn(
             next_action="reconcile",
         )
     finally:
-        cdp.close()
+        if not skip_close:
+            cdp.close()
 
 
 def run_flow_video_turn(

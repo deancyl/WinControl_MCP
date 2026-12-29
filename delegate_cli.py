@@ -1577,7 +1577,42 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
 
 def cmd_image(args: argparse.Namespace) -> int:
-    """Shortcut command for image generation mode (`wincontrol image ...`)."""
+    """Shortcut command for image generation mode (`wincontrol image ...` or `--batch-file`)."""
+    batch_file = str(getattr(args, "batch_file", "") or "").strip()
+    if batch_file:
+        import studio_runner
+
+        raw_resume = getattr(args, "resume", "")
+        no_resume = bool(getattr(args, "no_resume", False))
+        resume_opt: bool | None = None
+        if no_resume:
+            resume_opt = False
+        elif raw_resume is True or str(raw_resume or "").strip().lower() in ("true", "1", "yes"):
+            resume_opt = True
+        elif str(raw_resume or "").strip().lower() in ("false", "0", "no"):
+            resume_opt = False
+
+        rc, summary = studio_runner.run_image_batch_file(
+            batch_file,
+            cwd=str(getattr(args, "cwd", "") or "").strip(),
+            output_dir=str(getattr(args, "output_dir", "") or "").strip(),
+            account=str(getattr(args, "account", "") or "").strip(),
+            engine=str(getattr(args, "engine", "") or "").strip(),
+            aspect=str(getattr(args, "aspect", "") or "").strip(),
+            resolution=str(getattr(args, "resolution", "") or "").strip(),
+            style=str(getattr(args, "style", "") or "").strip(),
+            no_text=bool(getattr(args, "no_text", False)),
+            resume=resume_opt,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            show_browser=bool(getattr(args, "show_browser", False)),
+            min_px=getattr(args, "min_px", None),
+            degraded_retry=getattr(args, "degraded_retry", None),
+        )
+        _print_result(summary, getattr(args, "format", "json") or "json")
+        return int(rc)
+
+    if getattr(args, "resume", "") is True:
+        setattr(args, "resume", "last")
     setattr(args, "mode", "image")
     setattr(args, "isolate", False)
     setattr(args, "base_ref", "HEAD")
@@ -1591,6 +1626,25 @@ def cmd_image(args: argparse.Namespace) -> int:
     setattr(args, "ui_mode", "chat")
     setattr(args, "thinking_level", "inherit")
     return cmd_delegate(args)
+
+
+def cmd_studio(args: argparse.Namespace) -> int:
+    """Run an omni-media studio manifest (`wincontrol studio --manifest <jobs.json>`)."""
+    import studio_runner
+
+    rc, summary = studio_runner.run_studio_manifest(
+        str(getattr(args, "manifest", "") or "").strip(),
+        cwd=str(getattr(args, "cwd", "") or "").strip(),
+        output_dir=str(getattr(args, "output_dir", "") or "").strip(),
+        account=str(getattr(args, "account", "") or "").strip(),
+        resume=getattr(args, "resume", None),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        show_browser=bool(getattr(args, "show_browser", False)),
+        min_px=getattr(args, "min_px", None),
+        degraded_retry=getattr(args, "degraded_retry", None),
+    )
+    _print_result(summary, getattr(args, "format", "json") or "json")
+    return int(rc)
 
 
 def cmd_video(args: argparse.Namespace) -> int:
@@ -2181,12 +2235,33 @@ def build_parser() -> argparse.ArgumentParser:
     pimg.add_argument("--show-browser", action="store_true", help="Bring Chrome window to foreground to watch progress (default: silent background)")
     pimg.add_argument("--attach", action="append", default=[], help="Reference image path (repeatable)")
     pimg.add_argument("--attach-any", action="store_true", help="Allow attaching reference images outside workspace roots")
-    pimg.add_argument("--resume", default="", help="Resume an existing image conversation by task_id or 'last' (forces gemini_web)")
+    pimg.add_argument("--batch-file", default="", help="Batch image jobs JSON file (uses studio_runner single-tab Flow reuse & quality gates)")
+    pimg.add_argument("--resume", nargs="?", const="true", default="", help="Resume an existing image conversation by task_id/'last', or enable resume skip in --batch-file mode")
+    pimg.add_argument("--no-resume", action="store_true", help="Disable resume skip when using --batch-file")
+    pimg.add_argument("--dry-run", action="store_true", help="Validate --batch-file plan without launching browser")
+    pimg.add_argument("--min-px", type=int, default=None, help="Minimum width/height threshold in --batch-file mode (default from config or 1024)")
+    pimg.add_argument("--degraded-retry", type=int, default=None, help="Retry count when output is degraded_thumbnail or below --min-px in --batch-file mode")
     pimg.add_argument("--detach", action="store_true", help="Run in background worker and return task_id immediately")
     pimg.add_argument("--max-wait-sec", type=int, default=None)
     pimg.add_argument("--idle-timeout-sec", type=int, default=None)
     pimg.add_argument("--format", choices=["json", "text"], default="json")
     pimg.set_defaults(func=cmd_image)
+
+    # studio (omni-media declarative pipeline: canvas + deep_research + batch flow images)
+    pstudio = sub.add_parser("studio", help="Run an omni-media studio manifest (Canvas + Deep Research + batch Flow images)")
+    pstudio.add_argument("--manifest", required=True, help="Path to studio manifest JSON file")
+    pstudio.add_argument("--cwd", default="", help="Optional target workspace directory override")
+    pstudio.add_argument("--output-dir", default="", help="Optional output directory override")
+    pstudio.add_argument("--account", default="", help="Optional account ID/label override")
+    pstudio_res = pstudio.add_mutually_exclusive_group()
+    pstudio_res.add_argument("--resume", dest="resume", action="store_true", default=None, help="Skip already-completed jobs whose outputs meet quality gates")
+    pstudio_res.add_argument("--no-resume", dest="resume", action="store_false", help="Force re-running all jobs in manifest")
+    pstudio.add_argument("--dry-run", action="store_true", help="Validate manifest, dependencies, and credit guardrails without launching browser")
+    pstudio.add_argument("--show-browser", action="store_true", help="Bring Chrome window to foreground to watch progress (default: silent background)")
+    pstudio.add_argument("--min-px", type=int, default=None, help="Minimum width/height threshold for image quality gate (default from config or 1024)")
+    pstudio.add_argument("--degraded-retry", type=int, default=None, help="Retry count when image output is degraded_thumbnail or below --min-px")
+    pstudio.add_argument("--format", choices=["json", "text"], default="json")
+    pstudio.set_defaults(func=cmd_studio)
 
     # video (dual-engine video generation with credit guardrails)
     pvid = sub.add_parser("video", help="Generate videos via Gemini Web (0-credit default) or Google Flow (explicit credit guard)")

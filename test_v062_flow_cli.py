@@ -403,11 +403,12 @@ class TestV062FlowCli(unittest.TestCase):
             self.assertIn(("success", {"account_id": "acc1", "engine": "flow"}), gw.media_events)
 
     def test_06_skill_version_062_and_unified_dual_engine_guidance(self) -> None:
-        self.assertEqual(hsi.SKILL_VERSION, "0.6.2")
+        skill_tuple = tuple(int(x) for x in hsi.SKILL_VERSION.split(".")[:3])
+        self.assertGreaterEqual(skill_tuple, (0, 6, 2))
         cli_bat = ROOT / "wincontrol.bat"
         for ag in ("antigravity", "codex", "claude", "trae", "workbuddy"):
             txt = hsi._render_unified_skill(ag, cli_bat)
-            self.assertIn('version: "0.6.2"', txt, ag)
+            self.assertIn(f'version: "{hsi.SKILL_VERSION}"', txt, ag)
             # No contradiction claiming Gemini-Web-only in 1.5
             self.assertNotIn("合规 Gemini Web 通道、零 Flow 积分", txt, ag)
             self.assertIn("flow_first", txt, ag)

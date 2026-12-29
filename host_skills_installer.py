@@ -24,7 +24,7 @@ from runtime_common import APP_VERSION
 
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
-SKILL_VERSION = "0.6.2"
+SKILL_VERSION = "0.6.3"
 BETA_LOOP_SKILL_NAME = "wincontrol-loop"
 BETA_LOOP_SKILL_VERSION = "0.5.4"
 SKILL_MANAGED_BY = "wincontrol-mcp"
@@ -559,8 +559,17 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
         "   - **真实参数清单（切勿臆造 `--prompt`/`--aspect-ratio`/`--artifact-name`）**：`--task-file <utf8.md>`（长提示词首选，防 PowerShell 引号转义）、`--aspect <16:9|1:1|9:16|4:3>`、`--filename <stem>`、`--output-dir <dir>`、`--engine <auto|flow|gemini>`、`--count <1..4>`（默认 `1`，Flow 单次出图张数）、`--resolution <1k|2k>`（Flow 分辨率）、`--show-browser`（默认后台静默，仅排查登录/界面异常时显式弹出）、`--no-text`、`--no-manifest`、`--attach <ref.png>`（可重复传参保持系列风格一致）。\n"
         "   - **返回 JSON 解析字段**：消费 stdout JSON 时，务必直接读取 `images[0].path`（而非靠目录 glob 猜测），并核验 `width`、`height`、`download_source`（原图下载为 `flow_card_download_button`，页内回退为 `flow_page_fetch`）与 `degraded_thumbnail`（若为 `true` 表示仅取到低分辨率缩略图，应告警或重试）。\n"
         "   - **批量无人值守脚本注意事项**：① 必须严格校验子进程非零退出码（`rc != 0` 含参数错 `rc=2`、执行失败 `rc=1`、限流 `rc=15`、并发上限 `rc=16`，严禁静默吞错当成功）；② 跑批前先执行 `& \"" + cli_str + "\" config get image_engine --format json` 核对当前是 `flow_only` 还是 `flow_first`——若为 `flow_only`，Flow 瞬态失败不会自动回退 Gemini Web，需在控制台改为 `flow_first` 或在脚本内对 `rc=1` 且 `submit_state == \"NotSent\"` 的任务做退避重试。\n"
+        "   - **全能多媒体模式（复合图文与批量出图标准路由 · 严禁手写 `for` 循环脚本）**：\n"
+        "     - **单张独立图** → 直接调 `wincontrol image`；\n"
+        "     - **2 张以上批量出图 / 多比例封面 / 系列配图** → **必须**写声明式 `jobs.json` 调用 `wincontrol image --batch-file \"<jobs.json>\" --format json`（内置单后台 Flow Tab 复用、`style_ref` 视觉统一、`min_px=1024` 缩略图门禁重试、`NotSent` 退避重试与 `--resume` 断点续跑）；\n"
+        "     - **长文/排版（Canvas）+ 批量配图 + 可选调研（Deep Research）** → **必须**写 `manifest.json` 调用 `wincontrol studio --manifest \"<jobs.json>\" --format json`（Canvas/DR 与 Flow 队列安全并行，严守单账号 3 并发上限）；\n"
+        "     - **铁律**：**严禁**宿主 AI 再手写临时 Python/PowerShell `for` 循环脚本反复冷启 `wincontrol image`！完成后只读消费 `studio_summary.json` 中的 `ok`、`failed_ids`、`degraded_ids` 与 `results[].path`（不把全量图片塞入主会话上下文）。\n"
         "```powershell\n"
         f'& "{cli_str}" image --host-agent {ag} --cwd "<工作区路径>" --output-dir "outputs/storyboard" --filename "shot_01" --aspect "16:9" --resolution "2k" --count 1 --task-file "<prompt.md>" --format json\n'
+        f'# 2 张以上批量出图 / 多比例封面（单 Tab 复用 + 分辨率门禁 + 断点续跑）：\n'
+        f'& "{cli_str}" image --batch-file "<jobs.json>" --cwd "<工作区路径>" --resume --format json\n'
+        f'# 复合多媒体流水线（Canvas 长文 + Deep Research + 批量 Flow 配图）：\n'
+        f'& "{cli_str}" studio --manifest "<manifest.json>" --cwd "<工作区路径>" --resume --format json\n'
         f'# 带人设/风格参考图出下一镜（可重复传 --attach）：\n'
         f'& "{cli_str}" image --host-agent {ag} --cwd "<工作区路径>" --output-dir "outputs/storyboard" --filename "shot_02" --aspect "16:9" --attach "<ref.png>" --task-file "<prompt2.md>" --format json\n'
         f'# 原会话局部改图（自动走 Gemini Web 并继承 output_dir）：\n'

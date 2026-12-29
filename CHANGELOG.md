@@ -4,6 +4,26 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.3] - 2026-12-30
+
+### 新增「全能多媒体模式」（`omni_media` / `wincontrol studio`） (`settings_presets.py`, `qt_tab_settings.py`, `studio_runner.py`, `cdp_flow.py`, `delegate_cli.py`, `host_skills_installer.py`)
+- **白话**：针对“长文/排版文档 + 批量高清配图 + 可选深度调研/分镜”这类复合内容生产场景，新增独立预设 **「全能多媒体模式（长文 + 批量原图）」** 与 CLI 声明式编排入口 `wincontrol studio --manifest` / `wincontrol image --batch-file`。以后不再需要手写临时循环脚本逐张冷启出图：批量图片会自动复用同一个后台 Flow 标签页提速，遇到 `<1024px` 模糊缩略图自动重试拦截，中断可断点续跑，并统一输出结构化 `studio_summary.json` 与严格退出码。
+- **技术细节**：
+  - **控制台预设与白话开关**（`settings_presets.py`, `qt_tab_settings.py`）：`SCENE_PRESETS` 新增 `"omni_media"`（严守 `FORBIDDEN_SCENE_KEYS`，不触碰网址、密钥、允许目录与付费视频配置）；新增 3 个可逆行为键：`image_min_px`（`omni_media=1024`，其余 `0`）、`image_degraded_retry`（`omni_media=1`，其余 `0`）、`flow_batch_reuse_tab`（默认 `True`）；设置页「画图、视频与看图」分类新增 1 行紧凑开关并完整接入预设联动、脏状态检测与保存持久化；
+  - **Flow 同 Tab 复用**（`cdp_flow.py`）：`run_flow_image_turn` 新增向后兼容可选参数 `cdp`、`skip_workspace_ensure`、`skip_close`，支持在单个已打开的后台专属项目 Tab 内连续提交多张图（仍每次拍摄 `baseline_imgs` 防串图）；
+  - **声明式编排内核**（新增纯 stdlib `studio_runner.py`）：
+    - 实现 `run_studio_manifest(...)` 与 `run_image_batch_file(...)`，支持 `manifest`（`image` / `canvas` / `deep_research` / `delegate` / `video`）与轻量 `batch-file`（list 或 `{"jobs": [...]}`）；
+    - 内置 `_FlowTabSession` 单后台 Flow Tab 复用（断连自动重连、结束统一关闭临时 Tab）、Kahn 依赖环检测、`--dry-run` 零浏览器预检及视频无 `confirm_credits` 直接 `rc=2`（`credit_guard_blocked`）硬拦截；
+    - 异构 DAG 并行调度：严格满足 Flow 串行队列（1 槽）+ Gemini Web 并行（最多 2 槽）≤ 单账号 3 并发上限；
+    - 支持 `style_groups` 与 `"@job:<id>"` 动态风格参考图链式依赖、纯 stdlib 图片宽高探测（PNG/JPEG/WebP/GIF）、`min_px` + `degraded_thumbnail` 门禁重试、`NotSent`/遮罩/超时退避重试（绝不重试 `Indeterminate` 与 `rc=2/4/15`）、`--resume` 幂等断点续跑，以及每步原子写出 `studio_summary.json` 并严格按失败项返回非零退出码；
+  - **CLI 入口与全端 Skill `0.6.3`**（`delegate_cli.py`, `host_skills_installer.py`）：新增 `wincontrol studio --manifest <jobs.json>` 与 `wincontrol image --batch-file <jobs.json>`（含 `--resume`/`--no-resume`、`--dry-run`、`--min-px`、`--degraded-retry`、`--show-browser`）；`SKILL_VERSION` 升至 `"0.6.3"`，写入复合图文/批量出图三档标准路由铁律（严禁宿主 AI 手写临时 `for` 循环冷启脚本）。
+
+### 回归测试验收
+- 新增 `test_v063_omni_presets.py`、`test_v063_omni_studio.py`、`test_v063_studio_cli_skill.py`（兼容调整 `test_v062_flow_cli.py` 版本断言）；
+- `py_compile`（18 文件）退出码 `0`；`unittest` 11 套 **`138/138 OK`**、`test_v051_settings_ux.py` **`45/45 PASSED`**、`test_v052_qt_gui.py` **`51/51 PASSED`**，总计 **`234/234` 全部通过**。
+
+---
+
 ## [v0.6.2] - 2026-12-30
 
 ### 全仓 Chrome 后台静默根治（消除概率性弹窗抢焦点） (`cdp_protocol.py`, `cdp_flow.py`, `cdp_media.py`, `gemini_skills.py`, `test_v062_silent_chrome.py`)
