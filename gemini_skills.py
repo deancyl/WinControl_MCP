@@ -627,8 +627,16 @@ def _open_skills_tab(
     if existing and existing.get("webSocketDebuggerUrl"):
         tab = existing
     else:
-        enc = urllib.parse.quote(target_url, safe=":/?&=%")
-        tab = cdp_driver._http_put_json(f"http://127.0.0.1:{port}/json/new?{enc}", timeout=6.0)
+        tab = cdp_driver.cdp_protocol.create_tab_in_background(
+            port,
+            target_url,
+            background=not visible,
+            timeout=6.0,
+            _http_get_json_fn=cdp_driver._http_get_json,
+            _http_put_json_fn=cdp_driver._http_put_json,
+        )
+        if not isinstance(tab, dict) or not tab.get("webSocketDebuggerUrl"):
+            raise RuntimeError(f"无法在 CDP:{port} 创建 Skills 标签页")
         created_new = True
 
     cdp = cdp_driver.CdpClient(tab["webSocketDebuggerUrl"], timeout=25.0)

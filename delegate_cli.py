@@ -860,11 +860,18 @@ def is_safe_output_dir(target: Path, *, app_dir: Path | None = None) -> bool:
     return redaction.is_safe_output_dir(target, app_dir=app_dir)
 
 
-def _build_image_generation_prompt(raw_prompt: str, *, aspect: str = "", style: str = "", no_text: bool = False) -> str:
+def _build_image_generation_prompt(
+    raw_prompt: str,
+    *,
+    aspect: str = "",
+    style: str = "",
+    no_text: bool = False,
+    include_aspect_hint: bool = True,
+) -> str:
     """Build a clean, pure image-generation prompt (NEVER injects task_id, nonce, or @WinControl)."""
     parts = [(raw_prompt or "").strip()]
     hints: list[str] = []
-    if aspect:
+    if aspect and include_aspect_hint:
         hints.append(f"画面比例：{aspect}")
     if style:
         hints.append(f"画面风格：{style}")
@@ -1099,6 +1106,18 @@ def cmd_delegate(args: argparse.Namespace) -> int:
             worker_cmd.extend(["--artifact-name", str(args.artifact_name)])
         if getattr(args, "output_dir", ""):
             worker_cmd.extend(["--output-dir", str(args.output_dir)])
+        eng_val = str(getattr(args, "engine", "") or "").strip()
+        if eng_val and eng_val != "auto":
+            worker_cmd.extend(["--engine", eng_val])
+        model_val = str(getattr(args, "model", "") or "").strip()
+        if model_val:
+            worker_cmd.extend(["--model", model_val])
+        cnt_val = int(getattr(args, "count", 1) or 1)
+        if cnt_val != 1:
+            worker_cmd.extend(["--count", str(max(1, min(4, cnt_val)))])
+        res_val = str(getattr(args, "resolution", "") or "").strip().lower()
+        if res_val:
+            worker_cmd.extend(["--resolution", res_val])
         if getattr(args, "show_browser", False):
             worker_cmd.append("--show-browser")
         for cf in (args.context_file or []):
@@ -2070,6 +2089,10 @@ def build_parser() -> argparse.ArgumentParser:
     pwk.add_argument("--tool", choices=["none", "canvas", "deep_research"], default="none")
     pwk.add_argument("--allow-tool-fallback", action="store_true")
     pwk.add_argument("--artifact-name", default="")
+    pwk.add_argument("--engine", default="auto")
+    pwk.add_argument("--model", default="")
+    pwk.add_argument("--count", type=int, choices=[1, 2, 3, 4], default=1)
+    pwk.add_argument("--resolution", type=lambda s: str(s or "").strip().lower(), choices=["", "1k", "2k"], default="")
     pwk.add_argument("--show-browser", action="store_true")
     pwk.add_argument("--output-dir", default="")
     pwk.add_argument("--context-file", action="append", default=[])
@@ -2150,9 +2173,12 @@ def build_parser() -> argparse.ArgumentParser:
     pimg.add_argument("--output-dir", default="", help="Output directory (relative to --cwd or absolute; default <cwd>/outputs/wincontrol_images)")
     pimg.add_argument("--filename", default="", help="Output filename stem (auto-numbered if exists)")
     pimg.add_argument("--aspect", default="", help="Aspect ratio hint (e.g. 16:9, 9:16, 1:1, 4:3)")
+    pimg.add_argument("--count", type=int, choices=[1, 2, 3, 4], default=1, help="Number of images per Flow request (1-4, default 1)")
+    pimg.add_argument("--resolution", type=lambda s: str(s or "").strip().lower(), choices=["", "1k", "2k"], default="", help="Optional Flow image resolution (1k or 2k)")
     pimg.add_argument("--style", default="", help="Style hint")
     pimg.add_argument("--no-text", action="store_true", help="Avoid text/watermarks inside generated image")
     pimg.add_argument("--no-manifest", action="store_true", help="Skip updating storyboard_manifest.json")
+    pimg.add_argument("--show-browser", action="store_true", help="Bring Chrome window to foreground to watch progress (default: silent background)")
     pimg.add_argument("--attach", action="append", default=[], help="Reference image path (repeatable)")
     pimg.add_argument("--attach-any", action="store_true", help="Allow attaching reference images outside workspace roots")
     pimg.add_argument("--resume", default="", help="Resume an existing image conversation by task_id or 'last' (forces gemini_web)")

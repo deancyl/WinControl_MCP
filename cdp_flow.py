@@ -18,6 +18,7 @@ import hashlib
 import json
 import re
 import shutil
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -201,6 +202,7 @@ def open_or_reuse_flow_tab(
     *,
     project_url: str = "",
     force_new_tab: bool = False,
+    allow_foreground: bool = False,
     _http_get_json_fn: Callable[..., Any] | None = None,
     _http_put_json_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -230,8 +232,14 @@ def open_or_reuse_flow_tab(
             if t.get("type") == "page" and _is_flow_url(u) and t.get("webSocketDebuggerUrl"):
                 return t
 
-    enc = urllib.parse.quote(target_url, safe=":/?&=%")
-    created = put_json(f"http://127.0.0.1:{int(port)}/json/new?{enc}", timeout=6.0)
+    created = cdp_protocol.create_tab_in_background(
+        port,
+        target_url,
+        background=not allow_foreground,
+        timeout=6.0,
+        _http_get_json_fn=get_json,
+        _http_put_json_fn=put_json,
+    )
     if not isinstance(created, dict) or not created.get("webSocketDebuggerUrl"):
         raise RuntimeError(f"无法在 CDP:{port} 创建 Google Flow 标签页")
     return created
@@ -984,7 +992,28 @@ def upload_flow_ingredients(
             if backend_id:
                 cdp.send("DOM.setFileInputFiles", {"backendNodeId": backend_id, "files": file_paths}, timeout=10.0)
                 attached = True
-                sleep_fn(1.5)
+                chip_deadline = time.time() + 4.0
+                for _ in range(14):
+                    has_chip = bool(
+                        cdp.eval_js(
+                            """(() => {
+                              const box = document.querySelector("flow-base-prompt-box, form, [class*='prompt-box'], [class*='composer']") || document.body;
+                              if (!box) return false;
+                              return Boolean(
+                                box.querySelector(
+                                  "img[src^='blob:'], img[src^='data:image/'], [class*='ingredient'] img, [class*='chip'], button[aria-label*='Remove' i], button[aria-label*='移除']"
+                                )
+                              );
+                            })()""",
+                            await_promise=False,
+                            timeout=4.0,
+                        )
+                    )
+                    if has_chip:
+                        break
+                    if time.time() >= chip_deadline:
+                        break
+                    sleep_fn(0.3)
     finally:
         try:
             cdp.send("Page.setInterceptFileChooserDialog", {"enabled": False}, timeout=5.0)
@@ -1016,6 +1045,10 @@ _FLOW_TELEMETRY_HINTS: tuple[str, ...] = (
     "/log?",
     "jserror",
     "cspreport",
+)
+_TRANSIENT_OVERLAY_RE = re.compile(
+    r"flow-loading-page|loading-page|fade-out|spinner|backdrop|mat-progress|shimmer",
+    re.IGNORECASE,
 )
 
 
@@ -1051,8 +1084,17 @@ def canonical_flow_media_key(url: str) -> str:
     return urllib.parse.urlunsplit((scheme, netloc, path, query_str, ""))
 
 
-def _ensure_flow_window_visible(cdp: Any, *, sleep_fn: Callable[[float], None] = time.sleep) -> None:
-    """Bring Flow tab to front and restore OS-minimized browser windows via standard CDP."""
+def _ensure_flow_window_visible(
+    cdp: Any,
+    *,
+    allow_foreground: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Only restore OS-minimized windows or bring tabs to foreground when `allow_foreground=True`."""
+    if not allow_foreground:
+        # Read-only silent mode: NEVER call Browser.setWindowBounds(normal) or Page.bringToFront,
+        # because restoring a minimized Chrome window on Windows pops it straight onto the desktop.
+        return
     if hasattr(cdp, "ensure_window_visible"):
         cdp.ensure_window_visible(sleep_fn=sleep_fn)
         return
@@ -1062,6 +1104,19 @@ def _ensure_flow_window_visible(cdp: Any, *, sleep_fn: Callable[[float], None] =
     except Exception:
         return
     try:
+        win = cdp.send("Browser.getWindowForTarget", {}, timeout=4.0) or {}
+        wid = win.get("windowId") if isinstance(win, dict) else None
+        bounds = win.get("bounds") if isinstance(win, dict) and isinstance(win.get("bounds"), dict) else {}
+        win_state = str(bounds.get("windowState") or "").lower()
+        if win_state == "minimized" and wid is not None:
+            cdp.send(
+                "Browser.setWindowBounds",
+                {"windowId": wid, "bounds": {"windowState": "normal"}},
+                timeout=4.0,
+            )
+            sleep_fn(0.25)
+            cdp.send("Page.bringToFront", timeout=4.0)
+            return
         vp = cdp.eval_js(
             "(() => ({vis: document.visibilityState || '', w: window.innerWidth || 0, h: window.innerHeight || 0}))()",
             await_promise=False,
@@ -1071,17 +1126,14 @@ def _ensure_flow_window_visible(cdp: Any, *, sleep_fn: Callable[[float], None] =
             vis = str(vp.get("vis") or "")
             w = int(vp.get("w") or 0)
             h = int(vp.get("h") or 0)
-            if (vis and vis != "visible") or (0 < w < 300) or (0 < h < 300):
-                win = cdp.send("Browser.getWindowForTarget", {}, timeout=4.0) or {}
-                wid = win.get("windowId") if isinstance(win, dict) else None
-                if wid is not None:
-                    cdp.send(
-                        "Browser.setWindowBounds",
-                        {"windowId": wid, "bounds": {"windowState": "normal"}},
-                        timeout=4.0,
-                    )
-                    sleep_fn(0.25)
-                    cdp.send("Page.bringToFront", timeout=4.0)
+            if ((vis and vis != "visible") or (0 < w < 300) or (0 < h < 300)) and wid is not None:
+                cdp.send(
+                    "Browser.setWindowBounds",
+                    {"windowId": wid, "bounds": {"windowState": "normal"}},
+                    timeout=4.0,
+                )
+                sleep_fn(0.25)
+                cdp.send("Page.bringToFront", timeout=4.0)
     except Exception:
         pass
 
@@ -1163,9 +1215,15 @@ def _wait_flow_start_button_ready(
     return btn
 
 
-def _insert_flow_prompt(cdp: Any, prompt: str, *, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
+def _insert_flow_prompt(
+    cdp: Any,
+    prompt: str,
+    *,
+    allow_foreground: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
     """Restore/focus Flow tab, focus ProseMirror textbox, clear existing text, and insert prompt via CDP."""
-    _ensure_flow_window_visible(cdp, sleep_fn=sleep_fn)
+    _ensure_flow_window_visible(cdp, allow_foreground=allow_foreground, sleep_fn=sleep_fn)
     focused = bool(
         cdp.eval_js(
             """(() => {
@@ -1216,12 +1274,17 @@ def _insert_flow_prompt(cdp: Any, prompt: str, *, sleep_fn: Callable[[float], No
     return True
 
 
-def _submit_flow_prompt_via_enter(cdp: Any, *, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
+def _submit_flow_prompt_via_enter(
+    cdp: Any,
+    *,
+    allow_foreground: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
     """Submit the current Flow prompt via a trusted Enter key inside the ProseMirror editor.
 
     Flow binds `(submit)` on `flow-rich-text-editor` directly to `submit(e)` where `e.isTrusted === true`.
     """
-    _ensure_flow_window_visible(cdp, sleep_fn=sleep_fn)
+    _ensure_flow_window_visible(cdp, allow_foreground=allow_foreground, sleep_fn=sleep_fn)
     btn = _wait_flow_start_button_ready(cdp, timeout_sec=2.0, sleep_fn=sleep_fn)
     if btn.get("found") and btn.get("disabled"):
         return False
@@ -1302,16 +1365,21 @@ def _click_flow_start_generation(
     cdp: Any,
     *,
     direct_center_click: bool = False,
+    allow_foreground: bool = False,
+    allow_timeout_retry: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[bool, str]:
     """Click Flow's `Start generation` (`arrow_forward`) button with trusted CDP input ONLY.
 
     Never calls DOM `b.click()` because Flow's `flow-base-prompt-box.submit(a)` rejects untrusted events
-    (`a.isTrusted === false`). Restores/activates the window and waits for transient `disabled` validation
-    to clear BEFORE probing coordinates. If still occluded, returns `(False, 'start_button_occluded: ...')`
-    so caller stays in `NOT_SENT` and NEVER enters `INDETERMINATE`.
+    (`a.isTrusted === false`). Restores minimized windows (only brings to foreground if `allow_foreground=True`),
+    waits for transient `disabled` validation and transient loading overlays (`FLOW-LOADING-PAGE`, `fade-out`,
+    `spinner`, `backdrop`) to clear BEFORE probing coordinates. If still occluded, returns
+    `(False, 'start_button_occluded: ...')` so caller stays in `NOT_SENT` and NEVER enters `INDETERMINATE`.
+    When `allow_timeout_retry=True` (0-credit image mode strictly before submission), retries once after 1.5s
+    if trusted click raises `TimeoutError`.
     """
-    _ensure_flow_window_visible(cdp, sleep_fn=sleep_fn)
+    _ensure_flow_window_visible(cdp, allow_foreground=allow_foreground, sleep_fn=sleep_fn)
     dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
     btn = _wait_flow_start_button_ready(cdp, timeout_sec=6.0, sleep_fn=sleep_fn)
     if not btn.get("found"):
@@ -1322,6 +1390,19 @@ def _click_flow_start_generation(
     if btn.get("occluded"):
         dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
         btn = _probe_flow_start_button(cdp, scroll_into_view=True)
+        if btn.get("found") and btn.get("occluded") and _TRANSIENT_OVERLAY_RE.search(str(btn.get("topDesc") or "")):
+            overlay_deadline = time.time() + 10.0
+            for _ in range(26):
+                if time.time() >= overlay_deadline:
+                    break
+                sleep_fn(0.4)
+                btn = _probe_flow_start_button(cdp, scroll_into_view=True) or {}
+                if not btn.get("found") or not btn.get("occluded"):
+                    break
+                if not _TRANSIENT_OVERLAY_RE.search(str(btn.get("topDesc") or "")):
+                    dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
+                    btn = _probe_flow_start_button(cdp, scroll_into_view=True) or {}
+                    break
         if not btn.get("found"):
             return False, "未找到 Start generation 按钮"
         if btn.get("disabled"):
@@ -1329,33 +1410,43 @@ def _click_flow_start_generation(
         if btn.get("occluded"):
             return False, f"start_button_occluded: Start generation 按钮被遮挡 (topEl={btn.get('topDesc', 'unknown')})"
 
-    cx = float(btn["x"])
-    cy = float(btn["y"])
-    box = {"x": btn["boxX"], "y": btn["boxY"], "width": btn["width"], "height": btn["height"]}
-    try:
-        if hasattr(cdp, "trusted_click"):
-            cdp.trusted_click(cx, cy, human=not direct_center_click, box=box, sleep_fn=sleep_fn)
-        elif direct_center_click:
-            cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy}, timeout=10.0)
-            sleep_fn(0.08)
-            cdp.send(
-                "Input.dispatchMouseEvent",
-                {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "buttons": 1, "clickCount": 1},
-                timeout=10.0,
-            )
-            sleep_fn(0.05)
-            cdp.send(
-                "Input.dispatchMouseEvent",
-                {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "buttons": 0, "clickCount": 1},
-                timeout=10.0,
-            )
-        elif hasattr(cdp, "human_move_and_click"):
-            cdp.human_move_and_click(cx, cy, box=box, sleep_fn=sleep_fn)
-        else:
-            cdp.mouse_click(cx, cy)
-    except Exception as exc:
-        return False, f"Start generation 信任鼠标点击失败: {exc}"
-    return True, ""
+    max_attempts = 2 if allow_timeout_retry else 1
+    for attempt in range(max_attempts):
+        cx = float(btn["x"])
+        cy = float(btn["y"])
+        box = {"x": btn["boxX"], "y": btn["boxY"], "width": btn["width"], "height": btn["height"]}
+        try:
+            if hasattr(cdp, "trusted_click"):
+                cdp.trusted_click(cx, cy, human=not direct_center_click, box=box, sleep_fn=sleep_fn)
+            elif direct_center_click:
+                cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": cx, "y": cy}, timeout=10.0)
+                sleep_fn(0.08)
+                cdp.send(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "buttons": 1, "clickCount": 1},
+                    timeout=10.0,
+                )
+                sleep_fn(0.05)
+                cdp.send(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "buttons": 0, "clickCount": 1},
+                    timeout=10.0,
+                )
+            elif hasattr(cdp, "human_move_and_click"):
+                cdp.human_move_and_click(cx, cy, box=box, sleep_fn=sleep_fn)
+            else:
+                cdp.mouse_click(cx, cy)
+            return True, ""
+        except Exception as exc:
+            is_timeout = isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+            if is_timeout and allow_timeout_retry and attempt == 0:
+                sleep_fn(1.5)
+                re_btn = _probe_flow_start_button(cdp, scroll_into_view=True) or {}
+                if re_btn.get("found") and not re_btn.get("disabled") and not re_btn.get("occluded"):
+                    btn = re_btn
+                continue
+            return False, f"Start generation 信任鼠标点击失败: {exc}"
+    return False, "Start generation 信任鼠标点击失败"
 
 
 def _read_flow_editor_len(cdp: Any) -> int:
@@ -1552,6 +1643,37 @@ def _snapshot_flow_media_srcs(cdp: Any, media_kind: str) -> list[str]:
     return [str(u) for u in urls if u]
 
 
+def _annotate_flow_image_meta(meta: dict[str, Any], src_tag: str) -> dict[str, Any]:
+    """Attach `download_source` and `degraded_thumbnail` metadata to a saved Flow image item."""
+    dl_src = str(src_tag or "flow").strip() or "flow"
+    meta["download_source"] = dl_src
+    w = int(meta.get("width") or 0)
+    h = int(meta.get("height") or 0)
+    degraded = bool(dl_src == "flow_page_fetch" and (w < 1024 or h < 1024))
+    meta["degraded_thumbnail"] = degraded
+    if degraded:
+        sys.stderr.write(
+            f"[cdp_flow] WARN: flow_page_fetch returned degraded thumbnail ({w}x{h} < 1024px): {meta.get('path', '')}\n"
+        )
+    return meta
+
+
+def _is_flow_generating(cdp: Any) -> bool:
+    """Return True if Flow currently displays a generation spinner/progressbar/shimmer."""
+    try:
+        return bool(
+            cdp.eval_js(
+                """Boolean(document.querySelector(
+                  "mat-progress-spinner, mat-progress-bar, [role='progressbar'], [aria-busy='true'], [class*='generating'], [class*='loading-card'], [class*='shimmer']"
+                ))""",
+                await_promise=False,
+                timeout=4.0,
+            )
+        )
+    except Exception:
+        return False
+
+
 def _download_flow_media_bytes(
     cdp: Any,
     *,
@@ -1563,6 +1685,8 @@ def _download_flow_media_bytes(
     """Download a specific Flow image/video by locating its single-item card's Download button, then falling back to in-page fetch.
 
     Never blindly calls global `document.querySelector("button[aria-label='Download']")`.
+    If the first card download attempt fails, performs `scrollIntoView({block:'center'})` + hover on the card
+    and retries once before falling back to `flow_page_fetch`.
     If a resolution menu pops up in `.cdk-overlay-pane`, selects the highest free option (never clicks options mentioning 'credit').
     """
     tmp_dl_dir = Path(tempfile.mkdtemp(prefix="wc_flowdl_"))
@@ -1574,37 +1698,71 @@ def _download_flow_media_bytes(
         )
         u_json = json.dumps(media_url)
         kind_json = json.dumps(media_kind)
-        clicked_dl = bool(
-            cdp.eval_js(
-                f"""(() => {{
-                  const targetUrl = {u_json};
-                  const kind = {kind_json};
-                  const sel = kind === "video" ? "video, video source" : "img";
-                  const nodes = Array.from(document.querySelectorAll(sel));
-                  const el = nodes.find(n => (n.currentSrc || n.src || "") === targetUrl);
-                  if (!el) return false;
-                  const mediaTag = kind === "video" ? "video" : "img";
-                  // Walk up 1..6 ancestors to find the tightest single-media card container with a Download button
-                  let cur = el.parentElement;
-                  for (let depth = 1; depth <= 6 && cur && cur !== document.body; depth++) {{
-                    const mediaCount = cur.querySelectorAll(mediaTag).length;
-                    const dlBtns = Array.from(cur.querySelectorAll("button[aria-label*='Download' i], button[aria-label*='下载']"));
-                    if (mediaCount === 1 && dlBtns.length >= 1) {{
-                      dlBtns[0].click();
-                      return true;
-                    }}
-                    cur = cur.parentElement;
-                  }}
-                  return false;
-                }})()""",
-                await_promise=False,
-                timeout=5.0,
+        allow_paid_js = "true" if allow_paid_upscale else "false"
+
+        def _try_card_download(hover_first: bool, wait_sec: float) -> tuple[bytes | None, str]:
+            if hover_first:
+                hover_pt = cdp.eval_js(
+                    f"""(() => {{
+                      const targetUrl = {u_json};
+                      const kind = {kind_json};
+                      const sel = kind === "video" ? "video, video source" : "img";
+                      const nodes = Array.from(document.querySelectorAll(sel));
+                      const el = nodes.find(n => (n.currentSrc || n.src || "") === targetUrl);
+                      if (!el) return null;
+                      try {{ el.scrollIntoView({{block: "center", inline: "center"}}); }} catch (e) {{}}
+                      const card = el.closest("article, [class*='card'], [class*='tile'], [class*='item']") || el.parentElement || el;
+                      for (const evName of ["mouseenter", "mouseover", "mousemove"]) {{
+                        try {{
+                          card.dispatchEvent(new MouseEvent(evName, {{bubbles: true, cancelable: true}}));
+                          el.dispatchEvent(new MouseEvent(evName, {{bubbles: true, cancelable: true}}));
+                        }} catch (e) {{}}
+                      }}
+                      const r = el.getBoundingClientRect();
+                      return (r.width > 4 && r.height > 4) ? {{x: r.left + r.width / 2, y: r.top + r.height / 2}} : null;
+                    }})()""",
+                    await_promise=False,
+                    timeout=5.0,
+                )
+                if isinstance(hover_pt, dict) and hover_pt.get("x") is not None and hover_pt.get("y") is not None:
+                    try:
+                        if hasattr(cdp, "mouse_move"):
+                            cdp.mouse_move(float(hover_pt["x"]), float(hover_pt["y"]), steps=2, sleep_fn=sleep_fn)
+                    except Exception:
+                        pass
+                sleep_fn(0.45)
+
+            clicked_dl = bool(
+                cdp.eval_js(
+                    f"""(() => {{
+                      const targetUrl = {u_json};
+                      const kind = {kind_json};
+                      const sel = kind === "video" ? "video, video source" : "img";
+                      const nodes = Array.from(document.querySelectorAll(sel));
+                      const el = nodes.find(n => (n.currentSrc || n.src || "") === targetUrl);
+                      if (!el) return false;
+                      const mediaTag = kind === "video" ? "video" : "img";
+                      // Walk up 1..6 ancestors to find the tightest single-media card container with a Download button
+                      let cur = el.parentElement;
+                      for (let depth = 1; depth <= 6 && cur && cur !== document.body; depth++) {{
+                        const mediaCount = cur.querySelectorAll(mediaTag).length;
+                        const dlBtns = Array.from(cur.querySelectorAll("button[aria-label*='Download' i], button[aria-label*='下载']"));
+                        if (mediaCount === 1 && dlBtns.length >= 1) {{
+                          dlBtns[0].click();
+                          return true;
+                        }}
+                        cur = cur.parentElement;
+                      }}
+                      return false;
+                    }})()""",
+                    await_promise=False,
+                    timeout=5.0,
+                )
             )
-        )
-        if clicked_dl:
+            if not clicked_dl:
+                return None, ""
             sleep_fn(0.45)
             # If clicking Download opened a resolution menu in `.cdk-overlay-pane`, pick highest free option
-            allow_paid_js = "true" if allow_paid_upscale else "false"
             cdp.eval_js(
                 f"""(() => {{
                   const allowPaid = {allow_paid_js};
@@ -1631,7 +1789,7 @@ def _download_flow_media_bytes(
                 await_promise=False,
                 timeout=5.0,
             )
-            dl_deadline = time.time() + 25.0
+            dl_deadline = time.time() + wait_sec
             while time.time() < dl_deadline:
                 files = [
                     f for f in tmp_dl_dir.iterdir()
@@ -1640,6 +1798,14 @@ def _download_flow_media_bytes(
                 if files:
                     return files[0].read_bytes(), "flow_card_download_button"
                 sleep_fn(0.4)
+            return None, ""
+
+        raw_dl, tag_dl = _try_card_download(hover_first=False, wait_sec=25.0)
+        if raw_dl:
+            return raw_dl, tag_dl
+        raw_dl, tag_dl = _try_card_download(hover_first=True, wait_sec=15.0)
+        if raw_dl:
+            return raw_dl, tag_dl
     except Exception:
         pass
     finally:
@@ -1765,9 +1931,9 @@ def run_flow_image_turn(
     ws_url: str,
     prompt: str,
     attach_files: list[Path] | None = None,
-    model: str = "Nano Banana 3",
+    model: str = "",
     aspect: str = "16:9",
-    resolution: str = "2k",
+    resolution: str = "",
     count: int = 1,
     output_dir: Path | None = None,
     filename_stem: str = "",
@@ -1780,6 +1946,8 @@ def run_flow_image_turn(
     dedicated_project_url: str = "",
     create_dedicated: bool = True,
     dedicated_title: str = DEFAULT_DEDICATED_PROJECT_TITLE,
+    allow_foreground: bool = False,
+    exclude_claimed_keys: set[str] | None = None,
     on_heartbeat: Callable[[], None] | None = None,
     on_conversation_url: Callable[[str], None] | None = None,
     on_baseline_media: Callable[[list[str]], None] | None = None,
@@ -1789,11 +1957,14 @@ def run_flow_image_turn(
 ) -> dict[str, Any]:
     """Run one Google Flow Image generation turn via pure CDP (defaults to Nano Banana 3, x1, 0 credits)."""
     cdp = cdp_factory(ws_url) if cdp_factory is not None else cdp_protocol.CdpClient(ws_url, timeout=15.0)
+    eff_model = (model or "").strip() or "Nano Banana 3"
+    eff_resolution = (resolution or "").strip() or "2k"
+    target_count = max(1, min(4, int(count or 1)))
     submit_state = SubmitState.NOT_SENT
     conv_url = ""
     quoted_credits: int | None = None
     credit_balance: int | None = None
-    resolved_model = model
+    resolved_model = eff_model
     baseline_list: list[str] = []
     baseline_captured = False
 
@@ -1841,14 +2012,16 @@ def run_flow_image_turn(
         if on_conversation_url and conv_url:
             on_conversation_url(conv_url)
 
-        credit_balance = read_flow_credit_balance(cdp, sleep_fn=sleep_fn)
+        # Skip account balance overlay (~1s) for normal 0-credit image runs
+        if no_spend or int(max_credits or 0) > 0:
+            credit_balance = read_flow_credit_balance(cdp, sleep_fn=sleep_fn)
         cfg = configure_flow_composer(
             cdp,
             mode="image",
-            model=model,
+            model=eff_model,
             aspect=aspect,
-            resolution=resolution,
-            count=count,
+            resolution=eff_resolution,
+            count=target_count,
             sleep_fn=sleep_fn,
         )
         if not cfg.get("ok"):
@@ -1860,8 +2033,10 @@ def run_flow_image_turn(
                 charged="no",
                 next_action="fallback_gemini",
             )
-        resolved_model = str(cfg.get("resolved_model") or model)
+        resolved_model = str(cfg.get("resolved_model") or eff_model)
         quoted_credits = cfg.get("quoted_credits")
+        if quoted_credits is not None and quoted_credits > 0 and credit_balance is None:
+            credit_balance = read_flow_credit_balance(cdp, sleep_fn=sleep_fn)
 
         if no_spend:
             return _res(
@@ -1897,9 +2072,11 @@ def run_flow_image_turn(
         baseline_captured = True
         baseline_imgs = set(baseline_list)
         baseline_keys = {canonical_flow_media_key(u) for u in baseline_list if u}
+        claimed_excl_keys = {canonical_flow_media_key(k) for k in (exclude_claimed_keys or set()) if k}
+        excluded_keys = baseline_keys | claimed_excl_keys
         if on_baseline_media:
             on_baseline_media(baseline_list)
-        if not _insert_flow_prompt(cdp, prompt, sleep_fn=sleep_fn):
+        if not _insert_flow_prompt(cdp, prompt, allow_foreground=allow_foreground, sleep_fn=sleep_fn):
             return _res(
                 status="failed",
                 exit_code=1,
@@ -1912,7 +2089,13 @@ def run_flow_image_turn(
 
         # Enable passive read-only Network POST observation BEFORE clicking Start generation
         _arm_flow_network_monitor(cdp)
-        ok_click, click_err = _click_flow_start_generation(cdp, sleep_fn=sleep_fn)
+        is_free_image = (quoted_credits or 0) == 0
+        ok_click, click_err = _click_flow_start_generation(
+            cdp,
+            allow_foreground=allow_foreground,
+            allow_timeout_retry=is_free_image,
+            sleep_fn=sleep_fn,
+        )
         if not ok_click:
             _emit_submit(SubmitState.NOT_SENT)
             return _res(
@@ -1926,7 +2109,6 @@ def run_flow_image_turn(
         _emit_submit(SubmitState.INDETERMINATE)
 
         # Verify submission took effect within 7s (prevents 180s blind wait if click was swallowed)
-        is_free_image = (quoted_credits or 0) == 0
         accepted, _accept_sig = _check_flow_submit_accepted(
             cdp,
             editor_len_before=editor_len_before,
@@ -1939,7 +2121,7 @@ def run_flow_image_turn(
             # 0-credit image ONLY: Rescue #1 = trusted Enter key; Rescue #2 = trusted direct center click.
             # Never uses untrusted DOM `b.click()`.
             dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
-            if _submit_flow_prompt_via_enter(cdp, sleep_fn=sleep_fn):
+            if _submit_flow_prompt_via_enter(cdp, allow_foreground=allow_foreground, sleep_fn=sleep_fn):
                 accepted, _accept_sig = _check_flow_submit_accepted(
                     cdp,
                     editor_len_before=editor_len_before,
@@ -1950,7 +2132,13 @@ def run_flow_image_turn(
                 )
             if not accepted:
                 dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
-                ok_rescue, _ = _click_flow_start_generation(cdp, direct_center_click=True, sleep_fn=sleep_fn)
+                ok_rescue, _ = _click_flow_start_generation(
+                    cdp,
+                    direct_center_click=True,
+                    allow_foreground=allow_foreground,
+                    allow_timeout_retry=False,
+                    sleep_fn=sleep_fn,
+                )
                 if ok_rescue:
                     accepted, _accept_sig = _check_flow_submit_accepted(
                         cdp,
@@ -1975,6 +2163,33 @@ def run_flow_image_turn(
         stem = filename_stem or (task_id or f"flow_img_{int(time.time())}")
         deadline = time.time() + max(20.0, float(timeout_sec))
         last_hb = time.time()
+        latest_new_imgs: list[str] = []
+        partial_idle_since: float | None = None
+        partial_idle_polls = 0
+
+        def _save_batch(urls_to_save: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
+            saved_out: list[dict[str, Any]] = []
+            claimed_out: list[str] = []
+            selected = urls_to_save[:target_count]
+            for idx, u in enumerate(selected):
+                raw_b, src_tag = _download_flow_media_bytes(cdp, media_url=u, media_kind="image", sleep_fn=sleep_fn)
+                if raw_b:
+                    item_stem = stem if len(selected) == 1 else f"{stem}_{idx + 1:02d}"
+                    meta = cdp_media._validate_and_save_image_bytes(
+                        raw_b,
+                        output_dir=eff_out_dir,
+                        filename_stem=item_stem,
+                        cwd=cwd,
+                        expected_aspect=aspect,
+                        source=src_tag or "flow",
+                    )
+                    if meta:
+                        _annotate_flow_image_meta(meta, src_tag or "flow")
+                        saved_out.append(meta)
+                        ck = canonical_flow_media_key(u)
+                        if ck:
+                            claimed_out.append(ck)
+            return saved_out, claimed_out
 
         while time.time() < deadline:
             now = time.time()
@@ -1993,39 +2208,53 @@ def run_flow_image_turn(
                     next_action="fallback_gemini",
                 )
             cur_imgs = _snapshot_flow_media_srcs(cdp, "image")
-            new_imgs = [u for u in cur_imgs if canonical_flow_media_key(u) not in baseline_keys]
+            new_imgs = [u for u in cur_imgs if canonical_flow_media_key(u) not in excluded_keys]
             if new_imgs:
-                _emit_submit(SubmitState.ACCEPTED)
-                saved: list[dict[str, Any]] = []
-                claimed_keys: list[str] = []
-                for idx, u in enumerate(new_imgs[: max(1, int(count or 1))]):
-                    raw_b, src_tag = _download_flow_media_bytes(cdp, media_url=u, media_kind="image", sleep_fn=sleep_fn)
-                    if raw_b:
-                        item_stem = stem if len(new_imgs) == 1 else f"{stem}_{idx + 1:02d}"
-                        meta = cdp_media._validate_and_save_image_bytes(
-                            raw_b,
-                            output_dir=eff_out_dir,
-                            filename_stem=item_stem,
-                            cwd=cwd,
-                            expected_aspect=aspect,
-                            source=src_tag or "flow",
+                latest_new_imgs = new_imgs
+                ready_to_download = False
+                if target_count <= 1 or len(new_imgs) >= target_count:
+                    ready_to_download = True
+                else:
+                    if not _is_flow_generating(cdp):
+                        if partial_idle_since is None:
+                            partial_idle_since = now
+                            partial_idle_polls = 1
+                        else:
+                            partial_idle_polls += 1
+                        if (now - partial_idle_since) >= 3.0 or partial_idle_polls >= 3:
+                            ready_to_download = True
+                    else:
+                        partial_idle_since = None
+                        partial_idle_polls = 0
+
+                if ready_to_download:
+                    _emit_submit(SubmitState.ACCEPTED)
+                    saved, claimed_keys = _save_batch(new_imgs)
+                    if saved:
+                        return _res(
+                            status="completed",
+                            exit_code=0,
+                            reply=f"已通过 Google Flow ({resolved_model}) 生成 {len(saved)} 张图片",
+                            items=saved,
+                            claimed_media_urls=claimed_keys,
+                            charged="yes" if (quoted_credits or 0) > 0 else "no",
+                            next_action="none",
                         )
-                        if meta:
-                            saved.append(meta)
-                            ck = canonical_flow_media_key(u)
-                            if ck:
-                                claimed_keys.append(ck)
-                if saved:
-                    return _res(
-                        status="completed",
-                        exit_code=0,
-                        reply=f"已通过 Google Flow ({resolved_model}) 生成 {len(saved)} 张图片",
-                        items=saved,
-                        claimed_media_urls=claimed_keys,
-                        charged="yes" if (quoted_credits or 0) > 0 else "no",
-                        next_action="none",
-                    )
             sleep_fn(1.5)
+
+        if latest_new_imgs:
+            _emit_submit(SubmitState.ACCEPTED)
+            saved, claimed_keys = _save_batch(latest_new_imgs)
+            if saved:
+                return _res(
+                    status="completed",
+                    exit_code=0,
+                    reply=f"已通过 Google Flow ({resolved_model}) 生成 {len(saved)} 张图片",
+                    items=saved,
+                    claimed_media_urls=claimed_keys,
+                    charged="yes" if (quoted_credits or 0) > 0 else "no",
+                    next_action="none",
+                )
 
         return _res(
             status="failed",
@@ -2356,6 +2585,7 @@ def harvest_flow_media(
     wait_finish_sec: float = 30.0,
     exclude_urls: set[str] | list[str] | None = None,
     expected_project_url: str = "",
+    max_items: int = 1,
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -2441,10 +2671,16 @@ def harvest_flow_media(
                 "conversation_url": conv_url,
             }
 
-        # Flow prepends the newest batch at the top of the project feed (index 0); try index 0 first, then fallback to last
+        # Flow prepends the newest batch at the top of the project feed (index 0)
         stem = filename_stem or f"flow_harvest_{int(time.time())}"
-        candidates = [last_urls[0]] + ([last_urls[-1]] if len(last_urls) > 1 and last_urls[-1] != last_urls[0] else [])
-        for target_url in candidates:
+        eff_max = max(1, int(max_items or 1))
+        if eff_max == 1:
+            candidates = [last_urls[0]] + ([last_urls[-1]] if len(last_urls) > 1 and last_urls[-1] != last_urls[0] else [])
+        else:
+            candidates = list(last_urls[:eff_max])
+        saved_items: list[dict[str, Any]] = []
+        claimed_keys: list[str] = []
+        for idx, target_url in enumerate(candidates):
             raw_b, src_tag = _download_flow_media_bytes(
                 cdp,
                 media_url=target_url,
@@ -2455,46 +2691,56 @@ def harvest_flow_media(
             if not raw_b:
                 continue
             ck = canonical_flow_media_key(target_url)
+            item_stem = stem if eff_max == 1 or len(candidates) == 1 else f"{stem}_{idx + 1:02d}"
             if kind == "video":
                 meta = _save_video_bytes(
                     raw_b,
                     output_dir=output_dir,
-                    filename_stem=stem,
+                    filename_stem=item_stem,
                     cwd=cwd,
                     source=src_tag or "flow_harvest",
                     duration_sec=8.0,
                 )
-                if meta:
-                    return {
-                        "ok": True,
-                        "status": "completed",
-                        "exit_code": 0,
-                        "reply": "已从 Google Flow 零额度拾取 1 段视频",
-                        "videos": [meta],
-                        "claimed_media_urls": [ck] if ck else [],
-                        "engine_used": "flow",
-                        "conversation_url": conv_url,
-                    }
             else:
                 meta = cdp_media._validate_and_save_image_bytes(
                     raw_b,
                     output_dir=output_dir,
-                    filename_stem=stem,
+                    filename_stem=item_stem,
                     cwd=cwd,
                     expected_aspect=expected_aspect,
                     source=src_tag or "flow_harvest",
                 )
                 if meta:
-                    return {
-                        "ok": True,
-                        "status": "completed",
-                        "exit_code": 0,
-                        "reply": "已从 Google Flow 零额度拾取 1 张图片",
-                        "images": [meta],
-                        "claimed_media_urls": [ck] if ck else [],
-                        "engine_used": "flow",
-                        "conversation_url": conv_url,
-                    }
+                    _annotate_flow_image_meta(meta, src_tag or "flow_harvest")
+            if meta:
+                saved_items.append(meta)
+                if ck:
+                    claimed_keys.append(ck)
+                if len(saved_items) >= eff_max:
+                    break
+
+        if saved_items:
+            if kind == "video":
+                return {
+                    "ok": True,
+                    "status": "completed",
+                    "exit_code": 0,
+                    "reply": f"已从 Google Flow 零额度拾取 {len(saved_items)} 段视频",
+                    "videos": saved_items,
+                    "claimed_media_urls": claimed_keys,
+                    "engine_used": "flow",
+                    "conversation_url": conv_url,
+                }
+            return {
+                "ok": True,
+                "status": "completed",
+                "exit_code": 0,
+                "reply": f"已从 Google Flow 零额度拾取 {len(saved_items)} 张图片",
+                "images": saved_items,
+                "claimed_media_urls": claimed_keys,
+                "engine_used": "flow",
+                "conversation_url": conv_url,
+            }
 
         return {
             "ok": False,

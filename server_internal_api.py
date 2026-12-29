@@ -633,13 +633,14 @@ async def _handle_internal_delegate(
         if method == "POST":
             body = await _read_json_body(receive)
             action = str(body.get("action", "state") or "state").strip().lower()
+            engine = str(body.get("engine", "") or "").strip().lower()
             if action == "reset":
                 out = s.TASK_BUS.reset_media_guard()
             elif action == "start":
-                s.TASK_BUS.record_media_start(str(body.get("account_id", "") or ""))
+                s.TASK_BUS.record_media_start(str(body.get("account_id", "") or ""), engine=engine)
                 out = {"ok": True}
             elif action == "success":
-                s.TASK_BUS.record_media_success(str(body.get("account_id", "") or ""))
+                s.TASK_BUS.record_media_success(str(body.get("account_id", "") or ""), engine=engine)
                 out = {"ok": True}
             elif action == "soft_failure":
                 out = s.TASK_BUS.record_media_soft_failure(
@@ -649,20 +650,39 @@ async def _handle_internal_delegate(
                 )
             else:
                 dcfg = s._load_config().get("delegate", {})
-                out = s.TASK_BUS.get_media_guard_state(
-                    account_id=str(body.get("account_id", "") or ""),
-                    global_stagger_sec=float(dcfg.get("media_min_global_stagger_sec", 12) or 12),
-                    account_interval_sec=float(dcfg.get("media_min_account_interval_sec", 25) or 25),
-                )
+                if engine == "flow":
+                    out = s.TASK_BUS.get_media_guard_state(
+                        account_id=str(body.get("account_id", "") or ""),
+                        global_stagger_sec=float(dcfg.get("flow_media_min_global_stagger_sec", 2.0) or 2.0),
+                        account_interval_sec=float(dcfg.get("flow_media_min_account_interval_sec", 4.0) or 4.0),
+                        engine="flow",
+                    )
+                else:
+                    out = s.TASK_BUS.get_media_guard_state(
+                        account_id=str(body.get("account_id", "") or ""),
+                        global_stagger_sec=float(dcfg.get("media_min_global_stagger_sec", 12) or 12),
+                        account_interval_sec=float(dcfg.get("media_min_account_interval_sec", 25) or 25),
+                        engine=engine,
+                    )
             return JSONResponse(out)
         qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
         acc_q = (qs.get("account_id", [""])[0] or "").strip()
+        eng_q = (qs.get("engine", [""])[0] or "").strip().lower()
         dcfg = s._load_config().get("delegate", {})
-        out = s.TASK_BUS.get_media_guard_state(
-            account_id=acc_q,
-            global_stagger_sec=float(dcfg.get("media_min_global_stagger_sec", 12) or 12),
-            account_interval_sec=float(dcfg.get("media_min_account_interval_sec", 25) or 25),
-        )
+        if eng_q == "flow":
+            out = s.TASK_BUS.get_media_guard_state(
+                account_id=acc_q,
+                global_stagger_sec=float(dcfg.get("flow_media_min_global_stagger_sec", 2.0) or 2.0),
+                account_interval_sec=float(dcfg.get("flow_media_min_account_interval_sec", 4.0) or 4.0),
+                engine="flow",
+            )
+        else:
+            out = s.TASK_BUS.get_media_guard_state(
+                account_id=acc_q,
+                global_stagger_sec=float(dcfg.get("media_min_global_stagger_sec", 12) or 12),
+                account_interval_sec=float(dcfg.get("media_min_account_interval_sec", 25) or 25),
+                engine=eng_q,
+            )
         return JSONResponse(out)
     if path == "/_internal/delegate/wait" and method == "POST":
         body = await _read_json_body(receive)

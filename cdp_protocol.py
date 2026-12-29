@@ -151,8 +151,16 @@ def launch_account_chrome(
         if ok_cdp:
             # Open a new tab via CDP without disturbing existing tabs
             try:
-                enc = urllib.parse.quote(target_url, safe=":/?&=%")
-                put_json(f"http://127.0.0.1:{port}/json/new?{enc}", timeout=4.0)
+                created = create_tab_in_background(
+                    port,
+                    target_url,
+                    background=not visible,
+                    timeout=4.0,
+                    _http_get_json_fn=None,
+                    _http_put_json_fn=put_json,
+                )
+                if not isinstance(created, dict):
+                    raise RuntimeError("create_tab_in_background returned empty")
                 return True, f"已在主浏览器 (CDP:{port}) 打开 {target_url}"
             except Exception as exc:
                 return False, f"通过 CDP:{port} 打开标签页失败: {exc}"
@@ -173,8 +181,14 @@ def launch_account_chrome(
     if ok_cdp:
         if open_url:
             try:
-                enc = urllib.parse.quote(open_url, safe=":/?&=%")
-                put_json(f"http://127.0.0.1:{port}/json/new?{enc}", timeout=4.0)
+                create_tab_in_background(
+                    port,
+                    open_url,
+                    background=not visible,
+                    timeout=4.0,
+                    _http_get_json_fn=None,
+                    _http_put_json_fn=put_json,
+                )
             except Exception:
                 pass
         return True, f"托管 Chrome (CDP:{port}) 已运行"
@@ -195,6 +209,11 @@ def launch_account_chrome(
         _grp = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
         _brk = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
         popen_kwargs["creationflags"] = _det | _grp | _brk
+        if not visible and hasattr(subprocess, "STARTUPINFO"):
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+            si.wShowWindow = 7  # SW_SHOWMINNOACTIVE: minimized without activating/stealing focus
+            popen_kwargs["startupinfo"] = si
     try:
         proc = subprocess.Popen(cmd, **popen_kwargs)
     except OSError:
@@ -568,7 +587,7 @@ class CdpClient:
         human: bool = True,
         box: dict[str, float] | None = None,
         steps: int | None = None,
-        event_timeout: float = 3.0,
+        event_timeout: float = 6.0,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         """Dispatch a trusted left click (`buttons: 1` down, `buttons: 0` up)."""
@@ -737,6 +756,79 @@ class CdpClient:
         self.ws.close()
 
 
+def create_tab_in_background(
+    port: int,
+    url: str,
+    *,
+    background: bool = True,
+    timeout: float = 8.0,
+    _http_get_json_fn: Callable[..., Any] | None = None,
+    _http_put_json_fn: Callable[..., Any] | None = None,
+    _cdp_cls: Callable[..., Any] | None = None,
+) -> dict[str, Any] | None:
+    """Create a browser tab via browser-level CDP `Target.createTarget(background=...)` to avoid popping Chrome on Windows.
+
+    Falls back to HTTP `PUT /json/new?...` only when browser-level WebSocket is unavailable.
+    """
+    get_json = _http_get_json_fn or _http_get_json
+    put_json = _http_put_json_fn or _http_put_json
+    client_cls = _cdp_cls or CdpClient
+    base = f"http://127.0.0.1:{int(port)}"
+
+    # Prefer browser-level Target.createTarget with background=True so Windows does not activate/restore Chrome.
+    browser_ws = ""
+    try:
+        ver = get_json(f"{base}/json/version", timeout=min(float(timeout), 4.0))
+        if isinstance(ver, dict):
+            browser_ws = str(ver.get("webSocketDebuggerUrl") or "")
+    except Exception:
+        browser_ws = ""
+
+    if browser_ws:
+        browser_cdp = None
+        try:
+            browser_cdp = client_cls(browser_ws, timeout=float(timeout))
+            res = browser_cdp.send(
+                "Target.createTarget",
+                {"url": url, "background": bool(background)},
+                timeout=float(timeout),
+            ) or {}
+            target_id = str(res.get("targetId") or "") if isinstance(res, dict) else ""
+            if target_id:
+                deadline = time.time() + min(float(timeout), 2.5)
+                while True:
+                    targets = get_json(f"{base}/json/list", timeout=min(float(timeout), 4.0))
+                    if isinstance(targets, list):
+                        for t in targets:
+                            if str(t.get("id") or "") == target_id and t.get("webSocketDebuggerUrl"):
+                                return t
+                    if time.time() >= deadline:
+                        break
+                    time.sleep(0.1)
+                return {
+                    "id": target_id,
+                    "type": "page",
+                    "url": url,
+                    "webSocketDebuggerUrl": f"ws://127.0.0.1:{int(port)}/devtools/page/{target_id}",
+                }
+            raise RuntimeError(f"Target.createTarget returned no targetId: {res!r}")
+        except Exception as exc:
+            sys.stderr.write(
+                f"[cdp_protocol] WARN: Target.createTarget(background={bool(background)}) failed ({exc}), "
+                "falling back to /json/new\n"
+            )
+        finally:
+            if browser_cdp is not None:
+                try:
+                    browser_cdp.close()
+                except Exception:
+                    pass
+
+    enc = urllib.parse.quote(url, safe=":/?&=%")
+    created = put_json(f"{base}/json/new?{enc}", timeout=min(float(timeout), 6.0))
+    return created if isinstance(created, dict) else None
+
+
 def open_or_reuse_gemini_tab(
     port: int,
     authuser: int | None = None,
@@ -781,8 +873,14 @@ def open_or_reuse_gemini_tab(
                 if t.get("type") == "page" and is_blank_gemini_home(u) and t.get("webSocketDebuggerUrl"):
                     return t
 
-    enc = urllib.parse.quote(target_url, safe=":/?&=%")
-    created = put_json(f"http://127.0.0.1:{int(port)}/json/new?{enc}", timeout=5.0)
+    created = create_tab_in_background(
+        port,
+        target_url,
+        background=True,
+        timeout=5.0,
+        _http_get_json_fn=get_json,
+        _http_put_json_fn=put_json,
+    )
     if not isinstance(created, dict) or not created.get("webSocketDebuggerUrl"):
         raise RuntimeError(f"无法在 CDP:{port} 创建 Gemini 标签页")
     return created
@@ -807,8 +905,14 @@ def open_or_attach_conversation_tab(
             u = str(t.get("url", ""))
             if t.get("type") == "page" and target_id in u and t.get("webSocketDebuggerUrl"):
                 return t
-    enc = urllib.parse.quote(conversation_url, safe=":/?&=%")
-    created = put_json(f"http://127.0.0.1:{int(port)}/json/new?{enc}", timeout=5.0)
+    created = create_tab_in_background(
+        port,
+        conversation_url,
+        background=True,
+        timeout=5.0,
+        _http_get_json_fn=get_json,
+        _http_put_json_fn=put_json,
+    )
     if not isinstance(created, dict) or not created.get("webSocketDebuggerUrl"):
         raise RuntimeError(f"无法在 CDP:{port} 打开会话页进行拾取: {conversation_url}")
     if target_id and wait_ready_sec > 0:

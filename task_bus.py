@@ -319,6 +319,8 @@ class TaskBus:
         # v0.4.0 MediaPacingGuard state (global/per-account stagger + consecutive soft-failure breaker)
         self._last_media_global_ts: float = 0.0
         self._last_media_account_ts: dict[str, float] = {}
+        self._last_flow_media_global_ts: float = 0.0
+        self._last_flow_media_account_ts: dict[str, float] = {}
         self._media_consecutive_soft_fails: int = 0
         self._media_circuit_open_until: float = 0.0
         self._media_circuit_reason: str = ""
@@ -1289,16 +1291,46 @@ class TaskBus:
                     active[k] = copy
             return active
 
-    # --- v0.4.0 MediaPacingGuard (Serial Stagger + Soft-Failure Circuit Breaker) ---
+    # --- v0.4.0 / v0.6.2 MediaPacingGuard (Serial Stagger + Flow Decoupling + Soft-Failure Circuit Breaker) ---
 
-    def get_media_guard_state(self, *, account_id: str = "", global_stagger_sec: float = 12.0, account_interval_sec: float = 25.0) -> dict[str, Any]:
+    FLOW_GLOBAL_STAGGER_SEC: float = 2.0
+    FLOW_ACCOUNT_INTERVAL_SEC: float = 4.0
+    GEMINI_GLOBAL_STAGGER_SEC: float = 12.0
+    GEMINI_ACCOUNT_INTERVAL_SEC: float = 25.0
+
+    @staticmethod
+    def _is_flow_media_engine(engine: str) -> bool:
+        return str(engine or "").strip().lower() == "flow"
+
+    def get_media_guard_state(
+        self,
+        *,
+        account_id: str = "",
+        global_stagger_sec: float | None = None,
+        account_interval_sec: float | None = None,
+        engine: str = "",
+    ) -> dict[str, Any]:
         now = time.time()
+        is_flow = self._is_flow_media_engine(engine)
+        eff_global = (
+            float(global_stagger_sec)
+            if global_stagger_sec is not None
+            else (self.FLOW_GLOBAL_STAGGER_SEC if is_flow else self.GEMINI_GLOBAL_STAGGER_SEC)
+        )
+        eff_account = (
+            float(account_interval_sec)
+            if account_interval_sec is not None
+            else (self.FLOW_ACCOUNT_INTERVAL_SEC if is_flow else self.GEMINI_ACCOUNT_INTERVAL_SEC)
+        )
         with self._lock:
             circuit_rem = max(0.0, self._media_circuit_open_until - now)
-            global_wait = max(0.0, self._last_media_global_ts + max(0.0, float(global_stagger_sec)) - now) if self._last_media_global_ts > 0 else 0.0
-            acc_last = self._last_media_account_ts.get(account_id, 0.0) if account_id else 0.0
-            acc_wait = max(0.0, acc_last + max(0.0, float(account_interval_sec)) - now) if acc_last > 0 else 0.0
+            last_global = self._last_flow_media_global_ts if is_flow else self._last_media_global_ts
+            acc_map = self._last_flow_media_account_ts if is_flow else self._last_media_account_ts
+            global_wait = max(0.0, last_global + max(0.0, eff_global) - now) if last_global > 0 else 0.0
+            acc_last = acc_map.get(account_id, 0.0) if account_id else 0.0
+            acc_wait = max(0.0, acc_last + max(0.0, eff_account) - now) if acc_last > 0 else 0.0
             return {
+                "engine": "flow" if is_flow else "gemini",
                 "circuit_open": circuit_rem > 0,
                 "circuit_remaining_sec": int(round(circuit_rem)),
                 "circuit_reason": self._media_circuit_reason if circuit_rem > 0 else "",
@@ -1308,18 +1340,51 @@ class TaskBus:
                 "account_wait_sec": round(acc_wait, 2),
             }
 
-    def record_media_start(self, account_id: str) -> None:
+    def record_media_start(self, account_id: str, *, engine: str = "") -> None:
         now = time.time()
+        is_flow = self._is_flow_media_engine(engine)
         with self._lock:
-            self._last_media_global_ts = now
-            if account_id:
-                self._last_media_account_ts[account_id] = now
+            if is_flow:
+                self._last_flow_media_global_ts = now
+                if account_id:
+                    self._last_flow_media_account_ts[account_id] = now
+            else:
+                self._last_media_global_ts = now
+                if account_id:
+                    self._last_media_account_ts[account_id] = now
 
-    def record_media_success(self, account_id: str = "") -> None:
+    def record_media_success(self, account_id: str = "", *, engine: str = "") -> None:
+        is_flow = self._is_flow_media_engine(engine)
         with self._lock:
             self._media_consecutive_soft_fails = 0
             if account_id:
-                self._last_media_account_ts[account_id] = time.time()
+                if is_flow:
+                    self._last_flow_media_account_ts[account_id] = time.time()
+                else:
+                    self._last_media_account_ts[account_id] = time.time()
+
+    def record_media_guard_event(
+        self,
+        action: str,
+        *,
+        account_id: str = "",
+        engine: str = "",
+        reason: str = "",
+        threshold: int = 2,
+        breaker_sec: float = 300.0,
+    ) -> dict[str, Any]:
+        act = str(action or "start").strip().lower()
+        if act == "reset":
+            return self.reset_media_guard()
+        if act == "start":
+            self.record_media_start(account_id, engine=engine)
+            return {"ok": True, "engine": "flow" if self._is_flow_media_engine(engine) else "gemini"}
+        if act == "success":
+            self.record_media_success(account_id, engine=engine)
+            return {"ok": True, "engine": "flow" if self._is_flow_media_engine(engine) else "gemini"}
+        if act == "soft_failure":
+            return self.record_media_soft_failure(reason, threshold=threshold, breaker_sec=breaker_sec)
+        return self.get_media_guard_state(account_id=account_id, engine=engine)
 
     def record_media_soft_failure(self, reason: str, *, threshold: int = 2, breaker_sec: float = 300.0) -> dict[str, Any]:
         now = time.time()
@@ -1399,6 +1464,10 @@ class TaskBus:
             report["error_code"] = str(task["error_code"])
         if isinstance(task.get("images"), list) and task.get("images"):
             report["images"] = list(task["images"])[:12]
+            if bool(task.get("degraded_thumbnail")) or any(
+                isinstance(im, dict) and bool(im.get("degraded_thumbnail")) for im in report["images"]
+            ):
+                report["degraded_thumbnail"] = True
         if isinstance(task.get("videos"), list) and task.get("videos"):
             report["videos"] = list(task["videos"])[:12]
         if task.get("tool_requested"):

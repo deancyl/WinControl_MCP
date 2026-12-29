@@ -54,6 +54,9 @@ class _WorkerRuntime:
     image_style: str = ""
     image_no_text: bool = False
     image_prefer_full: bool = True
+    image_count: int = 1
+    image_resolution: str = ""
+    model_override: str = ""
     is_resume_turn: bool = False
     resume_conv_url: str = ""
     resume_exp_cid: str = ""
@@ -171,7 +174,8 @@ def _build_worker_prompt_and_attaches(
         if not _cli().is_safe_output_dir(ctx.image_out_dir, app_dir=_cli().BASE_DIR):
             raise RuntimeError(f"非法的出图保存目录（安全拦截）：{ctx.image_out_dir}；请指定工程内的合法子目录。")
         ctx.image_filename_stem = str(task.get("filename") or "").strip() or ctx.task_id
-        ok_mg, mg_state = gw.media_guard("state", account_id=ctx.acc_id)
+        pacing_engine = "flow" if ctx.image_engine_policy in ("flow_first", "flow_only") else "gemini"
+        ok_mg, mg_state = gw.media_guard("state", account_id=ctx.acc_id, engine=pacing_engine)
         if ok_mg and isinstance(mg_state, dict):
             if mg_state.get("circuit_open"):
                 rem_cb = int(mg_state.get("circuit_remaining_sec", 60) or 60)
@@ -187,14 +191,15 @@ def _build_worker_prompt_and_attaches(
                 return 15
             wait_s = float(mg_state.get("wait_sec", 0) or 0)
             if wait_s > 0.2:
-                stderr_fn(f"media_pacing task={ctx.task_id} waiting={round(wait_s, 1)}s account={ctx.acc_id}")
+                stderr_fn(f"media_pacing task={ctx.task_id} engine={pacing_engine} waiting={round(wait_s, 1)}s account={ctx.acc_id}")
                 time.sleep(wait_s)
-        gw.media_guard("start", account_id=ctx.acc_id)
+        gw.media_guard("start", account_id=ctx.acc_id, engine=pacing_engine)
         ctx.web_prompt = _cli()._build_image_generation_prompt(
             str(task.get("prompt", "") or ""),
             aspect=ctx.image_aspect,
             style=ctx.image_style,
             no_text=ctx.image_no_text,
+            include_aspect_hint=True,
         )
         ctx.all_attaches = validated_attaches
         return None
@@ -656,8 +661,8 @@ def _finalize_image_gen_turn(
     gw: _cli().GatewayClient,
     stderr_fn: Callable[[str], None],
 ) -> int:
-    saved_imgs = list(turn.get("images") or [])
-    if not saved_imgs:
+    raw_imgs = list(turn.get("images") or [])
+    if not raw_imgs:
         gw.report_done({
             "task_id": ctx.task_id,
             "status": "failed",
@@ -668,7 +673,23 @@ def _finalize_image_gen_turn(
             "exit_code": 1,
         })
         return 1
-    gw.media_guard("success", account_id=ctx.acc_id)
+    saved_imgs: list[dict[str, Any]] = []
+    any_degraded = bool(turn.get("degraded_thumbnail", False))
+    top_dl_source = str(turn.get("download_source") or "").strip()
+    for im in raw_imgs:
+        if isinstance(im, dict):
+            im_copy = dict(im)
+            if "download_source" not in im_copy and top_dl_source:
+                im_copy["download_source"] = top_dl_source
+            if "degraded_thumbnail" not in im_copy and turn.get("degraded_thumbnail") is not None:
+                im_copy["degraded_thumbnail"] = bool(turn.get("degraded_thumbnail"))
+            if im_copy.get("degraded_thumbnail"):
+                any_degraded = True
+            saved_imgs.append(im_copy)
+        else:
+            saved_imgs.append(im)
+    used_eng = "flow" if str(turn.get("engine_used") or "").strip().lower() == "flow" else "gemini"
+    gw.media_guard("success", account_id=ctx.acc_id, engine=used_eng)
     manifest_path_str = ""
     if not bool(task.get("no_manifest", False)) and ctx.image_out_dir is not None:
         try:
@@ -692,10 +713,11 @@ def _finalize_image_gen_turn(
         _cli().media_store.MediaReceiptStore(_cli().RUNTIME_DIR).mark_harvested(ctx.task_id, images=saved_imgs)
     except Exception as exc:
         _cli()._stderr_warn("media_mark_harvested", exc)
-    img_paths = [str(im.get("path", "")) for im in saved_imgs if im.get("path")]
-    first_dim = f"{saved_imgs[0].get('width', 0)}x{saved_imgs[0].get('height', 0)}"
-    img_summary = f"已生成 {len(saved_imgs)} 张图片 ({first_dim})，保存至：{', '.join(img_paths)}"
-    gw.report_done({
+    img_paths = [str(im.get("path", "")) for im in saved_imgs if isinstance(im, dict) and im.get("path")]
+    first_dim = f"{saved_imgs[0].get('width', 0)}x{saved_imgs[0].get('height', 0)}" if isinstance(saved_imgs[0], dict) else "0x0"
+    degraded_tag = " [degraded_thumbnail]" if any_degraded else ""
+    img_summary = f"已生成 {len(saved_imgs)} 张图片 ({first_dim}){degraded_tag}，保存至：{', '.join(img_paths)}"
+    done_payload: dict[str, Any] = {
         "task_id": ctx.task_id,
         "status": "completed",
         "summary": img_summary,
@@ -709,7 +731,10 @@ def _finalize_image_gen_turn(
             include_baseline=False,
         ),
         "exit_code": 0,
-    })
+    }
+    if any_degraded:
+        done_payload["degraded_thumbnail"] = True
+    gw.report_done(done_payload)
     stderr_fn(f"completed task={ctx.task_id} mode=image_gen engine={turn.get('engine_used', 'gemini_web')} images={len(saved_imgs)} elapsed={int(time.monotonic() - ctx.exec_started_mono)}s")
     return 0
 
@@ -836,6 +861,42 @@ def _make_flow_callbacks(
     return _on_hb, _on_conv, _on_baseline, _on_submit_state, _record_completed_claims, _clear_pending_receipt
 
 
+def _close_cdp_tab_best_effort(port: int, tab: dict[str, Any] | None) -> bool:
+    """Best-effort close a temporary Chrome tab via CDP Target.closeTarget (with /json/close fallback)."""
+    if not isinstance(tab, dict):
+        return False
+    target_id = str(tab.get("id") or "").strip()
+    ws_url = str(tab.get("webSocketDebuggerUrl") or "").strip()
+    if not target_id:
+        return False
+    if ws_url:
+        cdp = None
+        try:
+            import cdp_protocol
+
+            cdp = cdp_protocol.CdpClient(ws_url, timeout=3.0)
+            cdp.call("Target.closeTarget", {"targetId": target_id}, timeout=3.0)
+            return True
+        except Exception:
+            pass
+        finally:
+            if cdp is not None:
+                try:
+                    cdp.close()
+                except Exception:
+                    pass
+    if port and int(port) > 0:
+        try:
+            import urllib.request
+
+            req = urllib.request.Request(f"http://127.0.0.1:{int(port)}/json/close/{target_id}", method="GET")
+            with urllib.request.urlopen(req, timeout=2.0):
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def _try_flow_image_turn(
     ctx: _WorkerRuntime,
     task: dict[str, Any],
@@ -857,16 +918,17 @@ def _try_flow_image_turn(
         stderr_fn=stderr_fn,
     )
 
+    acquired_tab: dict[str, Any] | None = None
     try:
         dedicated_url = cdp_flow.load_dedicated_flow_project_url(_cli().RUNTIME_DIR, ctx.acc_id)
-        tab = _acquire_isolated_tab(
+        acquired_tab = _acquire_isolated_tab(
             ctx,
             gw,
             lambda req_new: cdp_flow.open_or_reuse_flow_tab(ctx.port, project_url=dedicated_url, force_new_tab=req_new),
             is_resume=False,
             force_new=True,
         )
-        ws_url = str(tab.get("webSocketDebuggerUrl") or "")
+        ws_url = str(acquired_tab.get("webSocketDebuggerUrl") or "") if isinstance(acquired_tab, dict) else ""
         if not ws_url:
             reason = "flow_ui_unavailable"
             if ctx.image_engine_policy == "flow_first":
@@ -882,12 +944,35 @@ def _try_flow_image_turn(
                 "next_action": "retry",
                 "error": "无法打开 Google Flow 标签页（flow_ui_unavailable）",
             }, ""
+        claimed_keys: set[str] = set()
+        if dedicated_url:
+            try:
+                claimed_keys = _cli().media_store.MediaReceiptStore(_cli().RUNTIME_DIR).get_claimed_asset_keys(
+                    conversation_url=dedicated_url,
+                    exclude_task_id=ctx.task_id,
+                )
+            except Exception as exc:
+                _cli()._stderr_warn("flow_claimed_keys", exc)
+        raw_task_prompt = str(task.get("prompt", "") or "").strip()
+        flow_prompt = (
+            _cli()._build_image_generation_prompt(
+                raw_task_prompt,
+                aspect=ctx.image_aspect,
+                style=ctx.image_style,
+                no_text=ctx.image_no_text,
+                include_aspect_hint=False,
+            )
+            if raw_task_prompt
+            else ctx.web_prompt
+        )
         turn = cdp_flow.run_flow_image_turn(
             ws_url=ws_url,
-            prompt=ctx.web_prompt,
+            prompt=flow_prompt,
             attach_files=ctx.all_attaches or None,
+            model=ctx.model_override or "Nano Banana 3",
             aspect=ctx.image_aspect or "16:9",
-            count=1,
+            resolution=ctx.image_resolution or "2k",
+            count=max(1, min(4, int(ctx.image_count or 1))),
             output_dir=ctx.image_out_dir,
             filename_stem=ctx.image_filename_stem,
             cwd=ctx.effective_cwd,
@@ -896,6 +981,8 @@ def _try_flow_image_turn(
             task_id=ctx.task_id,
             dedicated_project_url=dedicated_url,
             create_dedicated=True,
+            allow_foreground=bool(ctx.show_browser),
+            exclude_claimed_keys=claimed_keys,
             on_heartbeat=_on_hb,
             on_conversation_url=_on_conv,
             on_baseline_media=_on_baseline,
@@ -917,6 +1004,18 @@ def _try_flow_image_turn(
             "next_action": "retry",
             "error": f"Google Flow 出图异常：{exc}",
         }, ""
+    finally:
+        if isinstance(acquired_tab, dict) and (acquired_tab.get("id") or acquired_tab.get("webSocketDebuggerUrl")):
+            try:
+                _close_cdp_tab_best_effort(ctx.port, acquired_tab)
+            except Exception:
+                pass
+            rel_tab_fn = getattr(gw, "release_tab_lease", None)
+            if callable(rel_tab_fn):
+                try:
+                    rel_tab_fn(ctx.task_id)
+                except Exception:
+                    pass
 
     turn.setdefault("engine_used", "flow")
     ctx.last_engine_used = str(turn.get("engine_used") or "flow")
@@ -1436,6 +1535,9 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         image_style=str(task.get("style", "") or "").strip(),
         image_no_text=bool(task.get("no_text", False)),
         image_prefer_full=bool(dcfg.get("image_prefer_full_size", True)),
+        image_count=max(1, min(4, int(getattr(args, "count", 1) or 1))),
+        image_resolution=str(getattr(args, "resolution", "") or "").strip().lower(),
+        model_override=str(getattr(args, "model", "") or "").strip(),
         is_resume_turn=bool(resume_conv_url and resume_exp_cid),
         resume_conv_url=resume_conv_url,
         resume_exp_cid=resume_exp_cid,

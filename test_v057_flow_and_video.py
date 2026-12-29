@@ -665,7 +665,9 @@ class TestFlowRootCauseFixesV057(unittest.TestCase):
 
         with mock.patch.object(cdp_flow, "dismiss_flow_overlays", return_value=False), \
              mock.patch.object(cdp_flow, "_probe_flow_start_button", side_effect=_fake_probe):
-            ok_c, err = cdp_flow._click_flow_start_generation(fake, direct_center_click=True, sleep_fn=lambda _: None)
+            ok_c, err = cdp_flow._click_flow_start_generation(
+                fake, direct_center_click=True, allow_foreground=True, sleep_fn=lambda _: None
+            )
 
         self.assertTrue(ok_c, err)
         self.assertTrue(probe_calls and probe_calls[0])
@@ -692,7 +694,7 @@ class TestFlowRootCauseFixesV057(unittest.TestCase):
         seen_baseline: list[list[str]] = []
         click_modes: list[bool] = []
 
-        def _fake_click(_cdp, *, direct_center_click: bool = False, sleep_fn=None):
+        def _fake_click(_cdp, *, direct_center_click: bool = False, sleep_fn=None, **_kw):
             click_modes.append(bool(direct_center_click))
             return True, ""
 

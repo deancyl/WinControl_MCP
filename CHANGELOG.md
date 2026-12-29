@@ -4,6 +4,36 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.2] - 2026-12-30
+
+### 全仓 Chrome 后台静默根治（消除概率性弹窗抢焦点） (`cdp_protocol.py`, `cdp_flow.py`, `cdp_media.py`, `gemini_skills.py`, `test_v062_silent_chrome.py`)
+- **白话**：彻底解决此前后台调用 Chrome 仍有概率突然弹出窗口抢焦点的问题（根因是新建标签页走 `/json/new`、Flow 强行恢复最小化窗口、冷启动缺少后台启动标志以及视频模式无条件置顶）。默认全程静默在后台运行，仅在显式传 `--show-browser` 或开启控制台显示选项时才弹出。
+- **技术细节**：
+  - `cdp_protocol.py`：新增 `create_tab_in_background(port, url, *, background=True, ...)`，优先通过浏览器级 WS 发 `Target.createTarget({"url": ..., "background": True})` 并按 `targetId` 取回目标（WS 不可用时再 WARN 回退 `/json/new`）；将 `open_or_reuse_gemini_tab`、`open_or_attach_conversation_tab`、`launch_account_chrome`、`cdp_flow.open_or_reuse_flow_tab`、`cdp_media._probe_shadow_tab_for_images` 与 `gemini_skills._open_skills_tab` 统一切换；
+  - `cdp_protocol.py`：`launch_account_chrome(visible=False)` 在 Windows 下补齐 `STARTUPINFO`（`dwFlags |= STARTF_USESHOWWINDOW`, `wShowWindow = 7` 即 `SW_SHOWMINNOACTIVE`），避免冷启动闪窗或抢焦点；
+  - `cdp_flow.py`：`_ensure_flow_window_visible(cdp, allow_foreground=False)` 在 `allow_foreground=False` 时不再调用 `Browser.setWindowBounds({"windowState": "normal"})` 或 `Page.bringToFront`，避免把最小化 Chrome 弹回桌面；
+  - `cdp_media.py`：`run_gemini_video_turn` 新增 `allow_foreground: bool = False` 门控 `Page.bringToFront`（默认不置顶）。
+
+### Google Flow 生图稳定性、原图护栏与批量提速优化 (`cdp_flow.py`, `cdp_protocol.py`, `worker_executor.py`, `delegate_cli.py`, `task_bus.py`, `server_internal_api.py`, `test_v062_flow_opt.py`, `test_v062_flow_cli.py`)
+- **白话**：针对批量封面/分镜出图场景实测暴露的 4 类痛点逐一根治——加载遮罩淡出期不再误杀失败、页面繁忙时点击超时放宽并允许未提交态自动重试、原图下载失败先滚动悬停重试且绝不把 `512×512` 缩略图静默伪装成 2K 原图、解除 Flow 被 Gemini 5 小时限流冷却拖慢的瓶颈并自动清理临时标签页。
+- **技术细节**：
+  - `cdp_flow.py`：`_click_flow_start_generation` 对 `FLOW-LOADING-PAGE` / `loading-page` / `fade-out` / `spinner` / `backdrop` 等瞬态层轮询等待消失（上限 `10.0s`，步长 `0.4s`）后再探测点击；
+  - `cdp_protocol.py` & `cdp_flow.py`：`trusted_click` 默认 `event_timeout` 提至 `6.0s`（保留 `mouse_move` `2.5s` 与 `move_deadline`）；0 积分图片在 `NotSent` 阶段遇超时退避 `1.5s` 自动重试 1 次（付费视频保持零重试）；
+  - `cdp_flow.py`：`_download_flow_media_bytes` 首轮失败先 `scrollIntoView({block:"center"}) + hover` 重试 1 次卡片下载；若最终仍回退 `flow_page_fetch` 且宽或高 `< 1024px`，显式标注 `degraded_thumbnail: true`、`download_source: "flow_page_fetch"` 与 WARN，并经 `worker_executor._finalize_image_gen_turn` 与 `TaskBus.build_compact_report` 端到端透传；
+  - `task_bus.py` & `server_internal_api.py`：将 Flow 冷却与 Gemini 解耦（`/_internal/delegate/media_guard` 支持可选 `engine`，Flow 默认单账号 `4.0s` / 全局 `2.0s`，Gemini 维持 `25.0s` / `12.0s`）；
+  - `cdp_flow.py`：`run_flow_image_turn` 0 积分图片跳过余额弹窗、参考图上传改为轮询附件 chip（上限 `4.0s`）、支持 `count > 1` 等齐批量下载与 `exclude_claimed_keys` 并发防串图；`harvest_flow_media` 新增 `max_items` 支持批量拾取；
+  - `worker_executor.py`：任务结束 `finally` 中释放 `tab_lease` 前 best-effort 关闭本次新建的临时 Flow Tab（`Target.closeTarget`），防止批量出图 Tab 堆积；走 Flow 原生比例控件时不再向 Prompt 注入冗余中文比例后缀；
+  - `delegate_cli.py`：`image` 与 `_worker` 补齐 `--count`（1~4）、`--resolution`（`1k`/`2k`）、`--show-browser`，修复 `--detach` 下丢失 `--engine` / `--model` 的问题。
+
+### Skill 同步升级至 `0.6.2` (`host_skills_installer.py`)
+- `SKILL_VERSION` 升至 `"0.6.2"`，统一双引擎说明口径，补全 `wincontrol image` 真实参数清单、stdout JSON 字段（`images[0].path`、`width`、`height`、`download_source`、`degraded_thumbnail`）及无人值守批量脚本注意事项。
+
+### 回归测试验收
+- 新增 `test_v062_flow_opt.py`、`test_v062_flow_cli.py`、`test_v062_silent_chrome.py`；
+- 联合既有回归套件 `py_compile` + `unittest test_v062_flow_opt test_v062_flow_cli test_v062_silent_chrome test_v057_flow_and_video test_v040_image_mode test_v061_multitask test_v061_canvas test_v060_long_prompt_txt test_v0311_temp_pass_and_guards` **`118/118 OK`**。
+
+---
+
 ## [v0.6.1] - 2026-12-29
 
 ### 多任务并发隔离（默认上限 3 条，互不打架） (`task_bus.py`, `server_internal_api.py`, `worker_executor.py`, `delegate_cli.py`, `test_v061_multitask.py`)

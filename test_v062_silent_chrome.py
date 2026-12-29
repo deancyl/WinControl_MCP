@@ -1,0 +1,299 @@
+"""Tests for v0.6.2 silent Chrome root-cause fixes (zero popup / focus stealing)."""
+
+from __future__ import annotations
+
+import io
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import cdp_driver
+import cdp_flow
+import cdp_media
+import cdp_protocol
+import gemini_skills
+
+
+class _FakeBrowserCdp:
+    def __init__(self, ws_url: str, timeout: float = 8.0, *, target_id: str = "T_BG_1", fail: Exception | None = None) -> None:
+        self.ws_url = ws_url
+        self.timeout = timeout
+        self.target_id = target_id
+        self.fail = fail
+        self.sent: list[tuple[str, dict | None]] = []
+        self.closed = False
+
+    def send(self, method: str, params=None, timeout: float = 8.0):
+        self.sent.append((method, params))
+        if self.fail is not None:
+            raise self.fail
+        if method == "Target.createTarget":
+            return {"targetId": self.target_id}
+        return {}
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeWinCdp:
+    def __init__(self, win_state: str = "minimized", vp_w: int = 100, vp_h: int = 100) -> None:
+        self.win_state = win_state
+        self.vp_w = vp_w
+        self.vp_h = vp_h
+        self.calls: list[tuple[str, dict | None]] = []
+
+    def send(self, method: str, params=None, timeout: float = 4.0):
+        self.calls.append((method, params))
+        if method == "Browser.getWindowForTarget":
+            return {"windowId": 42, "bounds": {"windowState": self.win_state}}
+        return {}
+
+    def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 4.0):
+        return {"vis": "hidden", "w": self.vp_w, "h": self.vp_h}
+
+
+class TestSilentChromeFixes(unittest.TestCase):
+    def test_create_tab_in_background_uses_target_create_target(self) -> None:
+        instances: list[_FakeBrowserCdp] = []
+        put_called: list[str] = []
+
+        def _fake_get(url: str, timeout: float = 4.0):
+            if url.endswith("/json/version"):
+                return {"webSocketDebuggerUrl": "ws://127.0.0.1:9223/devtools/browser/B1"}
+            if url.endswith("/json/list"):
+                return [
+                    {"id": "T_OTHER", "type": "page", "url": "https://gemini.google.com/app", "webSocketDebuggerUrl": "ws://other"},
+                    {"id": "T_BG_1", "type": "page", "url": "https://flow.google.com/", "webSocketDebuggerUrl": "ws://bg1"},
+                ]
+            return []
+
+        def _fake_cls(ws_url: str, timeout: float = 8.0):
+            inst = _FakeBrowserCdp(ws_url, timeout=timeout, target_id="T_BG_1")
+            instances.append(inst)
+            return inst
+
+        tab = cdp_protocol.create_tab_in_background(
+            9223,
+            "https://flow.google.com/",
+            background=True,
+            _http_get_json_fn=_fake_get,
+            _http_put_json_fn=lambda url, timeout=6.0: (put_called.append(url) or {}),
+            _cdp_cls=_fake_cls,
+        )
+        self.assertIsNotNone(tab)
+        self.assertEqual(tab["webSocketDebuggerUrl"], "ws://bg1")
+        self.assertEqual(put_called, [], "Must NOT call /json/new when browser WS Target.createTarget succeeds")
+        self.assertEqual(len(instances), 1)
+        self.assertTrue(instances[0].closed)
+        self.assertEqual(
+            instances[0].sent,
+            [("Target.createTarget", {"url": "https://flow.google.com/", "background": True})],
+        )
+
+    def test_create_tab_in_background_falls_back_to_json_new_with_warn(self) -> None:
+        put_called: list[str] = []
+        stderr_buf = io.StringIO()
+
+        def _fake_get(url: str, timeout: float = 4.0):
+            if url.endswith("/json/version"):
+                return {"webSocketDebuggerUrl": "ws://127.0.0.1:9223/devtools/browser/B1"}
+            return []
+
+        with mock.patch("sys.stderr", stderr_buf):
+            tab = cdp_protocol.create_tab_in_background(
+                9223,
+                "https://gemini.google.com/app",
+                background=True,
+                _http_get_json_fn=_fake_get,
+                _http_put_json_fn=lambda url, timeout=6.0: (
+                    put_called.append(url) or {"id": "FB1", "webSocketDebuggerUrl": "ws://fb1"}
+                ),
+                _cdp_cls=lambda ws, timeout=8.0: _FakeBrowserCdp(ws, timeout=timeout, fail=RuntimeError("ws down")),
+            )
+        self.assertEqual(tab["webSocketDebuggerUrl"], "ws://fb1")
+        self.assertEqual(len(put_called), 1)
+        self.assertIn("/json/new?", put_called[0])
+        self.assertIn("WARN", stderr_buf.getvalue())
+
+    def test_launch_account_chrome_sets_sw_showminnoactive_when_hidden(self) -> None:
+        captured: dict = {}
+
+        class _FakeProc:
+            def poll(self):
+                return None
+
+        def _fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return _FakeProc()
+
+        check_calls = {"n": 0}
+
+        def _fake_check(port, timeout=1.0):
+            check_calls["n"] += 1
+            return (check_calls["n"] >= 2, {})
+
+        with tempfile.TemporaryDirectory() as td:
+            acc = {"id": "t_acc", "cdp_port": 9299, "user_data_dir": str(Path(td) / "prof")}
+            with mock.patch.object(cdp_protocol.subprocess, "Popen", side_effect=_fake_popen):
+                ok, msg = cdp_protocol.launch_account_chrome(
+                    acc,
+                    visible=False,
+                    _find_chrome_fn=lambda _: "C:/fake/chrome.exe",
+                    _is_cdp_reachable_fn=_fake_check,
+                )
+        self.assertTrue(ok, msg)
+        self.assertIn("--start-minimized", captured["cmd"])
+        if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
+            si = captured["kwargs"].get("startupinfo")
+            self.assertIsNotNone(si, "Windows hidden launch must pass STARTUPINFO")
+            self.assertTrue(si.dwFlags & getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001))
+            self.assertEqual(si.wShowWindow, 7)
+
+    def test_launch_account_chrome_existing_open_url_uses_background_helper(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            acc = {"id": "t_acc2", "cdp_port": 9298, "user_data_dir": str(Path(td) / "prof")}
+            with mock.patch.object(cdp_protocol, "create_tab_in_background", return_value={"id": "T1"}) as m_bg:
+                ok, _ = cdp_protocol.launch_account_chrome(
+                    acc,
+                    open_url="https://flow.google.com/",
+                    visible=False,
+                    _find_chrome_fn=lambda _: "C:/fake/chrome.exe",
+                    _is_cdp_reachable_fn=lambda port, timeout=1.0: (True, {}),
+                )
+        self.assertTrue(ok)
+        m_bg.assert_called_once()
+        self.assertTrue(m_bg.call_args.kwargs.get("background"))
+
+    def test_open_or_reuse_flow_tab_passes_background_flag(self) -> None:
+        with mock.patch.object(
+            cdp_protocol,
+            "create_tab_in_background",
+            return_value={"type": "page", "url": "https://flow.google.com/", "webSocketDebuggerUrl": "ws://flow-bg"},
+        ) as m_bg:
+            tab = cdp_flow.open_or_reuse_flow_tab(
+                9223,
+                force_new_tab=True,
+                allow_foreground=False,
+            )
+            self.assertEqual(tab["webSocketDebuggerUrl"], "ws://flow-bg")
+            self.assertTrue(m_bg.call_args.kwargs.get("background"))
+
+            cdp_flow.open_or_reuse_flow_tab(
+                9223,
+                force_new_tab=True,
+                allow_foreground=True,
+            )
+            self.assertFalse(m_bg.call_args.kwargs.get("background"))
+
+    def test_ensure_flow_window_visible_never_pops_minimized_when_silent(self) -> None:
+        # Minimized + tiny viewport + allow_foreground=False -> zero setWindowBounds & zero bringToFront
+        c_min = _FakeWinCdp(win_state="minimized", vp_w=100, vp_h=100)
+        cdp_flow._ensure_flow_window_visible(c_min, allow_foreground=False, sleep_fn=lambda _: None)
+        methods = [m for m, _ in c_min.calls]
+        self.assertNotIn("Browser.setWindowBounds", methods)
+        self.assertNotIn("Page.bringToFront", methods)
+
+        # allow_foreground=True -> restores normal & brings to front
+        c_fg = _FakeWinCdp(win_state="minimized", vp_w=100, vp_h=100)
+        cdp_flow._ensure_flow_window_visible(c_fg, allow_foreground=True, sleep_fn=lambda _: None)
+        fg_methods = [m for m, _ in c_fg.calls]
+        self.assertIn("Browser.setWindowBounds", fg_methods)
+        self.assertIn("Page.bringToFront", fg_methods)
+
+    def test_gemini_video_turn_gates_bring_to_front(self) -> None:
+        class _StopAfterInit(RuntimeError):
+            pass
+
+        class _VidCdp:
+            def __init__(self) -> None:
+                self.methods: list[str] = []
+
+            def send(self, method: str, params=None, timeout: float = 5.0):
+                self.methods.append(method)
+                return {}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                raise _StopAfterInit("done checking bringToFront gate")
+
+            def close(self) -> None:
+                pass
+
+        c_silent = _VidCdp()
+        with self.assertRaises(_StopAfterInit):
+            cdp_media.run_gemini_video_turn(
+                ws_url="ws://vid",
+                prompt="test",
+                allow_foreground=False,
+                cdp_factory=lambda _: c_silent,
+                sleep_fn=lambda _: None,
+            )
+        self.assertNotIn("Page.bringToFront", c_silent.methods)
+
+        c_fg = _VidCdp()
+        with self.assertRaises(_StopAfterInit):
+            cdp_media.run_gemini_video_turn(
+                ws_url="ws://vid",
+                prompt="test",
+                allow_foreground=True,
+                cdp_factory=lambda _: c_fg,
+                sleep_fn=lambda _: None,
+            )
+        self.assertIn("Page.bringToFront", c_fg.methods)
+
+    def test_shadow_probe_and_skills_use_create_tab_in_background(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(cdp_protocol, "create_tab_in_background", return_value=None) as m_bg:
+                res = cdp_media._probe_shadow_tab_for_images(
+                    cdp_port=9223,
+                    conversation_url="https://gemini.google.com/app/abcdef123456",
+                    selectors={},
+                    output_dir=Path(td),
+                    filename_stem="test_shot",
+                    build_probe_js_fn=lambda _: "({})",
+                )
+                self.assertIsNone(res)
+                m_bg.assert_called_once()
+                self.assertTrue(m_bg.call_args.kwargs.get("background"))
+
+        class _SkillCdp:
+            def __init__(self, ws_url: str, timeout: float = 25.0) -> None:
+                pass
+
+            def send(self, method: str, params=None, timeout: float = 5.0):
+                return {}
+
+            def eval_js(self, expr: str, timeout: float = 5.0):
+                return {
+                    "href": "https://gemini.google.com/u/0/customize/skills",
+                    "ready": "complete",
+                    "hasPage": True,
+                    "hasCard": True,
+                    "hasCreate": True,
+                }
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(cdp_driver, "launch_account_chrome", return_value=(True, "ok")), \
+             mock.patch.object(cdp_driver, "_http_get_json", return_value=[]), \
+             mock.patch.object(
+                 cdp_driver.cdp_protocol,
+                 "create_tab_in_background",
+                 return_value={"id": "SK1", "webSocketDebuggerUrl": "ws://sk1"},
+             ) as m_sk_bg, \
+             mock.patch.object(cdp_driver, "CdpClient", _SkillCdp):
+            _cdp, tid, created = gemini_skills._open_skills_tab(
+                {"id": "a1", "cdp_port": 9223}, visible=False
+            )
+        self.assertEqual(tid, "SK1")
+        self.assertTrue(created)
+        m_sk_bg.assert_called_once()
+        self.assertTrue(m_sk_bg.call_args.kwargs.get("background"))
+
+
+if __name__ == "__main__":
+    unittest.main()

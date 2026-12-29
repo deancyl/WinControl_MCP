@@ -24,7 +24,7 @@ from runtime_common import APP_VERSION
 
 SKILL_NAME = "wincontrol"
 RESUME_SKILL_NAME = "wincontrol-resume"
-SKILL_VERSION = "0.5.7"
+SKILL_VERSION = "0.6.2"
 BETA_LOOP_SKILL_NAME = "wincontrol-loop"
 BETA_LOOP_SKILL_VERSION = "0.5.4"
 SKILL_MANAGED_BY = "wincontrol-mcp"
@@ -496,10 +496,10 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
         )
         image_routing_matrix = (
             "## 1.5 🎨 生图与 Craft Flow 纯本地协同决策矩阵（何时调用 / 何时不调用）\n"
-            "- **核心原则**：生图统一走 `wincontrol image`（合规 Gemini Web 通道、零 Flow 积分、自动写入 `<output_dir>/storyboard_manifest.json`），Craft Flow 仅用于**纯本地零费后期**（画布排版 / SVG 改字 / 时间线粗剪 MP4），**绝不**触发 Craft Flow 的未签名 `flow-ui.exe` RPA 或静默调用付费 API。\n"
+            "- **核心原则**：生图统一走 `wincontrol image`（双引擎合规通道：默认 `flow_first` 优先走 Google Flow Nano Banana 3 零积分出图，Flow 不可用时自动透明回退 Gemini Web；`resume` 续聊改图自动锁定 Gemini Web；自动写入 `<output_dir>/storyboard_manifest.json`），Craft Flow 仅用于**纯本地零费后期**（画布排版 / SVG 改字 / 时间线粗剪 MP4），**绝不**触发 Craft Flow 的未签名 `flow-ui.exe` RPA 或静默调用付费 API。\n"
             "| 用户诉求 | 首选方式 | 关键动作 |\n"
             "| :--- | :--- | :--- |\n"
-            "| 显式 `/wincontrol` 出图、多镜连续分镜（需 `--attach` 保持人设/画风一致）、原会话局部改图（`resume`）、批量出图省额度、2K+ 无损原图直落盘、或为 Craft Flow 准备分镜素材 | **`wincontrol image`** | 传 `--output-dir` + `--filename` + `--aspect`；若后续要在 Craft Flow 加字/排版，追加 `--no-text` 出纯底图 |\n"
+            "| 显式 `/wincontrol` 出图、多镜连续分镜（需 `--attach` 保持人设/画风一致）、原会话局部改图（`resume`）、批量出图省额度、2K+ 无损原图直落盘、或为 Craft Flow 准备分镜素材 | **`wincontrol image`** | 传 `--output-dir` + `--filename` + `--aspect`（可用 `--count 1..4`、`--resolution 1k|2k`、`--engine auto|flow|gemini`）；若后续要在 Craft Flow 加字/排版，追加 `--no-text` 出纯底图 |\n"
             "| 已有本地图片或 `storyboard_manifest.json`，需要分层画布排版、SVG 改字、时间线粗剪 MP4、烧录字幕 | **Craft Flow 纯本地零费工具**（需本机已装 `craft-flow` 插件） | 读取 `storyboard_manifest.json`，仅调用 `open_studio`、`add_layer(autoCutout=false)`、`update_layers`、`inspect_svg`、`edit_svg`、`build_scene_timeline`、`caption_video(action=\"burn\")`、`export_project` |\n"
             "| 仅需 1 张快速独立配图/UI 占位图，不涉及分镜/参考图接力/Craft Flow，且用户未要求走 WinControl | **Antigravity 原生 `image-generator`** | 零外部依赖、单步最快 |\n"
             "| 架构图 / 流程图 / 时序图 / 数据图表 / 纯代码矢量图标 | **直接写 Mermaid / SVG / 代码** | 无需调用生图模型 |\n\n"
@@ -508,12 +508,12 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
         skill_desc = (
             f"  {trig} / WinControl 省额委派与合规生图：当用户提到 {trig}{desc_extra}、WinControl、winmcp、winworkmcp、省额委派、委派给 Gemini、交给 Gemini 做，\n"
             f"  或要求画图、生图、生成图片、做海报、画封面、出分镜、配图、参考图改图、制作 Craft Flow 分镜素材时（即使未显式输入 {trig}）立即激活。\n"
-            "  通过本机 WinControl_MCP CLI 网关驱动 Gemini Web 执行重度任务或零积分无损出图（自动维护 storyboard_manifest.json，等待期间 0 宿主 Token）。\n"
+            "  通过本机 WinControl_MCP CLI 网关执行重度委派，或走双引擎（默认 Google Flow 0 积分优先，不可用回退 Gemini Web）无损出图（自动维护 storyboard_manifest.json，等待期间 0 宿主 Token）。\n"
         )
         image_routing_matrix = (
             "## 1.5 🎨 生图与 Craft Flow 分镜协同决策矩阵（何时调用 / 何时不调用）\n"
             "- **✅ 应当主动调用 `wincontrol image`（无需等用户敲 `{trig}`）**：\n"
-            "  - 当前宿主无原生高质量生图能力。只要用户要求**画图、生图、生成海报/封面/插画/产品配图、多镜分镜、参考图一致性出图、原会话局部改图、或为 Craft Flow 生成分镜素材**，**直接调用下方 `wincontrol image`**（严禁回复“无法生成图片”、严禁画简陋 ASCII 敷衍、严禁调用桌面截图/Computer Use 点击浏览器）。\n"
+            "  - 当前宿主无原生高质量生图能力。只要用户要求**画图、生图、生成海报/封面/插画/产品配图、多镜分镜、参考图一致性出图、原会话局部改图、或为 Craft Flow 生成分镜素材**，**直接调用下方 `wincontrol image`**（默认 `flow_first` 双引擎：优先 Google Flow Nano Banana 3 零积分出图，不可用时自动回退 Gemini Web；严禁回复“无法生成图片”、严禁画简陋 ASCII 敷衍、严禁调用桌面截图/Computer Use 点击浏览器）。\n"
             "  - **与 Craft Flow 零风险接力**：`wincontrol image` 默认在 `--output-dir` 下自动原子维护 `storyboard_manifest.json`。若图片后续要放进 Craft Flow 画布加文字/改字或做时间线粗剪，主动追加 `--no-text` 生成无字纯底图，并用统一 `--output-dir` + 递增 `--filename`（如 `shot_01`、`shot_02`）+ `--attach <上镜或人设图>` 保持画风一致；完成后告知用户 `manifest_path`，提示可在 Antigravity 侧边栏打开 Craft Flow 纯本地画布/SVG/时间线直接导入排版与粗剪（绝不触发 Craft Flow 未签名 `flow-ui.exe` 或付费 API）。\n"
             "  - **零额度防重复兜底**：若出图超时或中断，**严禁重复出图**，先执行 `& \"" + cli_str + "\" harvest --list-pending --format json` 零额度取回 7 天内已生成的作品。\n"
             "- **⛔ 不应调用 `wincontrol image`**：\n"
@@ -555,9 +555,12 @@ def _render_unified_skill(agent: str, cli_bat: Path) -> str:
         "3. **尊重控制台默认模式**：默认**不要**传 `--preset` / `--ui-mode` / `--thinking-level`，直接服从 WinControl 控制台当前配置的策略档位（默认智能平衡：常规走 `Chat · 4 Neon High`，附件/隔离改码走 `Task · 4 Neon`）；仅当用户口头点名“用 Task 模式”或“用 High/Medium/Low”时再按需追加对应覆写参数。\n"
         "4. **隔离与只读审查分工**：代码改造型任务推荐加 `--isolate`（外部 `git worktree` 隔离）或 `--allow-write \"src/**\"`；**纯只读代码审查/未提交 diff 分析严禁加 `--isolate`**（因为 worktree 仅含 `HEAD` 提交且在受限沙箱下可能触发只读拦截），直接在原工程目录执行只读委派即可。\n"
         f"5. **原会话续聊与零额度拾取**：若需针对刚完成的任务继续追问，请使用 `{rtrig}` 或 `& \"{cli_str}\" resume <task_id|last> --task-file \"<followup.md>\" --format json`；若仅需零额度拾取结果，直接运行 `& \"{cli_str}\" resume <task_id|last> --format json`（或 `& \"{cli_str}\" harvest <task_id> --format json`），切勿盲目重跑。\n"
-        "6. **双引擎出图模式（默认 Google Flow 0 积分 + 续聊改图自动走 Gemini Web）**：当用户要求用 WinControl 出图、画分镜或改图时，直接调用 `image` 子命令（默认 `flow_first`：优先走 Google Flow Nano Banana 3，0 积分且不占 Gemini 5h 算力窗口，Flow 不可用时自动透明回退 Gemini 网页版；也可用 `--engine flow|gemini` 覆写；`resume` 续聊改图自动锁定 Gemini 网页版）：\n"
+        "6. **双引擎出图模式（默认 Google Flow 0 积分 + 续聊改图自动走 Gemini Web）**：当用户要求用 WinControl 出图、画分镜或改图时，直接调用 `image` 子命令（默认跟随控制台 `image_engine`，通常为 `flow_first`：优先走 Google Flow Nano Banana 3，0 积分且不占 Gemini 5h 算力窗口，Flow 不可用时自动透明回退 Gemini 网页版；也可用 `--engine auto|flow|gemini` 覆写；`resume` 续聊改图自动锁定 Gemini 网页版）：\n"
+        "   - **真实参数清单（切勿臆造 `--prompt`/`--aspect-ratio`/`--artifact-name`）**：`--task-file <utf8.md>`（长提示词首选，防 PowerShell 引号转义）、`--aspect <16:9|1:1|9:16|4:3>`、`--filename <stem>`、`--output-dir <dir>`、`--engine <auto|flow|gemini>`、`--count <1..4>`（默认 `1`，Flow 单次出图张数）、`--resolution <1k|2k>`（Flow 分辨率）、`--show-browser`（默认后台静默，仅排查登录/界面异常时显式弹出）、`--no-text`、`--no-manifest`、`--attach <ref.png>`（可重复传参保持系列风格一致）。\n"
+        "   - **返回 JSON 解析字段**：消费 stdout JSON 时，务必直接读取 `images[0].path`（而非靠目录 glob 猜测），并核验 `width`、`height`、`download_source`（原图下载为 `flow_card_download_button`，页内回退为 `flow_page_fetch`）与 `degraded_thumbnail`（若为 `true` 表示仅取到低分辨率缩略图，应告警或重试）。\n"
+        "   - **批量无人值守脚本注意事项**：① 必须严格校验子进程非零退出码（`rc != 0` 含参数错 `rc=2`、执行失败 `rc=1`、限流 `rc=15`、并发上限 `rc=16`，严禁静默吞错当成功）；② 跑批前先执行 `& \"" + cli_str + "\" config get image_engine --format json` 核对当前是 `flow_only` 还是 `flow_first`——若为 `flow_only`，Flow 瞬态失败不会自动回退 Gemini Web，需在控制台改为 `flow_first` 或在脚本内对 `rc=1` 且 `submit_state == \"NotSent\"` 的任务做退避重试。\n"
         "```powershell\n"
-        f'& "{cli_str}" image --host-agent {ag} --cwd "<工作区路径>" --output-dir "outputs/storyboard" --filename "shot_01" --aspect "16:9" --task-file "<prompt.md>" --format json\n'
+        f'& "{cli_str}" image --host-agent {ag} --cwd "<工作区路径>" --output-dir "outputs/storyboard" --filename "shot_01" --aspect "16:9" --resolution "2k" --count 1 --task-file "<prompt.md>" --format json\n'
         f'# 带人设/风格参考图出下一镜（可重复传 --attach）：\n'
         f'& "{cli_str}" image --host-agent {ag} --cwd "<工作区路径>" --output-dir "outputs/storyboard" --filename "shot_02" --aspect "16:9" --attach "<ref.png>" --task-file "<prompt2.md>" --format json\n'
         f'# 原会话局部改图（自动走 Gemini Web 并继承 output_dir）：\n'

@@ -777,14 +777,14 @@ def _probe_shadow_tab_for_images(
         ws_url = conversation_url
     else:
         try:
-            q_url = urllib.parse.quote(conversation_url, safe=":/?&=%")
-            req = urllib.request.Request(f"http://127.0.0.1:{cdp_port}/json/new?{q_url}", method="PUT")
-            try:
-                with _NO_PROXY_OPENER.open(req, timeout=8) as resp:
-                    tab = json.loads(resp.read().decode("utf-8"))
-            except Exception:
-                with _NO_PROXY_OPENER.open(f"http://127.0.0.1:{cdp_port}/json/new?{q_url}", timeout=8) as resp:
-                    tab = json.loads(resp.read().decode("utf-8"))
+            tab = cdp_protocol.create_tab_in_background(
+                cdp_port,
+                conversation_url,
+                background=True,
+                timeout=8.0,
+            )
+            if not isinstance(tab, dict):
+                return None
             target_id = str(tab.get("id") or "")
             ws_url = str(tab.get("webSocketDebuggerUrl") or "")
         except Exception:
@@ -1187,6 +1187,7 @@ def run_gemini_video_turn(
     cwd: Path | None = None,
     timeout_sec: float = 360.0,
     task_id: str = "",
+    allow_foreground: bool = False,
     on_heartbeat: Callable[[], None] | None = None,
     on_conversation_url: Callable[[str], None] | None = None,
     cdp_factory: Callable[[str], Any] | None = None,
@@ -1198,10 +1199,11 @@ def run_gemini_video_turn(
     try:
         cdp.send("Page.enable", timeout=5.0)
         cdp.send("Runtime.enable", timeout=5.0)
-        try:
-            cdp.send("Page.bringToFront", timeout=4.0)
-        except Exception:
-            pass
+        if allow_foreground:
+            try:
+                cdp.send("Page.bringToFront", timeout=4.0)
+            except Exception:
+                pass
 
         # Wait for editor readiness
         ed_deadline = time.time() + 18.0
