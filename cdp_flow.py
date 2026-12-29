@@ -245,6 +245,67 @@ def open_or_reuse_flow_tab(
     return created
 
 
+def _enable_silent_background_focus(cdp: Any) -> None:
+    """Emulate focus on a silent background tab without popping/restoring the OS window."""
+    try:
+        cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=3.0)
+    except Exception:
+        pass
+
+
+def _try_clear_stuck_fadeout_overlay(
+    cdp: Any,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Unblock a `FLOW-LOADING-PAGE.loading-page-fade-out` overlay stuck by background throttling.
+
+    In silent/hidden Chrome windows, Flow's Angular loading page can finish loading and apply
+    `loading-page-fade-out`, yet stay stuck at `opacity: 1; pointer-events: auto` with zero
+    active animations because the hidden tab never ticks compositor frames. This ONLY touches
+    `FLOW-LOADING-PAGE.loading-page-fade-out` (never consent/auth/error modals).
+    """
+    try:
+        dispatched = cdp.eval_js(
+            """(() => {
+              const el = document.querySelector("flow-loading-page.loading-page-fade-out");
+              if (!el) return false;
+              const anims = el.getAnimations ? el.getAnimations() : [];
+              const hasRunning = anims.some(a => a && a.playState === "running");
+              if (hasRunning && document.visibilityState === "visible") return false;
+              const cs = getComputedStyle(el);
+              if (cs.pointerEvents === "none") return false;
+              try {
+                const animName = (anims[0] && anims[0].animationName) || (cs.animationName && cs.animationName !== "none" ? cs.animationName.split(",")[0].trim() : "fade-out");
+                el.dispatchEvent(new AnimationEvent("animationend", {animationName: animName, bubbles: true}));
+              } catch (e) {}
+              return true;
+            })()""",
+            await_promise=False,
+            timeout=4.0,
+        )
+        if not dispatched:
+            return False
+        sleep_fn(0.25)
+        # If Angular didn't remove it in hidden state, neutralize hit-testing on the finished fade-out shell.
+        cleared = cdp.eval_js(
+            """(() => {
+              const el = document.querySelector("flow-loading-page.loading-page-fade-out");
+              if (!el) return true;
+              const cs = getComputedStyle(el);
+              if (cs.pointerEvents === "none") return true;
+              el.style.pointerEvents = "none";
+              el.style.opacity = "0";
+              return true;
+            })()""",
+            await_promise=False,
+            timeout=4.0,
+        )
+        return bool(cleared)
+    except Exception:
+        return False
+
+
 def dismiss_flow_overlays(cdp: Any, *, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
     """Dismiss first-run walkthrough ('Skip') and bottom `.glue-cookie-notification-bar` overlays on flow.google.com."""
     any_dismissed = False
@@ -1392,17 +1453,29 @@ def _click_flow_start_generation(
         btn = _probe_flow_start_button(cdp, scroll_into_view=True)
         if btn.get("found") and btn.get("occluded") and _TRANSIENT_OVERLAY_RE.search(str(btn.get("topDesc") or "")):
             overlay_deadline = time.time() + 10.0
-            for _ in range(26):
+            for poll_idx in range(26):
                 if time.time() >= overlay_deadline:
                     break
                 sleep_fn(0.4)
                 btn = _probe_flow_start_button(cdp, scroll_into_view=True) or {}
                 if not btn.get("found") or not btn.get("occluded"):
                     break
-                if not _TRANSIENT_OVERLAY_RE.search(str(btn.get("topDesc") or "")):
+                top_desc = str(btn.get("topDesc") or "")
+                if not _TRANSIENT_OVERLAY_RE.search(top_desc):
                     dismiss_flow_overlays(cdp, sleep_fn=sleep_fn)
                     btn = _probe_flow_start_button(cdp, scroll_into_view=True) or {}
                     break
+                low_desc = top_desc.lower()
+                if poll_idx >= 5 and "flow-loading-page" in low_desc and "loading-page-fade-out" in low_desc:
+                    if _try_clear_stuck_fadeout_overlay(cdp, sleep_fn=sleep_fn):
+                        btn = _probe_flow_start_button(cdp, scroll_into_view=True) or {}
+                        if not btn.get("found") or not btn.get("occluded"):
+                            break
+        if btn.get("found") and btn.get("occluded"):
+            low_desc = str(btn.get("topDesc") or "").lower()
+            if "flow-loading-page" in low_desc and "loading-page-fade-out" in low_desc:
+                if _try_clear_stuck_fadeout_overlay(cdp, sleep_fn=sleep_fn):
+                    btn = _probe_flow_start_button(cdp, scroll_into_view=True) or {}
         if not btn.get("found"):
             return False, "未找到 Start generation 按钮"
         if btn.get("disabled"):
@@ -1993,6 +2066,8 @@ def run_flow_image_turn(
 
     try:
         _emit_submit(SubmitState.NOT_SENT)
+        if not allow_foreground:
+            _enable_silent_background_focus(cdp)
         if skip_workspace_ensure:
             cur_href = ""
             try:

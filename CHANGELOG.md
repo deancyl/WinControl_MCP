@@ -4,6 +4,25 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.5] - 2026-12-30
+
+### 修复静默后台 Chrome 下 Google Flow 加载遮罩卡死 (`cdp_flow.py`, `cdp_protocol.py`, `test_v062_flow_opt.py`)
+- **白话**：修复在后台静默模式（不弹出浏览器窗口）使用 Google Flow 批量生图时，页面已经加载完、生成按钮也已可用，但被一层卡死的渐变加载遮罩（`FLOW-LOADING-PAGE.loading-page-fade-out`）一直挡住，反复重试并报错 `start_button_occluded` 的问题。现在无需加 `--show-browser` 弹出浏览器即可稳定完成后台点击与出图。
+- **技术细节**：
+  - **实机根因**：在最小化/隐藏窗口（`document.visibilityState === "hidden"`）下，Chrome 节流导致 Flow 的 Angular 加载页 `<flow-loading-page class="loading-page-fade-out">` 停留在 `opacity: 1`、`pointer-events: auto` 且 `getAnimations()` 为空（动画未推进完成），持续挡住下方已就绪的 `button[aria-label='Start generation']`；
+  - `cdp_flow.py`：
+    - 新增 `_enable_silent_background_focus(cdp)`，在 `run_flow_image_turn(..., allow_foreground=False)` 时调用标准 CDP `Emulation.setFocusEmulationEnabled(enabled=True)`，不弹出/不恢复系统窗口；
+    - 新增 `_try_clear_stuck_fadeout_overlay(cdp)`，**严格限定仅针对** `flow-loading-page.loading-page-fade-out`（绝不触碰登录、同意栏、弹窗或业务遮罩）：在轮询确认 `Start generation` 可用但仍被该渐变遮罩持续遮挡（约 `2.4s` 后或轮询结束仍卡死）时，先派发 `AnimationEvent("animationend")` 让 Angular 自行收尾；若隐藏态下仍未放行指针事件，则仅对该已完成加载的淡出壳设置 `pointerEvents = "none"` / `opacity = "0"` 后重新执行 `document.elementFromPoint` 命中探测再做信任点击；
+  - `cdp_protocol.py`：静默启动托管 Chrome（`visible=False`）时追加标准后台调度参数 `--disable-background-timer-throttling`、`--disable-renderer-backgrounding`、`--disable-backgrounding-occluded-windows`（下次重启托管 Chrome 生效）；
+  - `test_v062_flow_opt.py`：新增 `test_stuck_fadeout_overlay_clears_and_clicks` 回归测试，覆盖卡死淡出遮罩的及时解除与信任点击流程。
+
+### 回归测试验收
+- `py_compile`（`cdp_flow.py`, `cdp_protocol.py`, `test_v062_flow_opt.py`）退出码 `0`；
+- `unittest`（`test_v062_flow_opt`, `test_v062_silent_chrome`, `test_v063_omni_studio`, `test_v063_studio_cli_skill`）：**`33/33 OK`**。
+- `SKILL_VERSION` 保持 `0.6.3`（无 Skill 契约或 CLI 参数变更，已接入宿主端无需重装）。
+
+---
+
 ## [v0.6.4] - 2026-12-30
 
 ### 修复批量生图 / 全能多媒体模式启动异常 (`studio_runner.py`, `test_v063_omni_studio.py`)

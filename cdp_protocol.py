@@ -203,6 +203,9 @@ def launch_account_chrome(
     ]
     if not visible:
         cmd.insert(-1, "--start-minimized")
+        cmd.insert(-1, "--disable-background-timer-throttling")
+        cmd.insert(-1, "--disable-renderer-backgrounding")
+        cmd.insert(-1, "--disable-backgrounding-occluded-windows")
     popen_kwargs: dict[str, Any] = {"close_fds": True}
     if os.name == "nt":
         _det = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)

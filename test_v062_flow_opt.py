@@ -81,6 +81,55 @@ class TestFlowCoreOptimizationsV062(unittest.TestCase):
         self.assertEqual(len(clicked), 1)
         self.assertGreaterEqual(sleeps.count(0.4), 2)
 
+    def test_stuck_fadeout_overlay_clears_and_clicks(self) -> None:
+        sleeps: list[float] = []
+        clicked: list[tuple[float, float]] = []
+        state = {"cleared": False}
+
+        class _Cdp:
+            def send(self, method: str, params=None, timeout: float = 4.0):
+                return {"windowId": 1, "bounds": {"windowState": "minimized"}}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 4.0):
+                if "animationend" in expr:
+                    return True
+                if "pointerEvents = \"none\"" in expr:
+                    state["cleared"] = True
+                    return True
+                return {"vis": "hidden", "w": 1037, "h": 799}
+
+            def trusted_click(self, x: float, y: float, **kwargs):
+                clicked.append((x, y))
+
+        def _fake_probe(_cdp, *, scroll_into_view: bool = False):
+            occluded = not state["cleared"]
+            return {
+                "found": True,
+                "disabled": False,
+                "occluded": occluded,
+                "topElInsideBtn": not occluded,
+                "topDesc": "FLOW-LOADING-PAGE.loading-page-fade-out" if occluded else "MAT-ICON",
+                "x": 882.0,
+                "y": 665.0,
+                "boxX": 866.0,
+                "boxY": 649.0,
+                "width": 32.0,
+                "height": 32.0,
+            }
+
+        with mock.patch.object(cdp_flow, "dismiss_flow_overlays", return_value=False), \
+             mock.patch.object(cdp_flow, "_probe_flow_start_button", side_effect=_fake_probe):
+            ok, err = cdp_flow._click_flow_start_generation(
+                _Cdp(),
+                sleep_fn=lambda s: sleeps.append(float(s)),
+            )
+
+        self.assertTrue(ok, err)
+        self.assertTrue(state["cleared"])
+        self.assertEqual(len(clicked), 1)
+        # Should unblock around poll_idx == 5 (~2.4s) rather than stalling the full 10s
+        self.assertLessEqual(sleeps.count(0.4), 7)
+
     def test_non_transient_overlay_fails_without_polling_loop(self) -> None:
         sleeps: list[float] = []
 
