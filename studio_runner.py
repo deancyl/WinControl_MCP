@@ -620,11 +620,22 @@ class _FlowTabSession:
         if acc is None:
             return False, err
         import delegate_cli
-        import worker_executor
 
         self.acc_id = str(acc.get("id") or "default")
         self.port = int(acc.get("cdp_port", 9222) or 9222)
-        ok_ch, ch_msg = worker_executor._ensure_account_chrome(acc, self.cfg, visible=self.show_browser)
+        dcfg = self.cfg.get("delegate") if isinstance(self.cfg.get("delegate"), dict) else {}
+        chrome_path = str(dcfg.get("chrome_path", "") or "")
+        gw = None
+        try:
+            gw = delegate_cli.GatewayClient(self.cfg)
+        except Exception:
+            gw = None
+        ok_ch, ch_msg = delegate_cli._ensure_account_chrome(
+            gw,
+            acc,
+            chrome_path=chrome_path,
+            visible=self.show_browser,
+        )
         if not ok_ch:
             return False, ch_msg or f"账号 '{self.acc_id}' Chrome 未就绪"
 

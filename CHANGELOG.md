@@ -4,6 +4,22 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.4] - 2026-12-30
+
+### 修复批量生图 / 全能多媒体模式启动异常 (`studio_runner.py`, `test_v063_omni_studio.py`)
+- **白话**：修复使用 `wincontrol image --batch-file` 或 `wincontrol studio --manifest` 批量调用 Google Flow 出图时立即报错退出（`module 'worker_executor' has no attribute '_ensure_account_chrome'`）的问题；现在可正常唤起并复用后台托管 Chrome 标签页。
+- **技术细节**：
+  - `studio_runner.py`（`_FlowTabSession._ensure_open`）：将误写的 `worker_executor._ensure_account_chrome(acc, self.cfg, visible=...)` 修正为 `delegate_cli._ensure_account_chrome(gw, acc, chrome_path=chrome_path, visible=self.show_browser)`（构造 `delegate_cli.GatewayClient(self.cfg)`，缺失 `chrome_path` 时安全回退空串）；
+  - 全量核对 `studio_runner.py` 中对 `delegate_cli`、`worker_executor`、`cdp_flow`、`cdp_protocol` 的其余外部符号引用，确认均存在且签名匹配；
+  - `test_v063_omni_studio.py`：新增 `TestFlowTabSessionEnsureOpen` 回归测试，覆盖 `_ensure_open` 对 `delegate_cli._ensure_account_chrome` 的正确调用与参数传递。
+
+### 回归测试验收
+- `py_compile`（`studio_runner.py`, `runtime_common.py`, `test_v063_omni_studio.py`）退出码 `0`；
+- `unittest`（`test_v063_omni_studio`, `test_v063_studio_cli_skill`, `test_v054_scheme_a`）全部通过。
+- `SKILL_VERSION` 保持 `0.6.3`（无 Skill 契约或 CLI 参数变更，已接入宿主端无需重装）。
+
+---
+
 ## [v0.6.3] - 2026-12-30
 
 ### 新增「全能多媒体模式」（`omni_media` / `wincontrol studio`） (`settings_presets.py`, `qt_tab_settings.py`, `studio_runner.py`, `cdp_flow.py`, `delegate_cli.py`, `host_skills_installer.py`)

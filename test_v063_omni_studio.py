@@ -495,5 +495,34 @@ class TestStudioRunner(unittest.TestCase):
             self.assertLessEqual(state["max_total"], 3)  # Never exceeds 3
 
 
+class TestFlowTabSessionEnsureOpen(unittest.TestCase):
+    def test_ensure_open_calls_delegate_cli_ensure_account_chrome(self) -> None:
+        import delegate_cli
+
+        acc = {"id": "acc1", "label": "Primary", "cdp_port": 9223}
+        cfg = {"delegate": {"chrome_path": r"C:\Chrome\chrome.exe"}}
+        sess = studio_runner._FlowTabSession(cfg=cfg, account="acc1", show_browser=False, reuse_tab=True)
+
+        fake_tab = {"id": "tab-1", "webSocketDebuggerUrl": "ws://127.0.0.1:9223/devtools/page/tab-1"}
+        with (
+            mock.patch.object(delegate_cli, "get_accounts", return_value=[acc]),
+            mock.patch.object(delegate_cli, "_ensure_account_chrome", return_value=(True, "ok")) as m_ensure,
+            mock.patch.object(cdp_flow, "load_dedicated_flow_project_url", return_value="https://labs.google/fx/tools/flow/project/p1"),
+            mock.patch.object(cdp_flow, "open_or_reuse_flow_tab", return_value=fake_tab) as m_open,
+            mock.patch.object(studio_runner.cdp_protocol, "CdpClient", return_value=_FakeCdp()),
+        ):
+            ok, err = sess._ensure_open()
+
+        self.assertTrue(ok, msg=err)
+        self.assertEqual(err, "")
+        m_ensure.assert_called_once()
+        args, kwargs = m_ensure.call_args
+        self.assertIsInstance(args[0], delegate_cli.GatewayClient)
+        self.assertEqual(args[1], acc)
+        self.assertEqual(kwargs.get("chrome_path"), r"C:\Chrome\chrome.exe")
+        self.assertFalse(kwargs.get("visible"))
+        m_open.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
