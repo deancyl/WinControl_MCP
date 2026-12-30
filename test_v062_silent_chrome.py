@@ -374,6 +374,115 @@ class TestSilentChromeFixes(unittest.TestCase):
         self.assertIsNotNone(tab)
         self.assertEqual(prune_calls, [4])
 
+    def test_prepare_turn_session_silent_enables_focus_emulation_without_bring_to_front(self) -> None:
+        methods: list[tuple[str, dict | None]] = []
+
+        class _SilentTurnCdp:
+            def send(self, method: str, params=None, timeout: float = 5.0):
+                methods.append((method, params))
+                return {}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                return {}
+
+        fake = _SilentTurnCdp()
+        with mock.patch.object(cdp_driver, "_wait_for_editor_ready", return_value=({"ready": True}, None)), \
+             mock.patch.object(
+                 cdp_driver,
+                 "_configure_turn_mode_and_image_tool",
+                 return_value=({"ready": True}, {"resolved_ui_mode": "task", "tool_requested": "none"}, False, ""),
+             ):
+            probe, meta, _act, _det, err = cdp_driver._prepare_turn_session(
+                fake,
+                cdp_driver.load_selectors(),
+                "({})",
+                ui_mode="task",
+                thinking_level="",
+                model_candidates=None,
+                attach_files=None,
+                resume_existing=False,
+                expected_conversation_id="",
+                media_mode=False,
+                allow_foreground=False,
+                task_id="t_silent",
+                diag_dir=None,
+                on_mode_resolved=None,
+                on_awaiting_human=None,
+                sleep_fn=lambda _: None,
+            )
+        self.assertIsNone(err)
+        self.assertIsNotNone(probe)
+        self.assertEqual(meta.get("resolved_ui_mode"), "task")
+        self.assertIn(("Emulation.setFocusEmulationEnabled", {"enabled": True}), methods)
+        sent_names = [m for m, _ in methods]
+        self.assertNotIn("Page.bringToFront", sent_names)
+        self.assertNotIn("Browser.setWindowBounds", sent_names)
+
+    def test_run_gemini_video_turn_silent_enables_focus_emulation(self) -> None:
+        class _StopAfterInit(RuntimeError):
+            pass
+
+        calls: list[tuple[str, dict | None]] = []
+
+        class _VidSilentCdp:
+            def send(self, method: str, params=None, timeout: float = 5.0):
+                calls.append((method, params))
+                return {}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                raise _StopAfterInit("stop after init")
+
+            def close(self) -> None:
+                pass
+
+        with self.assertRaises(_StopAfterInit):
+            cdp_media.run_gemini_video_turn(
+                ws_url="ws://vid-silent",
+                prompt="test",
+                allow_foreground=False,
+                cdp_factory=lambda _: _VidSilentCdp(),
+                sleep_fn=lambda _: None,
+            )
+        self.assertIn(("Emulation.setFocusEmulationEnabled", {"enabled": True}), calls)
+        self.assertNotIn("Page.bringToFront", [m for m, _ in calls])
+
+    def test_select_ui_mode_task_falls_back_to_dom_click_on_timeout(self) -> None:
+        eval_calls: list[str] = []
+        state = {"pressed": False}
+
+        class _TimeoutModeCdp:
+            def __init__(self) -> None:
+                self.focus_called = False
+
+            def ensure_focus_emulation(self) -> bool:
+                self.focus_called = True
+                return True
+
+            def mouse_click(self, x: float, y: float) -> None:
+                raise TimeoutError("mocked occluded click timeout")
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                eval_calls.append(expr)
+                if "b.click()" in expr:
+                    state["pressed"] = True
+                    return True
+                return [
+                    {"text": "Chat", "pressed": not state["pressed"], "disabled": False, "x": 100, "y": 50},
+                    {"text": "Task", "pressed": state["pressed"], "disabled": False, "x": 180, "y": 50},
+                ]
+
+        fake = _TimeoutModeCdp()
+        resolved, reason = cdp_driver._select_ui_mode_on_page(
+            fake,
+            cdp_driver.load_selectors(),
+            "task",
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(fake.focus_called)
+        self.assertEqual(resolved, "task")
+        self.assertEqual(reason, "")
+        self.assertTrue(any("b.click()" in e for e in eval_calls))
+
 
 if __name__ == "__main__":
     unittest.main()

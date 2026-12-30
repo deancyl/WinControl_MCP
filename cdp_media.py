@@ -1204,6 +1204,17 @@ def run_gemini_video_turn(
                 cdp.send("Page.bringToFront", timeout=4.0)
             except Exception:
                 pass
+        else:
+            if hasattr(cdp, "ensure_focus_emulation"):
+                try:
+                    cdp.ensure_focus_emulation()
+                except Exception:
+                    pass
+            else:
+                try:
+                    cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=3.0)
+                except Exception:
+                    pass
 
         # Wait for editor readiness
         ed_deadline = time.time() + 18.0

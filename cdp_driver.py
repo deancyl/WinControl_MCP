@@ -99,6 +99,20 @@ class CdpClient(cdp_protocol.CdpClient):
         return MiniWSClient(ws_url, timeout=timeout)
 
 
+def _enable_silent_background_focus(cdp: Any) -> None:
+    """Emulate focus on a background or occluded tab without popping/restoring the OS window."""
+    if hasattr(cdp, "ensure_focus_emulation"):
+        try:
+            cdp.ensure_focus_emulation()
+            return
+        except Exception:
+            pass
+    try:
+        cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=3.0)
+    except Exception:
+        pass
+
+
 def launch_account_chrome(
     account: dict[str, Any],
     *,
@@ -1071,11 +1085,38 @@ def _select_ui_mode_on_page(
             return "chat", "task_quota_disabled"
         if target_btn.get("pressed"):
             return "task", ""
+        _enable_silent_background_focus(cdp)
         try:
             cdp.mouse_click(float(target_btn["x"]), float(target_btn["y"]))
         except TimeoutError as exc:
-            sys.stderr.write(f"[cdp_driver] WARN: task mode mouse_click timed out: {exc}\n")
-            return "chat", "task_switch_unconfirmed"
+            sys.stderr.write(f"[cdp_driver] WARN: task mode mouse_click timed out, falling back to DOM click: {exc}\n")
+            sels_json = json.dumps(selectors.get("ui_mode_buttons") or DEFAULT_SELECTORS["ui_mode_buttons"], ensure_ascii=False)
+            try:
+                clicked = bool(
+                    cdp.eval_js(
+                        f"""(() => {{
+  const sels = {sels_json};
+  const pat = /\\btask\\b|任务/i;
+  for (const q of sels) {{
+    for (const b of Array.from(document.querySelectorAll(q))) {{
+      const r = b.getBoundingClientRect();
+      const cs = getComputedStyle(b);
+      if (r.width <= 0 || r.height <= 0 || cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") continue;
+      if (b.disabled || b.getAttribute("aria-disabled") === "true") continue;
+      const text = (b.innerText || b.textContent || "").trim().replace(/\\s+/g, " ");
+      if (pat.test(text)) {{ b.click(); return true; }}
+    }}
+  }}
+  return false;
+}})()""",
+                        await_promise=False,
+                        timeout=4.0,
+                    )
+                )
+            except Exception:
+                clicked = False
+            if not clicked:
+                return "chat", "task_switch_unconfirmed"
         verify_deadline = time.time() + 2.8
         while time.time() < verify_deadline:
             sleep_fn(0.35)
@@ -1088,6 +1129,7 @@ def _select_ui_mode_on_page(
     # want == "chat"
     task_btn = _find_btn("task", btns)
     if task_btn and task_btn.get("pressed") and target_btn and not target_btn.get("disabled"):
+        _enable_silent_background_focus(cdp)
         try:
             cdp.mouse_click(float(target_btn["x"]), float(target_btn["y"]))
             sleep_fn(0.55)
@@ -1456,6 +1498,8 @@ def _insert_mention_and_prompt(
                     cdp.ensure_window_visible(sleep_fn=sleep_fn)
                 except Exception:
                     pass
+            else:
+                _enable_silent_background_focus(cdp)
             try:
                 cdp.eval_js(
                     "(() => { const el = document.querySelector(\"div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true'], div[role='textbox'][contenteditable='true']\"); if (el) el.focus(); })()",
@@ -1623,6 +1667,8 @@ def _submit_with_verification(
                         cdp.ensure_window_visible(sleep_fn=sleep_fn)
                     except Exception:
                         pass
+                else:
+                    _enable_silent_background_focus(cdp)
 
         # Fallback: focus editor and press Enter (only if no @Mention overlay is open)
         overlay_open = bool(
@@ -2011,6 +2057,7 @@ def _prepare_turn_session(
                 cdp.send("Page.bringToFront", timeout=5.0)
             except Exception:
                 pass
+    _enable_silent_background_focus(cdp)
 
     probe, init_err = _wait_for_editor_ready(
         cdp, probe_js, task_id=task_id, diag_dir=diag_dir, on_awaiting_human=on_awaiting_human, sleep_fn=sleep_fn

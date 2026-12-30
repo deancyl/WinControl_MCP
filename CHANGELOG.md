@@ -4,6 +4,27 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.9] - 2026-12-30
+
+### 根治 Gemini Web 静默最小化后台委派与视频通道点击失效 (`cdp_driver.py`, `cdp_media.py`, `test_v062_silent_chrome.py`)
+- **白话**：修复了不弹浏览器（默认后台最小化）执行 Gemini Web 委派任务时，容易出现“切换不到 Task 任务模式”和“文字填好了但发送按钮点不动”的问题。现在 Gemini Web `delegate` 通道和视频通道都与 Flow 通道一样，在窗口保持最小化、绝不抢前台焦点的情况下稳定切换模式、提交任务并拿回结果。
+- **技术细节**：
+  - **`cdp_driver.py`**：
+    - 新增 `_enable_silent_background_focus(cdp)`（优先调用幂等 `cdp.ensure_focus_emulation()`，兜底直发 `Emulation.setFocusEmulationEnabled(enabled=True)`）；
+    - `_prepare_turn_session()` 在启用 `Page`/`Runtime` 域后无条件开启焦点模拟（`allow_foreground=False` 时绝不调用 `Page.bringToFront` 或 `ensure_window_visible`）；
+    - `_select_ui_mode_on_page()` 点击 `Chat`/`Task` 前确保开启焦点模拟；当 `want == "task"` 且 `mouse_click` 抛 `TimeoutError` 时，新增安全 DOM `click()` 兜底再轮询 `aria-pressed` 确认；
+    - `_insert_mention_and_prompt()` 与 `_submit_with_verification()` 在 `allow_foreground=False` 且输入超时时调用 `_enable_silent_background_focus(cdp)` 保底，绝不弹出窗口。
+  - **`cdp_media.py`**：`run_gemini_video_turn()` 在 `allow_foreground=False` 分支开启 `ensure_focus_emulation()`（同样绝不调用 `Page.bringToFront`）。
+  - **`test_v062_silent_chrome.py`**：新增 `test_prepare_turn_session_silent_enables_focus_emulation_without_bring_to_front`、`test_run_gemini_video_turn_silent_enables_focus_emulation` 与 `test_select_ui_mode_task_falls_back_to_dom_click_on_timeout`。
+
+### 回归测试与实机验收
+- `py_compile`（`runtime_common.py`, `cdp_driver.py`, `cdp_media.py`, `test_v062_silent_chrome.py`）退出码 `0`；
+- `unittest`（8 个回归套件：`test_v062_silent_chrome`, `test_v033_cdp_resilience`, `test_v034_modes_thinking`, `test_v040_image_mode`, `test_v057_flow_and_video`, `test_v060_long_prompt_txt`, `test_v061_canvas`, `test_v067_multi_account_dedup`）**`103/103 OK`**；
+- 真实最小化后台闭环测试（无 `--show-browser`）：`delegate --ui-mode task` 一次通过（`exit_code: 0`, `status: "completed"`, `ui_mode: "task"`, `mcp_calls: 42`, `101s`），全程保持 `windowState="minimized"` 且标签页 `4 <= 5`。
+- `SKILL_VERSION` 保持 `0.6.3`（无 Skill 契约或 CLI 参数变更，已接入宿主端无需重装）。
+
+---
+
 ## [v0.6.8] - 2026-12-30
 
 ### 新增单端口默认 5 标签页上限与静默自动回收 (`cdp_protocol.py`, `worker_executor.py`, `test_v062_silent_chrome.py`)
