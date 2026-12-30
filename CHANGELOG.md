@@ -4,6 +4,24 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.11] - 2026-12-30
+
+### 根治 Windows 静默启动托管 Chrome 仍以 `normal` 窗口打开 (`cdp_protocol.py`, `test_v062_silent_chrome.py`)
+- **白话**：修复了 Windows 上后台新拉起托管 Chrome 时，即便传了最小化启动参数，仍可能因为恢复上次会话或窗口尺寸而以普通窗口弹出的问题。现在每次后台新拉起 Chrome 就绪后，都会自动通过 CDP 静默补做一次最小化确认，全程不抢焦点；用户主动点击打开的可见窗口不受影响。
+- **技术细节**：
+  - **`cdp_protocol.py`**：
+    - 新增 `minimize_chrome_window(port, wait_page_sec=1.5, timeout=2.5, ...)`：轮询首个可用 `page` 标签页，通过 `Browser.getWindowForTarget` 检查 `windowState`，仅在非 `"minimized"` 时调用 `Browser.setWindowBounds({"windowId": wid, "bounds": {"windowState": "minimized"}})`；异常静默返回 `False`，绝不阻断启动；
+    - `launch_account_chrome(..., visible=False)` 在新启动进程 CDP 就绪后自动调用 `minimize_chrome_window(port, wait_page_sec=1.5, timeout=2.0)`，不改动已运行实例复用路径及 `visible=True` 分支。
+  - **`test_v062_silent_chrome.py`**：新增 `test_minimize_chrome_window_sets_minimized_when_normal` 与 `test_launch_account_chrome_hidden_calls_minimize_after_ready`。
+
+### 回归测试与实机验收
+- `py_compile` 退出码 `0`；
+- `unittest`（5 个回归套件：`test_v062_silent_chrome`, `test_v062_flow_opt`, `test_v057_flow_and_video`, `test_v061_multitask`, `test_v067_multi_account_dedup`）**`96/96 OK`**（`13.209s`）；
+- 实机无中断验证：`minimize_chrome_window(9223)` 返回 `True`，窗口状态从 `normal` 静默切回 `minimized`，活跃标签页 `3 -> 3` 不受影响。
+- `SKILL_VERSION` 保持 `0.6.3`（无 Skill 契约或 CLI 参数变更，已接入宿主端无需重装）。
+
+---
+
 ## [v0.6.10] - 2026-12-30
 
 ### 根治静默后台 Chrome 渲染器挂起超时与 Send 兜底误判 (`cdp_driver.py`, `delegate_cli.py`, `worker_executor.py`, `test_v062_silent_chrome.py`)

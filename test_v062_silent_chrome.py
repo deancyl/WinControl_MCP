@@ -608,6 +608,78 @@ class TestSilentChromeFixes(unittest.TestCase):
         self.assertEqual(closed, ["T_BAD"])
         self.assertEqual(opened, [False, True])
 
+    def test_minimize_chrome_window_sets_minimized_when_normal(self) -> None:
+        calls: list[tuple[str, dict | None]] = []
+        state = {"win": "normal"}
+
+        class _WinCdp:
+            def __init__(self, ws_url: str, timeout: float = 2.5) -> None:
+                pass
+
+            def send(self, method: str, params=None, timeout: float = 2.5):
+                calls.append((method, params))
+                if method == "Browser.getWindowForTarget":
+                    return {"windowId": 77, "bounds": {"windowState": state["win"]}}
+                return {}
+
+            def close(self) -> None:
+                pass
+
+        fake_tabs = [{"id": "P1", "type": "page", "webSocketDebuggerUrl": "ws://127.0.0.1:9223/devtools/page/P1"}]
+        ok1 = cdp_protocol.minimize_chrome_window(
+            9223,
+            _http_get_json_fn=lambda *a, **k: fake_tabs,
+            _cdp_cls=_WinCdp,
+        )
+        self.assertTrue(ok1)
+        self.assertIn(
+            ("Browser.setWindowBounds", {"windowId": 77, "bounds": {"windowState": "minimized"}}),
+            calls,
+        )
+
+        # Already minimized -> must not call setWindowBounds again
+        calls.clear()
+        state["win"] = "minimized"
+        ok2 = cdp_protocol.minimize_chrome_window(
+            9223,
+            _http_get_json_fn=lambda *a, **k: fake_tabs,
+            _cdp_cls=_WinCdp,
+        )
+        self.assertTrue(ok2)
+        self.assertNotIn("Browser.setWindowBounds", [m for m, _ in calls])
+
+    def test_launch_account_chrome_hidden_calls_minimize_after_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            acc = {"id": "acc1", "cdp_port": 9229, "browser_mode": "managed_profile", "user_data_dir": td}
+
+            class _FakeProc:
+                def poll(self):
+                    return None
+
+            seq = iter([(False, ""), (True, "ok")])
+            with mock.patch.object(cdp_protocol.subprocess, "Popen", return_value=_FakeProc()), \
+                 mock.patch.object(cdp_protocol, "minimize_chrome_window", return_value=True) as m_min_h:
+                ok_hidden, _ = cdp_protocol.launch_account_chrome(
+                    acc,
+                    chrome_path="C:/Chrome/chrome.exe",
+                    visible=False,
+                    _is_cdp_reachable_fn=lambda *a, **k: next(seq),
+                )
+            self.assertTrue(ok_hidden)
+            m_min_h.assert_called_once()
+
+            seq_v = iter([(False, ""), (True, "ok")])
+            with mock.patch.object(cdp_protocol.subprocess, "Popen", return_value=_FakeProc()), \
+                 mock.patch.object(cdp_protocol, "minimize_chrome_window", return_value=True) as m_min_v:
+                ok_vis, _ = cdp_protocol.launch_account_chrome(
+                    acc,
+                    chrome_path="C:/Chrome/chrome.exe",
+                    visible=True,
+                    _is_cdp_reachable_fn=lambda *a, **k: next(seq_v),
+                )
+            self.assertTrue(ok_vis)
+            m_min_v.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -122,6 +122,64 @@ def is_account_profile_initialized(account: dict[str, Any]) -> bool:
     )
 
 
+def minimize_chrome_window(
+    port: int,
+    *,
+    wait_page_sec: float = 1.5,
+    timeout: float = 2.5,
+    _http_get_json_fn: Callable[..., Any] | None = None,
+    _cdp_cls: Callable[..., Any] | None = None,
+) -> bool:
+    """Silently ensure the Chrome window on `port` is minimized via CDP Browser domain."""
+    get_json = _http_get_json_fn or _http_get_json
+    client_cls = _cdp_cls or CdpClient
+    base = f"http://127.0.0.1:{int(port)}"
+    deadline = time.time() + max(0.0, float(wait_page_sec))
+    ws_url = ""
+    while True:
+        try:
+            targets = get_json(f"{base}/json/list", timeout=min(float(timeout), 2.5))
+            if isinstance(targets, list):
+                for t in targets:
+                    if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                        ws_url = str(t["webSocketDebuggerUrl"])
+                        break
+        except OSError:
+            return False
+        except Exception:
+            return False
+        if ws_url or time.time() >= deadline:
+            break
+        time.sleep(0.15)
+    if not ws_url:
+        return False
+
+    cdp = None
+    try:
+        cdp = client_cls(ws_url, timeout=float(timeout))
+        win = cdp.send("Browser.getWindowForTarget", {}, timeout=float(timeout)) or {}
+        wid = win.get("windowId")
+        cur_state = str((win.get("bounds") or {}).get("windowState") or "").lower()
+        if cur_state == "minimized":
+            return True
+        if wid is None:
+            return False
+        cdp.send(
+            "Browser.setWindowBounds",
+            {"windowId": wid, "bounds": {"windowState": "minimized"}},
+            timeout=float(timeout),
+        )
+        return True
+    except Exception:
+        return False
+    finally:
+        if cdp is not None:
+            try:
+                cdp.close()
+            except Exception:
+                pass
+
+
 def launch_account_chrome(
     account: dict[str, Any],
     *,
@@ -237,6 +295,8 @@ def launch_account_chrome(
     while time.time() < deadline:
         ok, _ = check_cdp(port, timeout=1.0)
         if ok:
+            if not visible:
+                minimize_chrome_window(port, wait_page_sec=1.5, timeout=2.0)
             return True, f"托管 Chrome (CDP:{port}) 启动就绪"
         rc = proc.poll()
         if rc is not None:
