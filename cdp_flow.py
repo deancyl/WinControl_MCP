@@ -72,7 +72,11 @@ _GEO_BLOCKED_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTA_EXHAUSTED_RE = re.compile(
-    r"daily\s+limit\s+reached|out\s+of\s+credits|not\s+enough\s+credits|insufficient\s+credits|quota\s+exceeded|too\s+many\s+requests|积分不足|额度已用完|今日次数已用完",
+    r"daily\s+limit\s+reached|usage\s+limit|generation\s+limit|limit\s+reached|"
+    r"reached\s+(?:your|the)\s+(?:daily\s+|hourly\s+|monthly\s+)?(?:usage\s+|generation\s+)?limit|"
+    r"rate\s+limit(?:ed)?|out\s+of\s+credits|not\s+enough\s+credits|insufficient\s+credits|"
+    r"quota\s+exceeded|too\s+many\s+requests|积分不足|额度已用完|今日次数已用完|"
+    r"已达(?:到)?.*(?:上限|限额)|使用上限|使用限制|生成次数已用完",
     re.IGNORECASE,
 )
 _AUTH_REQUIRED_RE = re.compile(
@@ -375,16 +379,27 @@ def dismiss_flow_overlays(cdp: Any, *, sleep_fn: Callable[[float], None] = time.
 def _detect_flow_page_blocker(cdp: Any) -> tuple[str, str]:
     """Detect auth-required, geo-blocked, or quota-exhausted states on the current Flow page."""
     info = cdp.eval_js(
-        """(() => ({
-          url: location.href || "",
-          text: (document.body ? (document.body.innerText || "") : "").slice(0, 3000),
-          hasServiceLoginLink: Boolean(document.querySelector("a[href*='accounts.google.com/ServiceLogin']"))
-        }))()""",
+        """(() => {
+          const full = (document.body ? (document.body.innerText || "") : "");
+          const alerts = Array.from(document.querySelectorAll("[role='alert'], .mat-mdc-snack-bar-label, [class*='snackbar'], [class*='toast'], [class*='banner']"))
+            .map(el => (el.innerText || el.textContent || "").trim())
+            .filter(Boolean)
+            .join("\\n")
+            .slice(0, 1500);
+          return {
+            url: location.href || "",
+            head: full.slice(0, 2200),
+            tail: full.slice(-2200),
+            alerts,
+            hasServiceLoginLink: Boolean(document.querySelector("a[href*='accounts.google.com/ServiceLogin']"))
+          };
+        })()""",
         await_promise=False,
         timeout=6.0,
     ) or {}
     url = str(info.get("url") or "")
-    txt = str(info.get("text") or "")
+    parts = [str(info.get("head") or ""), str(info.get("tail") or ""), str(info.get("alerts") or "")]
+    txt = "\n".join(p for p in parts if p) if any(parts) else str(info.get("text") or "")
     if (
         "accounts.google.com" in url.lower()
         or _AUTH_REQUIRED_RE.search(txt)

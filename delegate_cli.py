@@ -407,7 +407,15 @@ def get_accounts(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
     accs = dcfg.get("accounts")
     if isinstance(accs, list) and accs:
-        return [a for a in accs if isinstance(a, dict)]
+        valid = [a for a in accs if isinstance(a, dict)]
+        if valid:
+            def_id = str(dcfg.get("default_account") or "").strip().lower()
+            if def_id:
+                primary = [a for a in valid if str(a.get("id") or "").strip().lower() == def_id]
+                if primary:
+                    rest = [a for a in valid if str(a.get("id") or "").strip().lower() != def_id]
+                    return primary + rest
+            return valid
     # Sensible default single-slot fallback so doctor/UI always have a starter entry
     return [{
         "id": "default",

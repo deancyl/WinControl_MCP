@@ -4,6 +4,28 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.7] - 2026-12-30
+
+### 新增默认账号切换、Flow 限额自动切号、批量 SHA-256 去重与定期刷新标签页 (`delegate_cli.py`, `qt_tab_accounts.py`, `cdp_flow.py`, `studio_runner.py`, `test_v067_multi_account_dedup.py`)
+- **白话**：
+  - **一键「设为默认」**：在控制台「账号与接入」里，现在每个非默认账号都会显示 **「设为默认」** 按钮（当前默认账号显示 **`★ 默认`** 绿标）。点一下立刻生效，所有 `--account auto` 调用都会优先使用该账号；
+  - **触达 `usage limit` 自动切号**：批量生图（`--account auto`）遇到 Google Flow 限额、登录失效或地区限制时，自动切换到列表中的下一个可用账号继续跑完剩余批次，不再中途停机；
+  - **批量生图防重复与防卡死**：每张图落盘前计算 SHA-256，若与本批已有图片完全重复（疑似长列表 DOM 漂移错抓旧图），自动删除脏图、刷新标签页并重试（仍重复则明确报 `duplicate_media_detected` 失败）；同时每成功出图 `6` 张自动静默刷新一次 Flow 标签页，缓解连续出图后的虚拟列表漂移与 `hard_timeout`。
+- **技术细节**：
+  - **`delegate_cli.py`**：`get_accounts(cfg)` 读取 `delegate.default_account` 并将匹配账号提升至列表首位（保持其余账号相对顺序不变）；
+  - **`qt_tab_accounts.py`**：新增 `_set_default_account()` 持久化 `delegate.default_account` 并即时刷新 UI；`_delete_account()` 在删除默认账号时自动清理该字段；`_render_accounts_section()` 将 `eff_default_id` 纳入渲染签名，按状态渲染 `★ 默认` 徽标与 `设为默认` 按钮；
+  - **`cdp_flow.py`**：扩展 `_QUOTA_EXHAUSTED_RE` 覆盖 `usage limit` / `generation limit` / `limit reached` / `rate limit` 及中文「使用上限/使用限制/生成次数已用完」；`_detect_flow_page_blocker()` 改为同时采集正文头部（`2200` 字）、尾部（`2200` 字）及 `[role='alert']`/snackbar/toast/banner 文本（兼容旧版 `text` mock）；
+  - **`studio_runner.py`**：
+    - `_FlowTabSession` 新增 `_exhausted_accounts`、`_jobs_on_tab` 与 `rotate_tab()`（`FLOW_TAB_ROTATE_EVERY = 6`），在 `account="auto"` 且遇到 `flow_quota_exhausted`/`flow_auth_required`/`flow_geo_blocked` 时自动切至下一个未耗尽账号，并写入 `account_used`；
+    - `_execute_plan()` 维护线程安全 `seen_sha256`（启动时预载输出目录已有图片，跳过项同步登记），对重复产物自动删除、调用 `rotate_tab()`、允许 `1` 次重试，仍重复则以 `error_code="duplicate_media_detected"` 明确失败。
+
+### 回归测试验收
+- 新增 `test_v067_multi_account_dedup.py` 覆盖默认账号排序、`usage limit` 尾/弹窗识别、自动切号与显式指定不切号、每 6 张轮换刷新、SHA-256 去重删除重试与 Qt 离屏 UI 控件验证；
+- `py_compile`、`unittest` 7 套及 `test_v052_qt_gui.py`（离屏）全部通过。
+- `SKILL_VERSION` 保持 `0.6.3`（无 Skill 契约或 CLI 参数变更，已接入宿主端无需重装）。
+
+---
+
 ## [v0.6.6] - 2026-12-30
 
 ### 修复批量生图结果误判、后台热标签页复用与隐藏窗口焦点模拟 (`studio_runner.py`, `cdp_protocol.py`, `cdp_flow.py`, `test_v062_flow_opt.py`, `test_v062_silent_chrome.py`, `test_v063_omni_studio.py`)

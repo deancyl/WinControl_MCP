@@ -17,7 +17,7 @@ import cdp_flow
 import studio_runner
 
 
-def _make_png_bytes(width: int, height: int) -> bytes:
+def _make_png_bytes(width: int, height: int, *, tag: str = "") -> bytes:
     """Create a minimal valid PNG header+IHDR+IDAT+IEND with given dimensions (pure stdlib)."""
     def _chunk(ctype: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
@@ -27,12 +27,13 @@ def _make_png_bytes(width: int, height: int) -> bytes:
     # Minimal 1-row compressed payload (not decoded by probe_image_dimensions, valid for header check)
     raw_scanline = b"\x00" + b"\x00\x00\x00" * min(width, 4)
     idat = zlib.compress(raw_scanline)
-    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    text = _chunk(b"tEXt", b"name\x00" + tag.encode("utf-8", errors="ignore")) if tag else b""
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + text + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
 def _write_png(path: Path, width: int, height: int) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(_make_png_bytes(width, height))
+    path.write_bytes(_make_png_bytes(width, height, tag=path.name))
     return path
 
 

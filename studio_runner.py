@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import copy
+import hashlib
 import json
 import os
 import re
@@ -35,6 +36,8 @@ DEFAULT_STUDIO_MIN_PX = 1024
 DEFAULT_STUDIO_DEGRADED_RETRY = 1
 DEFAULT_TRANSIENT_RETRY = 2
 DEFAULT_MAX_CONCURRENT = 3
+FLOW_TAB_ROTATE_EVERY = 6
+_FAILOVER_ERROR_CODES: frozenset[str] = frozenset({"flow_quota_exhausted", "flow_auth_required", "flow_geo_blocked"})
 
 _TRANSIENT_ERROR_CODES: frozenset[str] = frozenset({
     "flow_submit_not_accepted",
@@ -572,6 +575,20 @@ def _is_transient_failure(res: dict[str, Any]) -> bool:
     return any(tok in err_msg for tok in ("occluded", "timed out", "timeout", "notsent", "未进入生成态"))
 
 
+def _file_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file (pure stdlib; returns '' if missing/unreadable)."""
+    try:
+        if not path.is_file():
+            return ""
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return ""
+
+
 def _read_job_prompt(job: dict[str, Any]) -> str:
     if job.get("task"):
         return str(job["task"])
@@ -599,6 +616,8 @@ class _FlowTabSession:
         self.cdp: cdp_protocol.CdpClient | None = None
         self.workspace_ready: bool = False
         self._created_tab: bool = False
+        self._exhausted_accounts: set[str] = set()
+        self._jobs_on_tab: int = 0
         self.claimed_keys: set[str] = set()
 
     def _resolve_account(self) -> tuple[dict[str, Any] | None, str]:
@@ -612,7 +631,24 @@ class _FlowTabSession:
                 if str(acc.get("id", "")).lower() == low or str(acc.get("label", "")).lower() == low:
                     return acc, ""
             return None, f"未找到指定账号: {self.account}"
-        return accounts[0], ""
+        for acc in accounts:
+            aid = str(acc.get("id") or "default")
+            if aid not in self._exhausted_accounts:
+                return acc, ""
+        return None, "所有已配置账号均已触达 Google Flow 限额或不可用"
+
+    def rotate_tab(self) -> None:
+        """Refresh or reopen the Flow tab to prevent virtual-list DOM drift across long batches."""
+        if self.cdp is not None and not self._created_tab:
+            try:
+                self.cdp.send("Page.reload", {"ignoreCache": False}, timeout=15.0)
+            except Exception:
+                pass
+            self.workspace_ready = False
+            self._jobs_on_tab = 0
+            return
+        self.reset()
+        self._jobs_on_tab = 0
 
     def _ensure_open(self) -> tuple[bool, str]:
         if self.cdp is not None and self.tab is not None:
@@ -691,7 +727,12 @@ class _FlowTabSession:
             no_text=bool(job.get("no_text", False)),
             include_aspect_hint=False,
         )
-        for conn_attempt in range(2):
+        allow_failover = self.account in ("", "auto")
+        max_loops = max(2, len(delegate_cli.get_accounts(self.cfg)) + 1) if allow_failover else 2
+        conn_retries = 0
+        for _ in range(max_loops):
+            if self._jobs_on_tab >= FLOW_TAB_ROTATE_EVERY and self.cdp is not None:
+                self.rotate_tab()
             ok, err = self._ensure_open()
             if not ok:
                 return {
@@ -726,7 +767,8 @@ class _FlowTabSession:
                 )
             except Exception as exc:
                 self.reset()
-                if conn_attempt == 0:
+                if conn_retries == 0:
+                    conn_retries += 1
                     continue
                 return {
                     "status": "failed",
@@ -744,7 +786,27 @@ class _FlowTabSession:
                     self.claimed_keys.add(str(ck))
             if not self.reuse_tab:
                 self.reset()
-            return _normalize_flow_turn_result(turn)
+
+            norm = _normalize_flow_turn_result(turn)
+            norm["account_used"] = self.acc_id
+            err_code = str(norm.get("error_code") or "")
+            if norm.get("status") != "completed" and allow_failover and err_code in _FAILOVER_ERROR_CODES:
+                old_id = self.acc_id
+                self._exhausted_accounts.add(old_id)
+                self.reset()
+                self.dedicated_url = ""
+                self.claimed_keys.clear()
+                self._jobs_on_tab = 0
+                next_acc, _ = self._resolve_account()
+                if next_acc is not None:
+                    next_id = str(next_acc.get("id") or "default")
+                    sys.stderr.write(
+                        f"[studio_runner] WARN: 账号 '{old_id}' 触发 {err_code}，自动切换至账号 '{next_id}' 继续执行\n"
+                    )
+                    continue
+            if norm.get("status") == "completed":
+                self._jobs_on_tab += 1
+            return norm
 
         return {
             "status": "failed",
@@ -976,6 +1038,15 @@ def _execute_plan(
     pending_ids: list[str] = list(plan["execution_order"])
     results_map: dict[str, dict[str, Any]] = {}
     completed_paths: dict[str, str] = {}
+    sha_lock = threading.Lock()
+    seen_sha256: dict[str, str] = {}
+    out_dir_root = Path(plan["output_dir"])
+    if out_dir_root.is_dir():
+        for ext in IMAGE_EXTS:
+            for existing_fp in out_dir_root.glob(f"*{ext}"):
+                digest = _file_sha256(existing_fp)
+                if digest and digest not in seen_sha256:
+                    seen_sha256[digest] = existing_fp.stem
 
     # Prepare optional reusable Flow tab session when using default executor
     flow_session: _FlowTabSession | None = None
@@ -1012,6 +1083,12 @@ def _execute_plan(
         if plan["resume"]:
             existing = _find_existing_valid_output(job, prev_results)
             if existing is not None:
+                ex_path = str(existing.get("path", "") or "")
+                if kind == "image" and ex_path:
+                    ex_digest = _file_sha256(Path(ex_path))
+                    if ex_digest:
+                        with sha_lock:
+                            seen_sha256[ex_digest] = jid
                 return {
                     "id": jid,
                     "kind": kind,
@@ -1049,6 +1126,7 @@ def _execute_plan(
 
         min_px = int(job.get("min_px") or 0)
         deg_retries_left = int(job.get("degraded_retry") or 0)
+        dup_retries_left = 1
         trans_retries_left = int(job.get("transient_retry") or 0)
         trans_used = 0
         attempts = 0
@@ -1106,7 +1184,44 @@ def _execute_plan(
                         "error_code": "degraded_thumbnail",
                         "error": f"产出分辨率 {w}x{h} 低于门禁 min_px={min_px}（已重试 {attempts - 1} 次仍降级）",
                     }
-                return {
+                # SHA-256 batch deduplication: reject stale/re-grabbed Flow cards cleanly
+                if p_str:
+                    digest = _file_sha256(Path(p_str))
+                    if digest:
+                        dup_owner = ""
+                        with sha_lock:
+                            prev_owner = seen_sha256.get(digest, "")
+                            if prev_owner and prev_owner != jid:
+                                dup_owner = prev_owner
+                            else:
+                                seen_sha256[digest] = jid
+                        if dup_owner:
+                            try:
+                                Path(p_str).unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                            if job.get("uses_flow") and flow_session is not None:
+                                flow_session.rotate_tab()
+                            if dup_retries_left > 0:
+                                dup_retries_left -= 1
+                                continue
+                            return {
+                                "id": jid,
+                                "kind": kind,
+                                "status": "failed",
+                                "exit_code": 1,
+                                "task_id": str(last_res.get("task_id") or ""),
+                                "path": "",
+                                "width": w,
+                                "height": h,
+                                "download_source": str(last_res.get("download_source") or ""),
+                                "degraded_thumbnail": False,
+                                "attempts": attempts,
+                                "elapsed_sec": round(time.time() - t0, 2),
+                                "error_code": "duplicate_media_detected",
+                                "error": f"产出图片 SHA-256 与已有产物 '{dup_owner}' 完全重复（疑似虚拟列表错抓旧图），已自动删除",
+                            }
+                ok_out = {
                     "id": jid,
                     "kind": kind,
                     "status": "completed",
@@ -1122,6 +1237,9 @@ def _execute_plan(
                     "error_code": "",
                     "error": "",
                 }
+                if last_res.get("account_used"):
+                    ok_out["account_used"] = str(last_res["account_used"])
+                return ok_out
 
             # Non-image success
             if int(last_res.get("exit_code", 1)) == 0 and last_res.get("status") == "completed":

@@ -257,6 +257,15 @@ class AccountsTabMixin:
         ).exec()
 
 
+    def _set_default_account(self, acc_id: str, label: str) -> None:
+        cfg = qt_core.read_cfg()
+        dcfg = cfg.setdefault("delegate", {})
+        dcfg["default_account"] = acc_id
+        qt_core.write_cfg(cfg)
+        self._set_subtitle_flash(f"已将「{label}」设为默认账号（立刻生效）")
+        self._refresh_delegate_async()
+
+
     def _delete_account(self, acc_id: str, label: str) -> None:
         ans = QMessageBox.question(self, "删除账号", f"确定从列表移除账号「{label}」吗？（不会删除你浏览器里的登录数据）")
         if ans != QMessageBox.StandardButton.Yes:
@@ -266,6 +275,8 @@ class AccountsTabMixin:
         accs = dcfg.get("accounts")
         if isinstance(accs, list):
             dcfg["accounts"] = [a for a in accs if not (isinstance(a, dict) and str(a.get("id")) == acc_id)]
+            if str(dcfg.get("default_account") or "") == acc_id:
+                dcfg.pop("default_account", None)
             qt_core.write_cfg(cfg)
         self._set_subtitle_flash(f"已移除账号「{label}」")
         self._refresh_delegate_async()
@@ -615,11 +626,13 @@ class AccountsTabMixin:
 
 
     def _render_accounts_section(self, u_accs: list[dict[str, Any]]) -> None:
+        cfg_def = str((qt_core.read_cfg().get("delegate") or {}).get("default_account") or "").strip()
+        eff_default_id = cfg_def if any(a["id"] == cfg_def for a in u_accs) else (u_accs[0]["id"] if u_accs else "")
         sig = json.dumps(
             [(a["id"], a["label"], a["browser_mode"], a["cdp_port"], a["cdp_reachable"], a.get("standby_ready", False),
               a["mcp_ready"], a["downgrade_reason"], a["cooldown_sec"] // 10, a["cooldown_task_sec"] // 10,
               a["cooldown_chat_sec"] // 10, a["session_preset"], a["mcp_status"], a["mcp_tool_calls"],
-              a["is_executing"], a.get("skills_count")) for a in u_accs],
+              a["is_executing"], a.get("skills_count"), eff_default_id) for a in u_accs],
             sort_keys=True,
         )
         if sig == self._last_delegate_acc_sig:
@@ -652,8 +665,20 @@ class AccountsTabMixin:
             lc = QLabel(f"({chan_txt})")
             lc.setProperty("muted", "true")
             r1.addWidget(lc)
+            is_default = (acc_id == eff_default_id)
+            if is_default:
+                l_def = QLabel("★ 默认")
+                l_def.setStyleSheet(
+                    "color: #4ade80; font-weight: 700; padding: 1px 6px; "
+                    "border: 1px solid #166534; border-radius: 8px;"
+                )
+                r1.addWidget(l_def)
             r1.addStretch(1)
 
+            if not is_default:
+                b_def = QPushButton("设为默认")
+                b_def.clicked.connect(lambda _=False, aid=acc_id, lb=a["label"]: self._set_default_account(aid, lb))
+                r1.addWidget(b_def)
             b_open = QPushButton("启动并登录" if needs_login else "打开网页")
             if needs_login:
                 b_open.setProperty("variant", "green")
