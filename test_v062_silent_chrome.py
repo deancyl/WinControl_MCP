@@ -319,6 +319,61 @@ class TestSilentChromeFixes(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn(("Emulation.setFocusEmulationEnabled", {"enabled": True}), calls)
 
+    def test_prune_unused_tabs_respects_priority_and_protections(self) -> None:
+        tabs = [
+            {"id": "T_ACTIVE", "type": "page", "url": "https://gemini.google.com/u/0/app/active111"},
+            {"id": "T_FLOW_WARM", "type": "page", "url": "https://flow.google.com/project/p1"},
+            {"id": "T_HOME_KEEP", "type": "page", "url": "https://gemini.google.com/u/0/app"},
+            {"id": "T_AUTH", "type": "page", "url": "https://accounts.google.com/signin"},
+            {"id": "T_CONV_NEW", "type": "page", "url": "https://gemini.google.com/u/0/app/new222"},
+            {"id": "T_CONV_OLD", "type": "page", "url": "https://gemini.google.com/u/0/app/old333"},
+            {"id": "T_HOME_DUP", "type": "page", "url": "https://gemini.google.com/u/0/app"},
+            {"id": "T_BLANK", "type": "page", "url": "about:blank"},
+        ]
+        closed: list[str] = []
+        res = cdp_protocol.prune_unused_tabs(
+            9223,
+            max_tabs=5,
+            protect_ids={"T_ACTIVE"},
+            _http_get_json_fn=lambda _u, timeout=4.0: tabs,
+            _close_tab_fn=lambda _p, tid: (closed.append(tid) or True),
+        )
+        self.assertEqual(res, ["T_BLANK", "T_HOME_DUP", "T_CONV_OLD"])
+        self.assertEqual(closed, ["T_BLANK", "T_HOME_DUP", "T_CONV_OLD"])
+        for keep in ("T_ACTIVE", "T_FLOW_WARM", "T_HOME_KEEP", "T_AUTH", "T_CONV_NEW"):
+            self.assertNotIn(keep, closed)
+
+    def test_create_tab_in_background_prunes_to_leave_headroom(self) -> None:
+        tabs = [
+            {"id": "T1", "type": "page", "url": "https://gemini.google.com/u/0/app"},
+            {"id": "T2", "type": "page", "url": "https://gemini.google.com/u/0/app/c2"},
+            {"id": "T3", "type": "page", "url": "https://gemini.google.com/u/0/app/c3"},
+            {"id": "T4", "type": "page", "url": "https://gemini.google.com/u/0/app/c4"},
+            {"id": "T5", "type": "page", "url": "about:blank"},
+        ]
+        prune_calls: list[int] = []
+
+        def _fake_prune(port: int, **kwargs):
+            prune_calls.append(int(kwargs.get("max_tabs", 0)))
+            return ["T5"]
+
+        def _fake_get(url: str, timeout: float = 4.0):
+            if url.endswith("/json/version"):
+                return {"webSocketDebuggerUrl": "ws://127.0.0.1:9223/devtools/browser/B1"}
+            return tabs + [{"id": "T_BG_1", "type": "page", "url": "https://flow.google.com/", "webSocketDebuggerUrl": "ws://bg1"}]
+
+        with mock.patch.object(cdp_protocol, "prune_unused_tabs", side_effect=_fake_prune):
+            tab = cdp_protocol.create_tab_in_background(
+                9223,
+                "https://flow.google.com/",
+                background=True,
+                max_tabs=5,
+                _http_get_json_fn=_fake_get,
+                _cdp_cls=_FakeBrowserCdp,
+            )
+        self.assertIsNotNone(tab)
+        self.assertEqual(prune_calls, [4])
+
 
 if __name__ == "__main__":
     unittest.main()

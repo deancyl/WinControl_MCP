@@ -1757,3 +1757,9 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                 rel_slot_fn(task_id)
             except Exception:
                 pass
+        if ctx.port and int(ctx.port) > 0:
+            try:
+                import cdp_protocol
+                cdp_protocol.prune_unused_tabs(ctx.port, max_tabs=cdp_protocol.DEFAULT_MAX_TABS_PER_PORT)
+            except Exception:
+                pass

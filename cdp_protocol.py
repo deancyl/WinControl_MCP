@@ -776,11 +776,116 @@ class CdpClient:
         self.ws.close()
 
 
+DEFAULT_MAX_TABS_PER_PORT = 5
+
+
+def _is_gemini_home_url(url: str) -> bool:
+    u = (url or "").strip().lower().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    return u.endswith("gemini.google.com/app") or bool(re.search(r"gemini\.google\.com/u/\d+/app$", u))
+
+
+def _is_gemini_conv_url(url: str) -> bool:
+    u = (url or "").strip().lower().split("?", 1)[0].split("#", 1)[0]
+    return bool(re.search(r"gemini\.google\.com(?:/u/\d+)?/app/[0-9a-zA-Z_-]+", u))
+
+
+def _default_close_tab_http(port: int, target_id: str, timeout: float = 2.5) -> bool:
+    if not port or int(port) <= 0 or not target_id:
+        return False
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{int(port)}/json/close/{target_id}", method="GET")
+        with runtime_common.no_proxy_urlopen(req, timeout=min(float(timeout), 2.5)):
+            return True
+    except Exception:
+        return False
+
+
+def prune_unused_tabs(
+    port: int,
+    *,
+    max_tabs: int = DEFAULT_MAX_TABS_PER_PORT,
+    protect_ids: set[str] | None = None,
+    protect_urls: set[str] | None = None,
+    timeout: float = 4.0,
+    _http_get_json_fn: Callable[..., Any] | None = None,
+    _close_tab_fn: Callable[[int, str], bool] | None = None,
+) -> list[str]:
+    """Silently close confirmed disposable tabs so total page tabs stay within `max_tabs`.
+
+    Never brings Chrome to the foreground, never closes the last remaining tab, and never
+    touches protected IDs/URLs or non-disposable user sites (e.g. `accounts.google.com`).
+    Keeps at most 1 warm `flow.google.com/project/` tab and 1 Gemini home tab when present.
+    """
+    limit = int(max_tabs or 0)
+    if limit <= 0 or not port or int(port) <= 0:
+        return []
+    get_json = _http_get_json_fn or _http_get_json
+    close_fn = _close_tab_fn or (lambda p, tid: _default_close_tab_http(p, tid, timeout=timeout))
+    base = f"http://127.0.0.1:{int(port)}"
+    try:
+        targets = get_json(f"{base}/json/list", timeout=min(float(timeout), 4.0))
+    except Exception:
+        return []
+    if not isinstance(targets, list):
+        return []
+    pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page" and t.get("id")]
+    if len(pages) <= limit:
+        return []
+
+    protected = {str(x) for x in (protect_ids or set()) if x}
+    prot_urls = {u.strip() for u in (protect_urls or set()) if u and u.strip()}
+
+    kept_flow_proj = False
+    kept_gemini_home = False
+    for t in pages:
+        tid = str(t.get("id") or "")
+        url = str(t.get("url") or "").strip()
+        low = url.lower()
+        if any(pu in url for pu in prot_urls):
+            protected.add(tid)
+        if not kept_flow_proj and "flow.google.com/project/" in low:
+            protected.add(tid)
+            kept_flow_proj = True
+        if not kept_gemini_home and _is_gemini_home_url(url):
+            protected.add(tid)
+            kept_gemini_home = True
+
+    # Chrome returns /json/list most-recently-active first; iterate reversed so oldest go first.
+    buckets: list[list[str]] = [[], [], [], []]
+    for t in reversed(pages):
+        tid = str(t.get("id") or "")
+        if tid in protected:
+            continue
+        url = str(t.get("url") or "").strip()
+        low = url.lower()
+        if not low or low.startswith("about:blank") or low.startswith("chrome://newtab"):
+            buckets[0].append(tid)
+        elif _is_gemini_home_url(url):
+            buckets[1].append(tid)
+        elif _is_gemini_conv_url(url):
+            buckets[2].append(tid)
+        elif "flow.google.com" in low:
+            buckets[3].append(tid)
+
+    closed: list[str] = []
+    remaining = len(pages)
+    for bucket in buckets:
+        for tid in bucket:
+            if remaining <= limit or remaining <= 1:
+                return closed
+            if close_fn(int(port), tid):
+                closed.append(tid)
+                remaining -= 1
+    return closed
+
+
 def create_tab_in_background(
     port: int,
     url: str,
     *,
     background: bool = True,
+    max_tabs: int | None = DEFAULT_MAX_TABS_PER_PORT,
+    protect_ids: set[str] | None = None,
     timeout: float = 8.0,
     _http_get_json_fn: Callable[..., Any] | None = None,
     _http_put_json_fn: Callable[..., Any] | None = None,
@@ -794,6 +899,18 @@ def create_tab_in_background(
     put_json = _http_put_json_fn or _http_put_json
     client_cls = _cdp_cls or CdpClient
     base = f"http://127.0.0.1:{int(port)}"
+
+    if max_tabs is not None and int(max_tabs) > 0:
+        try:
+            prune_unused_tabs(
+                port,
+                max_tabs=max(1, int(max_tabs) - 1),
+                protect_ids=protect_ids,
+                timeout=min(float(timeout), 4.0),
+                _http_get_json_fn=get_json,
+            )
+        except Exception:
+            pass
 
     # Prefer browser-level Target.createTarget with background=True so Windows does not activate/restore Chrome.
     browser_ws = ""

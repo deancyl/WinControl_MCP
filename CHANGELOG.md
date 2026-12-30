@@ -4,6 +4,27 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.8] - 2026-12-30
+
+### 新增单端口默认 5 标签页上限与静默自动回收 (`cdp_protocol.py`, `worker_executor.py`, `test_v062_silent_chrome.py`)
+- **白话**：防止长时间使用后托管 Chrome 堆积大量无用的历史会话页或空白页，占用内存并影响后台调度。现在单端口默认上限 **5 个标签页**：每次新建标签页前与任务结束后都会在后台静默检查，超出时自动从旧到新回收确认无用的空白页、重复首页和历史会话页；绝不弹出浏览器窗口，也绝不误关活跃任务页、热 Flow 项目页或用户登录页。
+- **技术细节**：
+  - **`cdp_protocol.py`**：
+    - 新增常量 `DEFAULT_MAX_TABS_PER_PORT = 5` 与 `prune_unused_tabs(...)`（纯 HTTP `no_proxy_urlopen`，绝不调用 `Page.bringToFront` / `Browser.setWindowBounds`）；
+    - 自动保护传入的 `protect_ids`/`protect_urls`、1 个热 `flow.google.com/project/` 页、1 个 Gemini 首页，以及非可丢弃用户页面（如登录页）；
+    - 按 `about:blank`/新标签页 → 多余 Gemini 首页 → 历史 Gemini 会话页 → 多余 Flow 页的优先级从旧到新回收，且永不关闭最后一个标签页；
+    - `create_tab_in_background(...)` 新建标签页前自动调用 `prune_unused_tabs(..., max_tabs=max_tabs - 1)` 预留空位。
+  - **`worker_executor.py`**：`run_worker()` 的 `finally:` 释放租约与槽位后自动执行一次 `cdp_protocol.prune_unused_tabs(ctx.port, max_tabs=5)`。
+  - **`test_v062_silent_chrome.py`**：新增 `test_prune_unused_tabs_respects_priority_and_protections` 与 `test_create_tab_in_background_prunes_to_leave_headroom`。
+
+### 回归测试与实机验收
+- `py_compile`（`runtime_common.py`, `cdp_protocol.py`, `worker_executor.py`, `test_v062_silent_chrome.py`）退出码 `0`；
+- `unittest`（`test_v054_scheme_a`, `test_v062_silent_chrome`, `test_v062_flow_opt`, `test_v063_omni_studio`, `test_v067_multi_account_dedup`）全部通过；
+- 实机静默清理验证：托管 Chrome 标签页从 `13` 页自动回收至 `5` 页，全程保持 `windowState="minimized"` 零弹窗。
+- `SKILL_VERSION` 保持 `0.6.3`（无 Skill 契约或 CLI 参数变更，已接入宿主端无需重装）。
+
+---
+
 ## [v0.6.7] - 2026-12-30
 
 ### 新增默认账号切换、Flow 限额自动切号、批量 SHA-256 去重与定期刷新标签页 (`delegate_cli.py`, `qt_tab_accounts.py`, `cdp_flow.py`, `studio_runner.py`, `test_v067_multi_account_dedup.py`)
