@@ -483,6 +483,131 @@ class TestSilentChromeFixes(unittest.TestCase):
         self.assertEqual(reason, "")
         self.assertTrue(any("b.click()" in e for e in eval_calls))
 
+    def test_select_model_falls_back_to_dom_click_and_swallows_escape_timeout(self) -> None:
+        dom_clicks: list[str] = []
+
+        class _TimeoutModelCdp:
+            def ensure_focus_emulation(self) -> bool:
+                return True
+
+            def mouse_click(self, x: float, y: float) -> None:
+                raise TimeoutError("mocked model click timeout")
+
+            def press_key(self, key: str, code: str = "", windows_vk: int = 0, modifiers: int = 0) -> None:
+                raise TimeoutError("mocked escape timeout")
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                if "elementFromPoint" in expr:
+                    dom_clicks.append(expr)
+                    return True
+                if "pickerPoint" in expr:
+                    return {"ok": True, "pickerPoint": {"x": 200, "y": 60}, "pickerText": "Auto"}
+                return [
+                    {"text": "Deeper analysis Neon", "checked": False, "disabled": False, "x": 220, "y": 140},
+                ]
+
+        resolved, menu_open = cdp_driver._select_model_on_page(
+            _TimeoutModelCdp(),
+            cdp_driver.load_selectors(),
+            ["Neon"],
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(resolved, "Deeper analysis Neon")
+        self.assertFalse(menu_open)
+        self.assertEqual(len(dom_clicks), 2)
+
+    def test_submit_with_verification_dom_fallback_polls_until_submitted(self) -> None:
+        probe_calls = {"n": 0}
+        dom_clicked = {"ok": False}
+
+        class _SlowSubmitCdp:
+            def ensure_focus_emulation(self) -> bool:
+                return True
+
+            def mouse_click(self, x: float, y: float) -> None:
+                raise TimeoutError("mocked send click timeout")
+
+            def press_key(self, key: str, code: str = "", windows_vk: int = 0, modifiers: int = 0) -> None:
+                raise TimeoutError("mocked enter timeout")
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                if "Send message" in expr or "sendSels" in expr:
+                    if "PointerEvent" in expr:
+                        dom_clicked["ok"] = True
+                        return True
+                    return {"x": 960, "y": 470, "disabled": False}
+                if "cdk-overlay-pane" in expr:
+                    return False
+                if "editorTextLen" in expr or expr == "PROBE":
+                    probe_calls["n"] += 1
+                    if probe_calls["n"] == 1:
+                        return {"editorTextLen": 433, "isGenerating": False, "responseCount": 0, "userCount": 0}
+                    return {"editorTextLen": 0, "isGenerating": True, "responseCount": 0, "userCount": 1}
+                return {"x": 960, "y": 470, "disabled": False}
+
+        ok, st = cdp_driver._submit_with_verification(
+            _SlowSubmitCdp(),
+            selectors=cdp_driver.load_selectors(),
+            probe_js="PROBE",
+            baseline_responses=0,
+            baseline_users=0,
+            had_conv_id=False,
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(dom_clicked["ok"])
+        self.assertTrue(ok)
+        self.assertEqual(probe_calls["n"], 2)
+        self.assertTrue(st.get("isGenerating"))
+
+    def test_run_gemini_web_turn_converts_prepare_timeout_to_cdp_renderer_timeout(self) -> None:
+        class _DummyCdp:
+            def close(self) -> None:
+                pass
+
+        with mock.patch.object(cdp_driver, "_prepare_turn_session", side_effect=TimeoutError("timed out")):
+            res = cdp_driver.run_gemini_web_turn(
+                ws_url="ws://127.0.0.1:9223/devtools/page/ZOMBIE",
+                prompt="hello",
+                nonce="n1",
+                cdp_factory=lambda _: _DummyCdp(),
+                sleep_fn=lambda _: None,
+            )
+        self.assertEqual(res.get("status"), "failed")
+        self.assertEqual(res.get("error_code"), "cdp_renderer_timeout")
+
+    def test_self_heal_retries_cdp_renderer_timeout_and_closes_stale_tab(self) -> None:
+        import delegate_cli
+
+        opened: list[bool] = []
+        closed: list[str] = []
+        seq_tabs = iter([
+            {"id": "T_BAD", "webSocketDebuggerUrl": "ws://bad"},
+            {"id": "T_GOOD", "webSocketDebuggerUrl": "ws://good"},
+        ])
+        seq_turns = iter([
+            {"status": "failed", "exit_code": 1, "error_code": "cdp_renderer_timeout", "error": "timed out"},
+            {"status": "completed", "exit_code": 0, "resolved_ui_mode": "task", "reply": "ok"},
+        ])
+
+        res = delegate_cli._run_turn_with_self_heal(
+            acc_id="acc1",
+            strategy={
+                "ui_mode": "task",
+                "thinking_level": "task_native",
+                "max_wait_sec": 60,
+                "idle_timeout_sec": 30,
+            },
+            model_cands=["Neon"],
+            open_tab_fn=lambda req_new: (opened.append(req_new) or next(seq_tabs)),
+            run_turn_fn=lambda **_: next(seq_turns),
+            set_cooldown_fn=lambda *_: None,
+            close_tab_fn=lambda tb: closed.append(str(tb.get("id") or "")),
+        )
+        self.assertEqual(res.get("status"), "completed")
+        self.assertEqual(res.get("mode_escalated_reason"), "cdp_renderer_timeout_cold_retry")
+        self.assertEqual(closed, ["T_BAD"])
+        self.assertEqual(opened, [False, True])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -221,6 +221,7 @@ def _run_turn_with_self_heal(
     is_resume: bool = False,
     cooldown_channel: str = "",
     can_retry_send_not_submitted_fn: Callable[[], bool] | None = None,
+    close_tab_fn: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one Gemini Web turn with bounded (max 1) Strategy-A self-healing escalation & per-mode cooldowns."""
     def _emit(msg: str) -> None:
@@ -257,18 +258,27 @@ def _run_turn_with_self_heal(
     actual_mode = str(turn.get("resolved_ui_mode") or ui_mode)
     escalated_reason = ""
 
-    # 0. send_not_submitted -> bounded (max 1) cold-new-tab retry when strictly confirmed not dispatched
-    if (
-        not is_resume
-        and turn.get("status") == "failed"
-        and turn.get("error_code") == "send_not_submitted"
-        and (can_retry_send_not_submitted_fn is None or bool(can_retry_send_not_submitted_fn()))
-    ):
-        escalated_reason = "send_not_submitted_cold_retry"
-        _emit("首轮提示词未成功提交（send_not_submitted，且已确认零网关调用），冷开新页单次自愈重试。")
-        cold_tab = open_tab_fn(True)
+    # 0. send_not_submitted / cdp_renderer_timeout -> bounded (max 2) cold-new-tab retry when strictly confirmed not dispatched
+    cur_tab = tab
+    for _retry_idx in range(2):
+        err_code = str(turn.get("error_code") or "")
+        if not (
+            not is_resume
+            and turn.get("status") == "failed"
+            and err_code in ("send_not_submitted", "cdp_renderer_timeout")
+            and (can_retry_send_not_submitted_fn is None or bool(can_retry_send_not_submitted_fn()))
+        ):
+            break
+        escalated_reason = f"{err_code}_cold_retry"
+        _emit(f"首轮遭遇 {err_code}（已确认零网关调用），关闭异常标签页并冷开新页自愈重试（第 {_retry_idx + 1}/2 次）。")
+        if close_tab_fn is not None and isinstance(cur_tab, dict) and cur_tab:
+            try:
+                close_tab_fn(cur_tab)
+            except Exception:
+                pass
+        cur_tab = open_tab_fn(True)
         turn = run_turn_fn(
-            ws_url=str(cold_tab["webSocketDebuggerUrl"]),
+            ws_url=str(cur_tab["webSocketDebuggerUrl"]),
             ui_mode=ui_mode,
             thinking_level=thinking_level,
             model_candidates=list(model_cands),
@@ -280,10 +290,10 @@ def _run_turn_with_self_heal(
         if page_fb2 == "task_quota_disabled":
             set_cooldown_fn(f"account:{acc_id}:task", 600, "task_quota_disabled")
         actual_mode = str(turn.get("resolved_ui_mode") or ui_mode)
-        if turn.get("status") not in ("rate_limited",) and turn.get("error_code") != "chat_pending_stall":
-            turn["ui_mode_fallback_reason"] = combined_fb
-            turn["mode_escalated_reason"] = escalated_reason
-            return turn
+    if escalated_reason and turn.get("status") not in ("rate_limited",) and turn.get("error_code") != "chat_pending_stall":
+        turn["ui_mode_fallback_reason"] = combined_fb
+        turn["mode_escalated_reason"] = escalated_reason
+        return turn
 
     # 1. Rate-limit handling: per-(account, mode/channel) cooldown + optional single fallback Task -> Chat
     if turn.get("status") == "rate_limited":

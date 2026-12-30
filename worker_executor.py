@@ -617,6 +617,7 @@ def _maybe_failover_worker_account(
         is_resume=ctx.is_resume_turn,
         cooldown_channel="image" if ctx.exec_mode == "image_gen" else "",
         can_retry_send_not_submitted_fn=cbs["can_retry_send"],
+        close_tab_fn=lambda tb: (_cli().cdp_protocol._default_close_tab_http(ctx.port, str(tb.get("id") or "")) if tb.get("id") else None),
     )
     turn["account_failover_from"] = prev_acc_id
     return turn
@@ -1643,6 +1644,7 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                 is_resume=ctx.is_resume_turn,
                 cooldown_channel="image" if exec_mode == "image_gen" else "",
                 can_retry_send_not_submitted_fn=cbs["can_retry_send"],
+                close_tab_fn=lambda tb: (_cli().cdp_protocol._default_close_tab_http(ctx.port, str(tb.get("id") or "")) if tb.get("id") else None),
             )
             turn = _maybe_failover_worker_account(
                 ctx, cfg, task, args, gw, turn,

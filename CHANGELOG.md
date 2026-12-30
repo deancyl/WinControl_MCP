@@ -4,6 +4,28 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.10] - 2026-12-30
+
+### 根治静默后台 Chrome 渲染器挂起超时与 Send 兜底误判 (`cdp_driver.py`, `delegate_cli.py`, `worker_executor.py`, `test_v062_silent_chrome.py`)
+- **白话**：彻底修复了在默认不弹浏览器（后台最小化）连续委派任务时，偶发“提示词填好了但发送误判失败（`send_not_submitted`）”或“后台新标签页卡死报 `timed out`”的问题。现在即使某个后台新标签页的渲染器偶发无响应，程序也会自动识别、静默关闭这个坏标签页并重开新页自愈重试，全程保持浏览器最小化不抢焦点。
+- **技术细节**：
+  - **`cdp_driver.py`**：
+    - `_select_model_on_page()` 与 `_select_thinking_level_on_page()` 补齐 `_enable_silent_background_focus(cdp)`、安全 DOM 点击兜底（`_safe_dom_click_point`）与 `_safe_escape_key`（吞掉 `Escape` 超时避免裸 `TimeoutError`）；
+    - `_submit_with_verification()` 入口确保焦点模拟，原子 DOM 点击兜底派发完整 `PointerEvent`/`MouseEvent` 序列并由单次 `0.95s` 校验升级为最多 `8 × 0.5s` 轮询，消除后台慢清空导致的误判；
+    - `run_gemini_web_turn()` 对 `_prepare_turn_session()` 和 `_submit_turn_prompt()` 捕获 `TimeoutError` 并转为结构化 `error_code: "cdp_renderer_timeout"`，不再裸穿透绕过自愈逻辑。
+  - **`delegate_cli.py` & `worker_executor.py`**：
+    - `_run_turn_with_self_heal()` 新增可选 `close_tab_fn` 参数，将 `# 0` 冷启动重试扩展为支持 `("send_not_submitted", "cdp_renderer_timeout")`、最多 `2` 次的闭环自愈（重试前先静默关闭异常旧标签页，不占用 5 页上限）；
+    - `worker_executor.py` 主调用与 failover 调用均接入 `cdp_protocol._default_close_tab_http(...)`。
+  - **`test_v062_silent_chrome.py`**：新增 4 条回归单测覆盖模型选择器 DOM 兜底与 `Escape` 超时容错、慢提交轮询校验、`cdp_renderer_timeout` 结构化转换及自动关页自愈重试。
+
+### 回归测试与实机验收
+- `py_compile` 退出码 `0`；
+- `unittest`（9 个回归套件，含 `test_v061_multitask`）**`115/115 OK`**（`11.492s`）；
+- 重启托管 Chrome 确认已加载 4 个防后台节流启动参数，并连续执行 2 次无 `--show-browser` 的 `--mode auto` 静默委派闭环验收：**`2/2` 全绿通过**（均为 `exit_code: 0`, `status: "completed"`, `ui_mode: "task"`, `model: "Deeper analysis Neon"`，耗时 `98s`/`129s`），结束后 `windowState="minimized"`、`page_tabs: 3 <= 5`。
+- `SKILL_VERSION` 保持 `0.6.3`（无 Skill 契约或 CLI 参数变更，已接入宿主端无需重装）。
+
+---
+
 ## [v0.6.9] - 2026-12-30
 
 ### 根治 Gemini Web 静默最小化后台委派与视频通道点击失效 (`cdp_driver.py`, `cdp_media.py`, `test_v062_silent_chrome.py`)

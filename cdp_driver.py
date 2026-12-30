@@ -1138,6 +1138,33 @@ def _select_ui_mode_on_page(
     return "chat", ""
 
 
+def _safe_escape_key(cdp: Any) -> None:
+    try:
+        cdp.press_key("Escape", "Escape", 27)
+    except TimeoutError:
+        pass
+
+
+def _safe_dom_click_point(cdp: Any, x: float, y: float) -> bool:
+    try:
+        return bool(
+            cdp.eval_js(
+                f"""(() => {{
+  const el = document.elementFromPoint({float(x)}, {float(y)});
+  if (!el) return false;
+  const target = el.closest ? (el.closest("button, [role='menuitem'], [role='menuitemradio'], [role='option'], mat-option") || el) : el;
+  try {{ target.focus && target.focus(); }} catch (_) {{}}
+  target.click();
+  return true;
+}})()""",
+                await_promise=False,
+                timeout=4.0,
+            )
+        )
+    except Exception:
+        return False
+
+
 def _select_model_on_page(
     cdp: Any,
     selectors: dict[str, list[str]],
@@ -1161,11 +1188,13 @@ def _select_model_on_page(
     pt = sel_info["pickerPoint"]
     picker_text = str(sel_info.get("pickerText", "") or "")
 
+    _enable_silent_background_focus(cdp)
     try:
         cdp.mouse_click(float(pt["x"]), float(pt["y"]))
     except TimeoutError as exc:
-        sys.stderr.write(f"[cdp_driver] WARN: model picker mouse_click timed out: {exc}\n")
-        return picker_text, False
+        sys.stderr.write(f"[cdp_driver] WARN: model picker mouse_click timed out, falling back to DOM click: {exc}\n")
+        if not _safe_dom_click_point(cdp, float(pt["x"]), float(pt["y"])):
+            return picker_text, False
     sleep_fn(0.55)
     opts = cdp.eval_js(_list_model_options_js(selectors.get("model_menu_items")), await_promise=False, timeout=5.0) or []
     if not isinstance(opts, list):
@@ -1183,19 +1212,20 @@ def _select_model_on_page(
             resolved = str(matched.get("text", c))
             if matched.get("checked"):
                 if not keep_menu_open:
-                    cdp.press_key("Escape", "Escape", 27)
+                    _safe_escape_key(cdp)
                     sleep_fn(0.2)
                     return resolved, False
                 return resolved, True
             try:
                 cdp.mouse_click(float(matched["x"]), float(matched["y"]))
             except TimeoutError as exc:
-                sys.stderr.write(f"[cdp_driver] WARN: model option mouse_click timed out: {exc}\n")
-                return picker_text, False
+                sys.stderr.write(f"[cdp_driver] WARN: model option mouse_click timed out, falling back to DOM click: {exc}\n")
+                if not _safe_dom_click_point(cdp, float(matched["x"]), float(matched["y"])):
+                    return picker_text, False
             sleep_fn(0.45)
             return resolved, False
 
-    cdp.press_key("Escape", "Escape", 27)
+    _safe_escape_key(cdp)
     sleep_fn(0.25)
     return picker_text, False
 
@@ -1212,7 +1242,7 @@ def _select_thinking_level_on_page(
     lvl = (level or "").strip().lower()
     if lvl not in _THINKING_LEVEL_PATTERNS:
         if menu_already_open:
-            cdp.press_key("Escape", "Escape", 27)
+            _safe_escape_key(cdp)
             sleep_fn(0.2)
         return ""
 
@@ -1229,6 +1259,7 @@ def _select_thinking_level_on_page(
         if not sel_info.get("ok") or not sel_info.get("pickerPoint"):
             return ""
         pt = sel_info["pickerPoint"]
+        _enable_silent_background_focus(cdp)
         try:
             cdp.mouse_click(float(pt["x"]), float(pt["y"]))
         except TimeoutError as exc:
@@ -1247,18 +1278,19 @@ def _select_thinking_level_on_page(
             if not pat.search(txt):
                 continue
             if it.get("checked"):
-                cdp.press_key("Escape", "Escape", 27)
+                _safe_escape_key(cdp)
                 sleep_fn(0.2)
-                cdp.press_key("Escape", "Escape", 27)
+                _safe_escape_key(cdp)
                 sleep_fn(0.15)
                 return lvl
+            _enable_silent_background_focus(cdp)
             try:
                 cdp.mouse_click(float(it["x"]), float(it["y"]))
             except TimeoutError as exc:
                 sys.stderr.write(f"[cdp_driver] WARN: thinking item mouse_click timed out: {exc}\n")
                 return ""
             sleep_fn(0.4)
-            cdp.press_key("Escape", "Escape", 27)
+            _safe_escape_key(cdp)
             sleep_fn(0.15)
             return lvl
         return ""
@@ -1275,6 +1307,7 @@ def _select_thinking_level_on_page(
         None,
     )
     if trigger:
+        _enable_silent_background_focus(cdp)
         try:
             if hasattr(cdp, "mouse_move"):
                 cdp.mouse_move(float(trigger["x"]), float(trigger["y"]))
@@ -1298,9 +1331,9 @@ def _select_thinking_level_on_page(
         if picked:
             return picked
 
-    cdp.press_key("Escape", "Escape", 27)
+    _safe_escape_key(cdp)
     sleep_fn(0.2)
-    cdp.press_key("Escape", "Escape", 27)
+    _safe_escape_key(cdp)
     sleep_fn(0.15)
     return ""
 
@@ -1624,6 +1657,7 @@ def _submit_with_verification(
     allow_foreground: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """Wait for Send button readiness and run up to 3 Click/Enter attempts with 4-way submission verification."""
+    _enable_silent_background_focus(cdp)
     # 1. Wait for send button to become enabled (e.g., while attachments finish uploading)
     ready_deadline = time.time() + max(1.0, float(send_ready_timeout))
     while time.time() < ready_deadline:
@@ -1726,6 +1760,11 @@ def _submit_with_verification(
       const cls = (b.className || '').toString().toLowerCase();
       if (aria.includes('stop') || aria.includes('停止') || cls.includes('stop')) continue;
       if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+      try {{ b.focus && b.focus(); }} catch (_) {{}}
+      try {{ b.dispatchEvent(new PointerEvent('pointerdown', {{bubbles: true, cancelable: true}})); }} catch (_) {{}}
+      try {{ b.dispatchEvent(new MouseEvent('mousedown', {{bubbles: true, cancelable: true}})); }} catch (_) {{}}
+      try {{ b.dispatchEvent(new PointerEvent('pointerup', {{bubbles: true, cancelable: true}})); }} catch (_) {{}}
+      try {{ b.dispatchEvent(new MouseEvent('mouseup', {{bubbles: true, cancelable: true}})); }} catch (_) {{}}
       b.click();
       return true;
     }}
@@ -1737,10 +1776,11 @@ def _submit_with_verification(
         )
     )
     if clicked:
-        sleep_fn(0.95)
-        ok_sub, last_st = _is_submitted()
-        if ok_sub:
-            return True, last_st
+        for _ in range(8):
+            sleep_fn(0.5)
+            ok_sub, last_st = _is_submitted()
+            if ok_sub:
+                return True, last_st
 
     return False, last_st
 
@@ -2816,17 +2856,27 @@ def run_gemini_web_turn(
     cdp = cdp_factory(ws_url) if cdp_factory is not None else CdpClient(ws_url, timeout=10.0)
     network_image_requests: list[dict[str, str]] = []
     try:
-        probe, mode_meta, image_tool_activated, image_tool_detail, prep_err = _prepare_turn_session(
-            cdp, selectors, probe_js,
-            ui_mode=ui_mode, thinking_level=thinking_level, model_candidates=model_candidates,
-            attach_files=attach_files, strict_non_image_attach=strict_non_image_attach,
-            resume_existing=resume_existing,
-            expected_conversation_id=expected_conversation_id, media_mode=media_mode,
-            tool=tool, allow_tool_fallback=allow_tool_fallback,
-            allow_foreground=allow_foreground,
-            task_id=task_id, diag_dir=diag_dir, on_mode_resolved=on_mode_resolved,
-            on_awaiting_human=on_awaiting_human, sleep_fn=sleep_fn,
-        )
+        try:
+            probe, mode_meta, image_tool_activated, image_tool_detail, prep_err = _prepare_turn_session(
+                cdp, selectors, probe_js,
+                ui_mode=ui_mode, thinking_level=thinking_level, model_candidates=model_candidates,
+                attach_files=attach_files, strict_non_image_attach=strict_non_image_attach,
+                resume_existing=resume_existing,
+                expected_conversation_id=expected_conversation_id, media_mode=media_mode,
+                tool=tool, allow_tool_fallback=allow_tool_fallback,
+                allow_foreground=allow_foreground,
+                task_id=task_id, diag_dir=diag_dir, on_mode_resolved=on_mode_resolved,
+                on_awaiting_human=on_awaiting_human, sleep_fn=sleep_fn,
+            )
+        except TimeoutError as exc:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "cdp_renderer_timeout",
+                "error": f"后台标签页渲染器响应超时（{exc}）",
+                "reply": "",
+                "resolved_model": "",
+            }
         effective_prompt = prompt
         if isinstance(prep_err, dict) and prep_err.get("status") == "_attach_failed":
             if fallback_prompt_body:
@@ -2848,13 +2898,23 @@ def run_gemini_web_turn(
         if prep_err is not None or probe is None:
             return prep_err or {"status": "failed", "exit_code": 1, "error": "init_failed", "reply": "", "resolved_model": ""}
 
-        sub_st, baselines, reported_conv_url, sub_err = _submit_turn_prompt(
-            cdp, selectors, probe, probe_js, mode_meta,
-            prompt=effective_prompt, mention_app=mention_app, resume_existing=resume_existing,
-            media_mode=media_mode, allow_foreground=allow_foreground,
-            task_id=task_id, diag_dir=diag_dir,
-            on_conversation_url=on_conversation_url, sleep_fn=sleep_fn,
-        )
+        try:
+            sub_st, baselines, reported_conv_url, sub_err = _submit_turn_prompt(
+                cdp, selectors, probe, probe_js, mode_meta,
+                prompt=effective_prompt, mention_app=mention_app, resume_existing=resume_existing,
+                media_mode=media_mode, allow_foreground=allow_foreground,
+                task_id=task_id, diag_dir=diag_dir,
+                on_conversation_url=on_conversation_url, sleep_fn=sleep_fn,
+            )
+        except TimeoutError as exc:
+            return {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "cdp_renderer_timeout",
+                "error": f"后台标签页渲染器响应超时（{exc}）",
+                "reply": "",
+                "resolved_model": "",
+            }
         if sub_err is not None:
             return sub_err
 
