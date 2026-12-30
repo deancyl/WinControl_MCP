@@ -498,6 +498,7 @@ class TestStudioRunner(unittest.TestCase):
 class TestFlowTabSessionEnsureOpen(unittest.TestCase):
     def test_ensure_open_calls_delegate_cli_ensure_account_chrome(self) -> None:
         import delegate_cli
+        import worker_executor
 
         acc = {"id": "acc1", "label": "Primary", "cdp_port": 9223}
         cfg = {"delegate": {"chrome_path": r"C:\Chrome\chrome.exe"}}
@@ -508,6 +509,7 @@ class TestFlowTabSessionEnsureOpen(unittest.TestCase):
             mock.patch.object(delegate_cli, "get_accounts", return_value=[acc]),
             mock.patch.object(delegate_cli, "_ensure_account_chrome", return_value=(True, "ok")) as m_ensure,
             mock.patch.object(cdp_flow, "load_dedicated_flow_project_url", return_value="https://labs.google/fx/tools/flow/project/p1"),
+            mock.patch.object(studio_runner.cdp_protocol, "_http_get_json", return_value=[{"id": "tab-1"}]),
             mock.patch.object(cdp_flow, "open_or_reuse_flow_tab", return_value=fake_tab) as m_open,
             mock.patch.object(studio_runner.cdp_protocol, "CdpClient", return_value=_FakeCdp()),
         ):
@@ -522,6 +524,64 @@ class TestFlowTabSessionEnsureOpen(unittest.TestCase):
         self.assertEqual(kwargs.get("chrome_path"), r"C:\Chrome\chrome.exe")
         self.assertFalse(kwargs.get("visible"))
         m_open.assert_called_once()
+        self.assertFalse(m_open.call_args.kwargs.get("force_new_tab"))
+        self.assertFalse(sess._created_tab)
+
+        with mock.patch.object(worker_executor, "_close_cdp_tab_best_effort") as m_close:
+            sess.reset()
+            m_close.assert_not_called()
+
+        # Newly created tab must still be closed on reset()
+        sess2 = studio_runner._FlowTabSession(cfg=cfg, account="acc1", show_browser=False, reuse_tab=True)
+        fake_new = {"id": "tab-new", "webSocketDebuggerUrl": "ws://127.0.0.1:9223/devtools/page/tab-new"}
+        with (
+            mock.patch.object(delegate_cli, "get_accounts", return_value=[acc]),
+            mock.patch.object(delegate_cli, "_ensure_account_chrome", return_value=(True, "ok")),
+            mock.patch.object(cdp_flow, "load_dedicated_flow_project_url", return_value="https://labs.google/fx/tools/flow/project/p1"),
+            mock.patch.object(studio_runner.cdp_protocol, "_http_get_json", return_value=[{"id": "tab-1"}]),
+            mock.patch.object(cdp_flow, "open_or_reuse_flow_tab", return_value=fake_new),
+            mock.patch.object(studio_runner.cdp_protocol, "CdpClient", return_value=_FakeCdp()),
+        ):
+            ok2, _ = sess2._ensure_open()
+        self.assertTrue(ok2)
+        self.assertTrue(sess2._created_tab)
+        with mock.patch.object(worker_executor, "_close_cdp_tab_best_effort") as m_close2:
+            sess2.reset()
+            m_close2.assert_called_once_with(9223, fake_new)
+
+
+class TestNormalizeFlowTurnResult(unittest.TestCase):
+    def test_extracts_images_key_from_make_flow_result(self) -> None:
+        turn = cdp_flow._make_flow_result(
+            media_kind="image",
+            status="completed",
+            exit_code=0,
+            resolved_model="Nano Banana 3",
+            conv_url="https://flow.google.com/project/p1",
+            quoted_credits=0,
+            credit_balance=None,
+            submit_state="Accepted",
+            charged="no",
+            next_action="none",
+            items=[
+                {
+                    "path": r"D:\out\evergreen_m1_b03_slot1_raw.jpg",
+                    "width": 2048,
+                    "height": 1152,
+                    "source": "flow_download",
+                }
+            ],
+        )
+        self.assertNotIn("items", turn)
+        self.assertIn("images", turn)
+
+        norm = studio_runner._normalize_flow_turn_result(turn)
+        self.assertEqual(norm["status"], "completed")
+        self.assertEqual(norm["exit_code"], 0)
+        self.assertEqual(norm["path"], r"D:\out\evergreen_m1_b03_slot1_raw.jpg")
+        self.assertEqual(norm["width"], 2048)
+        self.assertEqual(norm["height"], 1152)
+        self.assertEqual(norm["download_source"], "flow_download")
 
 
 if __name__ == "__main__":

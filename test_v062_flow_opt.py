@@ -468,6 +468,70 @@ class TestFlowCoreOptimizationsV062(unittest.TestCase):
         self.assertFalse(res["images"][0]["degraded_thumbnail"])
         self.assertEqual(len(res["claimed_media_urls"]), 2)
 
+    def test_ensure_flow_workspace_waits_for_blank_and_handles_navigate_timeout(self) -> None:
+        ded_url = "https://flow.google.com/project/515f24c6-912c-4c16-84e0-54fcb30bc2b6"
+
+        # Case 1: about:blank commits on its own within blank_polls -> zero Page.navigate calls
+        navs_1: list[str] = []
+        polls_1 = {"n": 0}
+
+        class _CommittingCdp:
+            def send(self, method: str, params=None, timeout: float = 5.0):
+                if method == "Page.navigate":
+                    navs_1.append(str((params or {}).get("url") or ""))
+                return {}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                if "location.href" in expr:
+                    polls_1["n"] += 1
+                    return "about:blank" if polls_1["n"] <= 3 else ded_url
+                if "ProseMirror" in expr:
+                    return True
+                return {}
+
+        with mock.patch.object(cdp_flow, "_detect_flow_page_blocker", return_value=("", "")), \
+             mock.patch.object(cdp_flow, "dismiss_flow_overlays", return_value=False):
+            ok1, err1, url1 = cdp_flow._ensure_flow_workspace(
+                _CommittingCdp(),
+                dedicated_project_url=ded_url,
+                create_dedicated=True,
+                sleep_fn=lambda _: None,
+            )
+        self.assertTrue(ok1, err1)
+        self.assertEqual(url1, ded_url)
+        self.assertEqual(navs_1, [])
+
+        # Case 2: Page.navigate raises TimeoutError -> survives and succeeds once URL commits
+        navs_2: list[str] = []
+        polls_2 = {"n": 0}
+
+        class _TimeoutNavCdp:
+            def send(self, method: str, params=None, timeout: float = 5.0):
+                if method == "Page.navigate":
+                    navs_2.append(str((params or {}).get("url") or ""))
+                    raise TimeoutError("timed out")
+                return {}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 5.0):
+                if "location.href" in expr:
+                    polls_2["n"] += 1
+                    return ded_url if navs_2 else "https://flow.google.com/"
+                if "ProseMirror" in expr:
+                    return True
+                return {}
+
+        with mock.patch.object(cdp_flow, "_detect_flow_page_blocker", return_value=("", "")), \
+             mock.patch.object(cdp_flow, "dismiss_flow_overlays", return_value=False):
+            ok2, err2, url2 = cdp_flow._ensure_flow_workspace(
+                _TimeoutNavCdp(),
+                dedicated_project_url=ded_url,
+                create_dedicated=True,
+                sleep_fn=lambda _: None,
+            )
+        self.assertTrue(ok2, err2)
+        self.assertEqual(url2, ded_url)
+        self.assertEqual(navs_2, [ded_url])
+
 
 if __name__ == "__main__":
     unittest.main()

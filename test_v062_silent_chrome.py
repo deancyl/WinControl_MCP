@@ -147,6 +147,10 @@ class TestSilentChromeFixes(unittest.TestCase):
                 )
         self.assertTrue(ok, msg)
         self.assertIn("--start-minimized", captured["cmd"])
+        self.assertIn("--disable-features=CalculateNativeWinOcclusion", captured["cmd"])
+        self.assertIn("--disable-background-timer-throttling", captured["cmd"])
+        self.assertIn("--disable-renderer-backgrounding", captured["cmd"])
+        self.assertIn("--disable-backgrounding-occluded-windows", captured["cmd"])
         if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
             si = captured["kwargs"].get("startupinfo")
             self.assertIsNotNone(si, "Windows hidden launch must pass STARTUPINFO")
@@ -293,6 +297,27 @@ class TestSilentChromeFixes(unittest.TestCase):
         self.assertTrue(created)
         m_sk_bg.assert_called_once()
         self.assertTrue(m_sk_bg.call_args.kwargs.get("background"))
+
+    def test_ensure_window_visible_enables_focus_emulation_when_still_hidden(self) -> None:
+        calls: list[tuple[str, dict | None]] = []
+
+        class _OccludedCdp:
+            def send(self, method: str, params=None, timeout: float = 4.0):
+                calls.append((method, params))
+                if method == "Browser.getWindowForTarget":
+                    return {"windowId": 12}
+                return {}
+
+            def eval_js(self, expr: str, await_promise: bool = False, timeout: float = 4.0):
+                return {"vis": "hidden", "w": 1037, "h": 799}
+
+        cli = object.__new__(cdp_protocol.CdpClient)
+        fake = _OccludedCdp()
+        cli.send = fake.send  # type: ignore[method-assign]
+        cli.eval_js = fake.eval_js  # type: ignore[method-assign]
+        ok = cli.ensure_window_visible(sleep_fn=lambda _: None)
+        self.assertTrue(ok)
+        self.assertIn(("Emulation.setFocusEmulationEnabled", {"enabled": True}), calls)
 
 
 if __name__ == "__main__":

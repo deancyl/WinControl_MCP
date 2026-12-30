@@ -246,7 +246,13 @@ def open_or_reuse_flow_tab(
 
 
 def _enable_silent_background_focus(cdp: Any) -> None:
-    """Emulate focus on a silent background tab without popping/restoring the OS window."""
+    """Emulate focus on a background or occluded tab without popping/restoring the OS window."""
+    if hasattr(cdp, "ensure_focus_emulation"):
+        try:
+            cdp.ensure_focus_emulation()
+            return
+        except Exception:
+            pass
     try:
         cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=3.0)
     except Exception:
@@ -497,8 +503,15 @@ def _ensure_flow_workspace(
     dedicated_nav_started_at = 0.0
     navigated_home_for_create = False
     clicked_new_project = False
-    deadline = time.time() + 24.0
+    blank_polls = 0
+    deadline = time.time() + 36.0
     title_js = json.dumps(str(dedicated_title or DEFAULT_DEDICATED_PROJECT_TITLE).lower())
+
+    def _safe_navigate(nav_url: str) -> None:
+        try:
+            cdp.send("Page.navigate", {"url": nav_url}, timeout=20.0)
+        except TimeoutError:
+            pass
 
     def _composer_ready() -> bool:
         return bool(
@@ -513,7 +526,15 @@ def _ensure_flow_workspace(
         )
 
     while time.time() < deadline:
-        url = str(cdp.eval_js("location.href || ''", await_promise=False, timeout=5.0) or "")
+        try:
+            url = str(cdp.eval_js("location.href || ''", await_promise=False, timeout=5.0) or "")
+        except TimeoutError:
+            sleep_fn(0.8)
+            continue
+        if target_pid and (not url or url.startswith("about:blank")) and blank_polls < 10:
+            blank_polls += 1
+            sleep_fn(0.6)
+            continue
         err_code, err_msg = _detect_flow_page_blocker(cdp)
         if err_code:
             return False, err_code, err_msg
@@ -529,12 +550,12 @@ def _ensure_flow_workspace(
                 sleep_fn(0.8)
                 continue
             if not navigated_to_dedicated:
-                cdp.send("Page.navigate", {"url": dedicated_project_url}, timeout=10.0)
+                _safe_navigate(dedicated_project_url)
                 navigated_to_dedicated = True
                 dedicated_nav_started_at = time.time()
                 sleep_fn(1.5)
                 continue
-            if (time.time() - dedicated_nav_started_at) > 8.0:
+            if (time.time() - dedicated_nav_started_at) > 15.0:
                 target_pid = ""
             else:
                 sleep_fn(0.8)
@@ -552,7 +573,7 @@ def _ensure_flow_workspace(
                 if _flow_project_has_title(cdp, dedicated_title) and _composer_ready():
                     return True, "", url
                 if not navigated_home_for_create:
-                    cdp.send("Page.navigate", {"url": flow_home_url()}, timeout=10.0)
+                    _safe_navigate(flow_home_url())
                     navigated_home_for_create = True
                     sleep_fn(1.5)
                     continue
@@ -1155,6 +1176,7 @@ def _ensure_flow_window_visible(
     if not allow_foreground:
         # Read-only silent mode: NEVER call Browser.setWindowBounds(normal) or Page.bringToFront,
         # because restoring a minimized Chrome window on Windows pops it straight onto the desktop.
+        _enable_silent_background_focus(cdp)
         return
     if hasattr(cdp, "ensure_window_visible"):
         cdp.ensure_window_visible(sleep_fn=sleep_fn)
@@ -2066,8 +2088,7 @@ def run_flow_image_turn(
 
     try:
         _emit_submit(SubmitState.NOT_SENT)
-        if not allow_foreground:
-            _enable_silent_background_focus(cdp)
+        _enable_silent_background_focus(cdp)
         if skip_workspace_ensure:
             cur_href = ""
             try:
@@ -2420,6 +2441,7 @@ def run_flow_video_turn(
 
     try:
         _emit_submit(SubmitState.NOT_SENT)
+        _enable_silent_background_focus(cdp)
         cdp.send("Page.enable", timeout=5.0)
         cdp.send("Runtime.enable", timeout=5.0)
 

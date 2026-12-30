@@ -598,6 +598,7 @@ class _FlowTabSession:
         self.tab: dict[str, Any] | None = None
         self.cdp: cdp_protocol.CdpClient | None = None
         self.workspace_ready: bool = False
+        self._created_tab: bool = False
         self.claimed_keys: set[str] = set()
 
     def _resolve_account(self) -> tuple[dict[str, Any] | None, str]:
@@ -640,16 +641,25 @@ class _FlowTabSession:
             return False, ch_msg or f"账号 '{self.acc_id}' Chrome 未就绪"
 
         self.dedicated_url = cdp_flow.load_dedicated_flow_project_url(delegate_cli.RUNTIME_DIR, self.acc_id)
+        existing_ids: set[str] = set()
+        if self.reuse_tab:
+            try:
+                targets = cdp_protocol._http_get_json(f"http://127.0.0.1:{self.port}/json/list", timeout=3.0)
+                if isinstance(targets, list):
+                    existing_ids = {str(t.get("id") or "") for t in targets if isinstance(t, dict) and t.get("id")}
+            except Exception:
+                existing_ids = set()
         tab = cdp_flow.open_or_reuse_flow_tab(
             self.port,
             project_url=self.dedicated_url,
-            force_new_tab=True,
+            force_new_tab=not self.reuse_tab,
             allow_foreground=self.show_browser,
         )
         ws_url = str(tab.get("webSocketDebuggerUrl") or "") if isinstance(tab, dict) else ""
         if not ws_url:
             return False, "无法打开后台 Google Flow 标签页（flow_ui_unavailable）"
         self.tab = tab
+        self._created_tab = bool((not self.reuse_tab) or (str(tab.get("id") or "") not in existing_ids))
         self.cdp = cdp_protocol.CdpClient(ws_url, timeout=15.0)
         self.workspace_ready = False
         return True, ""
@@ -661,13 +671,14 @@ class _FlowTabSession:
             except Exception:
                 pass
             self.cdp = None
-        if self.tab is not None and self.port > 0:
+        if self.tab is not None and self.port > 0 and self._created_tab:
             try:
                 import worker_executor
                 worker_executor._close_cdp_tab_best_effort(self.port, self.tab)
             except Exception:
                 pass
-            self.tab = None
+        self.tab = None
+        self._created_tab = False
         self.workspace_ready = False
 
     def run_image(self, job: dict[str, Any], resolved_attaches: list[Path]) -> dict[str, Any]:
@@ -750,7 +761,12 @@ class _FlowTabSession:
 def _normalize_flow_turn_result(turn: dict[str, Any]) -> dict[str, Any]:
     """Normalize cdp_flow.run_flow_image_turn output into studio job result shape."""
     rc = int(turn.get("exit_code", 1 if turn.get("status") != "completed" else 0))
-    items = turn.get("items") if isinstance(turn.get("items"), list) else []
+    raw_items = turn.get("images")
+    if not isinstance(raw_items, list) or not raw_items:
+        raw_items = turn.get("videos")
+    if not isinstance(raw_items, list) or not raw_items:
+        raw_items = turn.get("items")
+    items = raw_items if isinstance(raw_items, list) else []
     first = items[0] if items and isinstance(items[0], dict) else {}
     path_str = str(first.get("path") or "")
     width = int(first.get("width") or 0)

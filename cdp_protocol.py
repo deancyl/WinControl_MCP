@@ -199,13 +199,14 @@ def launch_account_chrome(
         f"--user-data-dir={user_data_dir}",
         "--no-first-run",
         "--no-default-browser-check",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-features=CalculateNativeWinOcclusion",
         target_url,
     ]
     if not visible:
         cmd.insert(-1, "--start-minimized")
-        cmd.insert(-1, "--disable-background-timer-throttling")
-        cmd.insert(-1, "--disable-renderer-backgrounding")
-        cmd.insert(-1, "--disable-backgrounding-occluded-windows")
     popen_kwargs: dict[str, Any] = {"close_fds": True}
     if os.name == "nt":
         _det = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
@@ -623,6 +624,17 @@ class CdpClient:
         self._mouse_x, self._mouse_y = tx, ty
         self._has_mouse_pos = True
 
+    def ensure_focus_emulation(self) -> bool:
+        """Enable CDP focus emulation so input events succeed even when Chrome is minimized/occluded."""
+        if getattr(self, "_focus_emulation_enabled", False):
+            return True
+        try:
+            self.send("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=3.0)
+            self._focus_emulation_enabled = True
+            return True
+        except Exception:
+            return False
+
     def ensure_window_visible(self, *, sleep_fn: Callable[[float], None] = time.sleep) -> bool:
         """Bring tab to front and restore OS-minimized/tiny/hidden browser windows via standard CDP Browser domain."""
         try:
@@ -656,9 +668,14 @@ class CdpClient:
                 ) or {}
                 vis2 = str(vp2.get("vis") or "")
                 if vis2 and vis2 != "visible":
-                    sys.stderr.write(
-                        f"[cdp_driver] WARN: page still not visible after ensure_window_visible (vis={vis2})\n"
-                    )
+                    if self.ensure_focus_emulation():
+                        sys.stderr.write(
+                            f"[cdp_driver] WARN: page still not visible after ensure_window_visible (vis={vis2}, focus_emulation=on)\n"
+                        )
+                    else:
+                        sys.stderr.write(
+                            f"[cdp_driver] WARN: page still not visible after ensure_window_visible (vis={vis2})\n"
+                        )
             return True
         except Exception as exc:
             sys.stderr.write(f"[cdp_driver] WARN: ensure_window_visible failed: {exc}\n")

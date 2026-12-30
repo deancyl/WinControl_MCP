@@ -4,6 +4,34 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.6] - 2026-12-30
+
+### 修复批量生图结果误判、后台热标签页复用与隐藏窗口焦点模拟 (`studio_runner.py`, `cdp_protocol.py`, `cdp_flow.py`, `test_v062_flow_opt.py`, `test_v062_silent_chrome.py`, `test_v063_omni_studio.py`)
+- **白话**：彻底打通静默后台模式下 `wincontrol image --batch-file` / `wincontrol studio --manifest` 调用 Google Flow 批量生图的完整闭环。修复了 3 个隐藏根因：（1）出图已成功落盘却被误判为 `job_failed`；（2）最小化/被遮挡窗口下鼠标输入事件超时；（3）后台批量任务每次强开冷标签页导致卡在 `about:blank` 或重复导航超时。现在无需加 `--show-browser` 弹出浏览器即可稳定完成断点跳过、热标签页复用与 2K 原图下载。
+- **技术细节**：
+  - **`studio_runner.py`**：
+    - `_normalize_flow_turn_result()` 按 `"images"` → `"videos"` → `"items"` 顺序提取产出列表，修复与 `cdp_flow._make_flow_result()` 返回键名不一致导致的成功误判（`job_failed`）；
+    - `_FlowTabSession._ensure_open()` 在 `reuse_tab=True` 时改为 `force_new_tab=False` 优先复用已有热专属 Flow 标签页，并记录 `_created_tab`；`reset()` 仅关闭本次新建的标签页，避免误关已复用的热标签页。
+  - **`cdp_protocol.py`**：
+    - `CdpClient` 新增幂等 `ensure_focus_emulation()`（标准 CDP `Emulation.setFocusEmulationEnabled(enabled=True)`）；实测在最小化/被遮挡窗口下，开启后 `Input.dispatchMouseEvent` 从 `4.01s` 超时降至 `0.02s`，且不弹窗口；
+    - `ensure_window_visible()` 在 `vis != "visible"` 时自动启用焦点模拟；
+    - `launch_managed_chrome()` 对托管启动统一追加 `--disable-background-timer-throttling`、`--disable-renderer-backgrounding`、`--disable-backgrounding-occluded-windows`、`--disable-features=CalculateNativeWinOcclusion`（`--start-minimized` 仍仅在 `not visible` 时生效）。
+  - **`cdp_flow.py`**：
+    - `_enable_silent_background_focus(cdp)` 优先复用 `ensure_focus_emulation()`，并在 `_ensure_flow_window_visible`（静默分支）、`run_flow_image_turn` 与 `run_flow_video_turn` 中无条件启用（兼顾 `--show-browser` 仍被其它窗口遮挡的场景）；
+    - `_ensure_flow_workspace()` 在新建标签页仍处 `about:blank` 时先短等初始导航提交（避免重复下发 `Page.navigate`），并将导航超时提高至 `20s` 且安全捕获 `TimeoutError`（总等待窗口调整为 `36s`、回退窗口调整为 `15s`）。
+  - **测试补齐**：
+    - `test_v063_omni_studio.py`：新增 `TestNormalizeFlowTurnResult.test_extracts_images_key_from_make_flow_result`，并扩展 `TestFlowTabSessionEnsureOpen` 覆盖热标签页复用与新建/复用关闭策略；
+    - `test_v062_silent_chrome.py`：新增 `test_ensure_window_visible_enables_focus_emulation_when_still_hidden` 及启动参数断言；
+    - `test_v062_flow_opt.py`：新增 `test_ensure_flow_workspace_waits_for_blank_and_handles_navigate_timeout`。
+
+### 回归测试与实机闭环验收
+- `py_compile`（`runtime_common.py`, `studio_runner.py`, `cdp_protocol.py`, `cdp_flow.py`, `test_v062_flow_opt.py`, `test_v062_silent_chrome.py`, `test_v063_omni_studio.py`）退出码 `0`；
+- `unittest`（`test_v054_scheme_a`, `test_v057_flow_and_video`, `test_v062_flow_opt`, `test_v062_silent_chrome`, `test_v063_omni_studio`, `test_v063_studio_cli_skill`）全部通过；
+- **无 `--show-browser` 实机闭环 E2E**：2 任务批次中既有 2K 图经 `--resume` `0.0s` 跳过，新任务第 1 次尝试即完成（`50.6s`，`2720×1530`，`flow_card_download_button`，`degraded_thumbnail: false`，`exit_code: 0`）；全程托管 Chrome 保持 `windowState="minimized"`，零弹窗、零标签页泄漏。
+- `SKILL_VERSION` 保持 `0.6.3`（无 Skill 契约或 CLI 参数变更，已接入宿主端无需重装）。
+
+---
+
 ## [v0.6.5] - 2026-12-30
 
 ### 修复静默后台 Chrome 下 Google Flow 加载遮罩卡死 (`cdp_flow.py`, `cdp_protocol.py`, `test_v062_flow_opt.py`)
