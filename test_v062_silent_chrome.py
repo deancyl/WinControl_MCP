@@ -680,6 +680,95 @@ class TestSilentChromeFixes(unittest.TestCase):
             self.assertTrue(ok_vis)
             m_min_v.assert_not_called()
 
+    def test_restore_chrome_window_prefers_sorry_tab_and_restores_minimized(self) -> None:
+        calls: list[tuple[str, dict | None]] = []
+        front_titles: list[str] = []
+
+        class _RestoreCdp:
+            def __init__(self, ws_url: str, timeout: float = 2.5) -> None:
+                calls.append(("__connect__", {"ws_url": ws_url}))
+
+            def send(self, method: str, params=None, timeout: float = 2.5):
+                calls.append((method, params))
+                if method == "Browser.getWindowForTarget":
+                    return {"windowId": 42, "bounds": {"windowState": "minimized"}}
+                return {}
+
+            def close(self) -> None:
+                pass
+
+        fake_tabs = [
+            {
+                "id": "G1",
+                "type": "page",
+                "title": "Google Gemini",
+                "url": "https://gemini.google.com/u/0/app",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9223/devtools/page/G1",
+            },
+            {
+                "id": "S1",
+                "type": "page",
+                "title": "https://gemini.google.com/u/1/app",
+                "url": "https://www.google.com/sorry/index?continue=https://gemini.google.com/u/1/app",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9223/devtools/page/S1",
+            },
+        ]
+        ok = cdp_protocol.restore_chrome_window(
+            9223,
+            _http_get_json_fn=lambda *a, **k: fake_tabs,
+            _cdp_cls=_RestoreCdp,
+            _bring_front_fn=lambda t: (front_titles.append(t) or True),
+        )
+        self.assertTrue(ok)
+        self.assertIn(("__connect__", {"ws_url": "ws://127.0.0.1:9223/devtools/page/S1"}), calls)
+        self.assertIn(
+            ("Browser.setWindowBounds", {"windowId": 42, "bounds": {"windowState": "normal"}}),
+            calls,
+        )
+        self.assertIn(("Page.bringToFront", {}), calls)
+        if cdp_protocol.os.name == "nt":
+            self.assertEqual(front_titles, ["https://gemini.google.com/u/1/app"])
+
+    def test_launch_account_chrome_visible_reuse_calls_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            acc = {"id": "acc1", "cdp_port": 9229, "browser_mode": "managed_profile", "user_data_dir": td}
+            with mock.patch.object(cdp_protocol, "restore_chrome_window", return_value=True) as m_res:
+                ok, msg = cdp_protocol.launch_account_chrome(
+                    acc,
+                    chrome_path="C:/Chrome/chrome.exe",
+                    visible=True,
+                    _is_cdp_reachable_fn=lambda *a, **k: (True, {}),
+                )
+            self.assertTrue(ok)
+            self.assertIn("已唤起", msg)
+            m_res.assert_called_once_with(9229, timeout=2.5)
+
+    def test_launch_account_chrome_hidden_reuse_does_not_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            acc = {"id": "acc1", "cdp_port": 9229, "browser_mode": "managed_profile", "user_data_dir": td}
+            with mock.patch.object(cdp_protocol, "restore_chrome_window", return_value=True) as m_res:
+                ok, _ = cdp_protocol.launch_account_chrome(
+                    acc,
+                    chrome_path="C:/Chrome/chrome.exe",
+                    visible=False,
+                    _is_cdp_reachable_fn=lambda *a, **k: (True, {}),
+                )
+            self.assertTrue(ok)
+            m_res.assert_not_called()
+
+    def test_extract_human_needed_tasks(self) -> None:
+        import tray_app
+
+        tasks = [
+            {"task_id": "t_old", "account": "acc_a", "status": "needs_human", "created_at": 100.0},
+            {"task_id": "t_new_ok", "account": "acc_a", "status": "completed", "created_at": 200.0},
+            {"task_id": "t_b_nh", "account": "acc_b", "status": "needs_human", "created_at": 150.0},
+            {"task_id": "t_c_aw", "account": "acc_c", "status": "awaiting_human", "created_at": 120.0},
+        ]
+        got = tray_app._extract_human_needed_tasks(tasks)
+        got_ids = [t["task_id"] for t in got]
+        self.assertEqual(got_ids, ["t_c_aw", "t_b_nh"])
+
 
 if __name__ == "__main__":
     unittest.main()

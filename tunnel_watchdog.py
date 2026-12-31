@@ -209,7 +209,7 @@ def inspect_cloudflared_log(
 
 
 def probe_public_health(public_url: str, timeout_sec: float = 6.0) -> PublicHealthResult:
-    """Probe the configured public tunnel URL /health endpoint via tunnel_manager (no proxy)."""
+    """Probe public tunnel URL /health direct-first with system-proxy fallback on transport/TLS failure."""
     res = tunnel_manager.check_public_health(public_url, timeout=timeout_sec)
     ok = bool(res.get("ok", False))
     code = int(res.get("status_code", 0) or 0)

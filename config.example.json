@@ -61,6 +61,9 @@
       "Hydrogen",
       "Auto"
     ],
+    "min_task_interval_sec": 25,
+    "reuse_idle_tab": true,
+    "human_captcha_cooldown_sec": 300,
     "accounts": [
       {
         "id": "main_u7",

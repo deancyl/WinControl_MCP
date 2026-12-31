@@ -841,6 +841,24 @@ class SettingsTabMixin:
         br.addWidget(b_chr)
         g.addLayout(br, 8, 1)
 
+        g.addWidget(QLabel("防风控与热复用"), 9, 0)
+        pg = QHBoxLayout()
+        pg.addWidget(QLabel("连续任务最小间隔(秒):"))
+        self.ent_min_task_interval = QLineEdit()
+        self.ent_min_task_interval.setFixedWidth(56)
+        self.ent_min_task_interval.setPlaceholderText("25")
+        self.ent_min_task_interval.textEdited.connect(lambda: self._mark_dirty(restart=False))
+        pg.addWidget(self.ent_min_task_interval)
+        self.chk_reuse_idle_tab = QCheckBox("复用空闲 Gemini 标签页（页内点新对话，减少整页冷加载）")
+        self.chk_reuse_idle_tab.clicked.connect(lambda: self._mark_dirty(restart=False))
+        pg.addWidget(self.chk_reuse_idle_tab)
+        pg.addStretch(1)
+        g.addLayout(pg, 9, 1)
+        lpg = QLabel("批量连续执行时自动间隔防触发人机验证（填 0 关闭，单次任务不等待）；并发多任务自动开独立页不串话。")
+        lpg.setProperty("subtle", "true")
+        lpg.setWordWrap(True)
+        g.addWidget(lpg, 10, 1)
+
         pl.addLayout(g)
         pl.addStretch(1)
 
@@ -1558,6 +1576,13 @@ class SettingsTabMixin:
             cands = dcfg.get("default_model_candidates") or ["Neon", "Helium", "Carbon", "Hydrogen", "Auto"]
             self.ent_model_cands.setText(", ".join(str(x) for x in cands if str(x).strip()))
             self.ent_chrome_path.setText(str(dcfg.get("chrome_path", "") or "").strip())
+            try:
+                raw_min_iv = dcfg.get("min_task_interval_sec", 25)
+                min_iv_val = max(0, min(int(raw_min_iv if raw_min_iv is not None else 25), 300))
+            except (TypeError, ValueError):
+                min_iv_val = 25
+            self.ent_min_task_interval.setText(str(min_iv_val))
+            self.chk_reuse_idle_tab.setChecked(bool(dcfg.get("reuse_idle_tab", True)))
             img_eng = str(dcfg.get("image_engine") or "flow_first").strip().lower()
             if img_eng not in settings_presets.IMAGE_ENGINE_PRESETS:
                 img_eng = "flow_first"
@@ -1704,6 +1729,11 @@ class SettingsTabMixin:
             dcfg["chrome_path"] = chrome_p
         else:
             dcfg.pop("chrome_path", None)
+        try:
+            dcfg["min_task_interval_sec"] = max(0, min(int(self.ent_min_task_interval.text().strip()), 300))
+        except ValueError:
+            pass
+        dcfg["reuse_idle_tab"] = bool(self.chk_reuse_idle_tab.isChecked())
         dcfg["image_engine"] = settings_presets.IMAGE_ENGINE_LABEL_TO_CODE.get(
             self.opt_image_engine.currentText(), "flow_first"
         )

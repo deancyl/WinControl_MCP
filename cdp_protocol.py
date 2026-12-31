@@ -38,7 +38,9 @@ _CONV_ID_RE = re.compile(r"/app/([a-zA-Z0-9_-]{8,})")
 _BLANK_HOME_RE = re.compile(r"^https://gemini\.google\.com(/u/\d+)?/app/?(\?.*)?$", re.IGNORECASE)
 
 
-def gemini_app_url(authuser: int | None = None) -> str:
+def gemini_app_url(authuser: int | None = None, *, browser_mode: str = "") -> str:
+    if browser_mode == "managed_profile" and (authuser is None or int(authuser) == 0):
+        return "https://gemini.google.com/app"
     if authuser is not None and int(authuser) >= 0:
         return f"https://gemini.google.com/u/{int(authuser)}/app"
     return "https://gemini.google.com/app"
@@ -180,6 +182,92 @@ def minimize_chrome_window(
                 pass
 
 
+def restore_chrome_window(
+    port: int,
+    *,
+    preferred_url_substrings: tuple[str, ...] = ("/sorry/", "accounts.google.com", "gemini.google.com"),
+    wait_page_sec: float = 1.5,
+    timeout: float = 2.5,
+    _http_get_json_fn: Callable[..., Any] | None = None,
+    _cdp_cls: Callable[..., Any] | None = None,
+    _bring_front_fn: Callable[[str], bool] | None = None,
+) -> bool:
+    """Restore/un-minimize the Chrome window on `port` and focus the highest-priority tab."""
+    get_json = _http_get_json_fn or _http_get_json
+    client_cls = _cdp_cls or CdpClient
+    bring_front = _bring_front_fn or bring_chrome_window_to_front
+    base = f"http://127.0.0.1:{int(port)}"
+    deadline = time.time() + max(0.0, float(wait_page_sec))
+    pages: list[dict[str, Any]] = []
+    while True:
+        try:
+            targets = get_json(f"{base}/json/list", timeout=min(float(timeout), 2.5))
+            if isinstance(targets, list):
+                pages = [
+                    t
+                    for t in targets
+                    if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl")
+                ]
+        except Exception:
+            return False
+        if pages or time.time() >= deadline:
+            break
+        time.sleep(0.15)
+    if not pages:
+        return False
+
+    chosen: dict[str, Any] | None = None
+    for sub in preferred_url_substrings:
+        sub_l = str(sub).lower()
+        if not sub_l:
+            continue
+        for t in pages:
+            if sub_l in str(t.get("url") or "").lower():
+                chosen = t
+                break
+        if chosen is not None:
+            break
+    if chosen is None:
+        chosen = pages[0]
+
+    ws_url = str(chosen["webSocketDebuggerUrl"])
+    tab_title = str(chosen.get("title") or "").strip()
+
+    cdp = None
+    ok = False
+    try:
+        cdp = client_cls(ws_url, timeout=float(timeout))
+        win = cdp.send("Browser.getWindowForTarget", {}, timeout=float(timeout)) or {}
+        wid = win.get("windowId")
+        cur_state = str((win.get("bounds") or {}).get("windowState") or "").lower()
+        if cur_state == "minimized" and wid is not None:
+            cdp.send(
+                "Browser.setWindowBounds",
+                {"windowId": wid, "bounds": {"windowState": "normal"}},
+                timeout=float(timeout),
+            )
+        cdp.send("Page.bringToFront", {}, timeout=float(timeout))
+        ok = True
+    except Exception:
+        ok = False
+    finally:
+        if cdp is not None:
+            try:
+                cdp.close()
+            except Exception:
+                pass
+
+    if os.name == "nt":
+        try:
+            if bring_front(tab_title or "Chrome"):
+                ok = True
+            elif tab_title:
+                bring_front("Chrome")
+        except Exception:
+            pass
+    return ok
+
+
 def launch_account_chrome(
     account: dict[str, Any],
     *,
@@ -219,6 +307,11 @@ def launch_account_chrome(
                 )
                 if not isinstance(created, dict):
                     raise RuntimeError("create_tab_in_background returned empty")
+                if visible:
+                    try:
+                        restore_chrome_window(port, timeout=2.5)
+                    except Exception:
+                        pass
                 return True, f"已在主浏览器 (CDP:{port}) 打开 {target_url}"
             except Exception as exc:
                 return False, f"通过 CDP:{port} 打开标签页失败: {exc}"
@@ -249,6 +342,12 @@ def launch_account_chrome(
                 )
             except Exception:
                 pass
+        if visible:
+            try:
+                restore_chrome_window(port, timeout=2.5)
+            except Exception:
+                pass
+            return True, f"已唤起托管 Chrome (CDP:{port}) 窗口"
         return True, f"托管 Chrome (CDP:{port}) 已运行"
 
     cmd = [
@@ -1026,6 +1125,48 @@ def create_tab_in_background(
     return created if isinstance(created, dict) else None
 
 
+def find_reusable_gemini_tab(
+    port: int,
+    *,
+    exclude_tab_ids: set[str] | None = None,
+    timeout: float = 4.0,
+    _http_get_json_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any] | None:
+    """Find an idle healthy Gemini tab on `port` suitable for SPA-internal New-chat reuse."""
+    get_json = _http_get_json_fn or _http_get_json
+    try:
+        targets = get_json(f"http://127.0.0.1:{int(port)}/json/list", timeout=min(float(timeout), 4.0))
+    except Exception:
+        return None
+    if not isinstance(targets, list):
+        return None
+    excluded = {str(x) for x in (exclude_tab_ids or set()) if x}
+    candidates: list[dict[str, Any]] = []
+    for t in targets:
+        if not isinstance(t, dict) or t.get("type") != "page":
+            continue
+        tid = str(t.get("id") or "").strip()
+        ws = str(t.get("webSocketDebuggerUrl") or "").strip()
+        url = str(t.get("url") or "").strip()
+        low = url.lower()
+        if not tid or not ws or tid in excluded:
+            continue
+        if "gemini.google.com" not in low:
+            continue
+        if any(bad in low for bad in ("/sorry/", "accounts.google.com", "about:blank", "chrome://", "flow.google.com")):
+            continue
+        candidates.append(t)
+    # 1. Prefer a blank Gemini home tab
+    for t in candidates:
+        if is_blank_gemini_home(str(t.get("url") or "")):
+            return t
+    # 2. Fallback to the oldest healthy conversation tab (/json/list is MRU-first)
+    for t in reversed(candidates):
+        if _is_gemini_conv_url(str(t.get("url") or "")):
+            return t
+    return None
+
+
 def open_or_reuse_gemini_tab(
     port: int,
     authuser: int | None = None,
@@ -1043,10 +1184,39 @@ def open_or_reuse_gemini_tab(
     """
     get_json = _http_get_json_fn or _http_get_json
     put_json = _http_put_json_fn or _http_put_json
-    target_url = gemini_app_url(authuser)
+    target_url = gemini_app_url(authuser, browser_mode=browser_mode)
     slot_prefix = f"/u/{int(authuser)}/" if (authuser is not None and int(authuser) >= 0) else "/app"
+    targets: list[Any] | None = None
+    if browser_mode == "managed_profile" and authuser is not None and int(authuser) > 0:
+        try:
+            raw_t = get_json(f"http://127.0.0.1:{int(port)}/json/list", timeout=min(4.0, 2.5))
+            if isinstance(raw_t, list):
+                targets = raw_t
+                has_u0 = any(
+                    isinstance(t, dict)
+                    and t.get("type") == "page"
+                    and (
+                        "gemini.google.com/u/0/app" in str(t.get("url") or "").lower()
+                        or is_blank_gemini_home(str(t.get("url") or ""))
+                        and "/u/" not in str(t.get("url") or "").lower()
+                    )
+                    for t in targets
+                )
+                has_cfg_slot = any(
+                    isinstance(t, dict)
+                    and t.get("type") == "page"
+                    and f"gemini.google.com/u/{int(authuser)}/" in str(t.get("url") or "").lower()
+                    for t in targets
+                )
+                if has_u0 and not has_cfg_slot:
+                    target_url = "https://gemini.google.com/app"
+                    slot_prefix = "/app"
+        except Exception:
+            targets = None
+
     if not force_new_tab:
-        targets = get_json(f"http://127.0.0.1:{int(port)}/json/list", timeout=4.0)
+        if targets is None:
+            targets = get_json(f"http://127.0.0.1:{int(port)}/json/list", timeout=4.0)
         if not isinstance(targets, list):
             targets = []
 

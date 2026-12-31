@@ -519,10 +519,22 @@ async def _handle_internal_delegate(
                 or task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT
             ),
         )
+        raw_min_iv = dcfg.get("min_task_interval_sec")
+        min_interval = max(
+            0.0,
+            float(
+                raw_min_iv
+                if raw_min_iv is not None
+                else task_bus.TaskBus.DEFAULT_MIN_TASK_INTERVAL_SEC
+            ),
+        )
         if method == "GET":
             qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", errors="ignore"))
             acc_q = (qs.get("account_id", [""])[0] or "").strip()
-            return JSONResponse(s.TASK_BUS.get_account_concurrency_state(account_id=acc_q, max_concurrent=default_max))
+            st_slot = dict(s.TASK_BUS.get_account_concurrency_state(account_id=acc_q, max_concurrent=default_max))
+            st_slot["pace_wait_sec"] = s.TASK_BUS.get_account_pacing_wait(acc_q, min_interval)
+            st_slot["min_task_interval_sec"] = min_interval
+            return JSONResponse(st_slot)
         body = await _read_json_body(receive)
         action = str(body.get("action", "state") or "state").strip().lower()
         tid = str(body.get("task_id", "") or "").strip()
@@ -549,10 +561,17 @@ async def _handle_internal_delegate(
                 ok_s, info_s = s.TASK_BUS.acquire_account_slot(
                     tid, acc_id, max_concurrent=max_c, wait_timeout_sec=0.0
                 )
+            if ok_s and isinstance(info_s, dict):
+                info_s = dict(info_s)
+                info_s["pace_wait_sec"] = s.TASK_BUS.get_account_pacing_wait(acc_id, min_interval)
+                info_s["min_task_interval_sec"] = min_interval
             return JSONResponse(info_s, status_code=200 if ok_s else 429)
         if action == "release":
             return JSONResponse(s.TASK_BUS.release_account_slot(tid))
-        return JSONResponse(s.TASK_BUS.get_account_concurrency_state(account_id=acc_id, max_concurrent=max_c))
+        st_slot = dict(s.TASK_BUS.get_account_concurrency_state(account_id=acc_id, max_concurrent=max_c))
+        st_slot["pace_wait_sec"] = s.TASK_BUS.get_account_pacing_wait(acc_id, min_interval)
+        st_slot["min_task_interval_sec"] = min_interval
+        return JSONResponse(st_slot)
     if path == "/_internal/delegate/tab_lease" and method == "POST":
         body = await _read_json_body(receive)
         action = str(body.get("action", "list") or "list").strip().lower()
@@ -700,7 +719,17 @@ async def _handle_internal_delegate(
         })
     if path == "/_internal/delegate/cooldown" and method == "POST":
         body = await _read_json_body(receive)
+        action = str(body.get("action", "") or "").strip().lower()
         key = str(body.get("key", "") or "").strip()
+        if action == "clear":
+            acc_q = str(body.get("account_id", "") or "").strip()
+            if acc_q:
+                cleared = s.TASK_BUS.clear_account_cooldowns(acc_q)
+            elif key:
+                cleared = 1 if s.TASK_BUS.clear_cooldown(key) else 0
+            else:
+                cleared = 0
+            return JSONResponse({"ok": True, "cleared": cleared, "cooldowns": s.TASK_BUS.list_cooldowns()})
         if key and body.get("retry_after_sec"):
             entry = s.TASK_BUS.set_cooldown(key, float(body["retry_after_sec"]), str(body.get("reason", "rate_limited")))
             return JSONResponse({"ok": True, "entry": entry})

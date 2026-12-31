@@ -376,5 +376,120 @@ class TestHeadlessQt6ConnectionUX(unittest.TestCase):
                 qt_core.set_config_path_for_test(old_cfg)
 
 
+class TestPublicHealthProxyFallback(unittest.TestCase):
+    def _make_resp(self, status: int = 200, body: bytes = b'{"status":"ok"}'):
+        class _Resp:
+            def __init__(self) -> None:
+                self.status = status
+
+            def read(self, _n: int = -1) -> bytes:
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        return _Resp()
+
+    def test_direct_tls_timeout_falls_back_to_proxy_ok(self) -> None:
+        import urllib.error
+
+        class _FailOpener:
+            def open(self, _req, timeout: float = 0):
+                raise urllib.error.URLError("_ssl.c:989: The handshake operation timed out")
+
+        class _OkOpener:
+            def __init__(self, outer) -> None:
+                self.outer = outer
+
+            def open(self, _req, timeout: float = 0):
+                return self.outer._make_resp(200, b'{"status":"ok"}')
+
+        res = tunnel_manager.check_public_health(
+            "https://demo.example.com",
+            timeout=5.0,
+            _direct_opener=_FailOpener(),
+            _proxy_opener=_OkOpener(self),
+            _has_proxy_fn=lambda: True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status_code"], 200)
+        self.assertTrue(res.get("via_proxy"))
+
+    def test_direct_http_530_does_not_call_proxy(self) -> None:
+        import urllib.error
+
+        proxy_called = {"n": 0}
+
+        class _Http530Opener:
+            def open(self, _req, timeout: float = 0):
+                raise urllib.error.HTTPError("https://demo.example.com/health", 530, "Origin", {}, None)
+
+        class _ProxyOpener:
+            def open(self, _req, timeout: float = 0):
+                proxy_called["n"] += 1
+                raise AssertionError("proxy opener must not be called when direct returns HTTP 530")
+
+        res = tunnel_manager.check_public_health(
+            "https://demo.example.com",
+            timeout=5.0,
+            _direct_opener=_Http530Opener(),
+            _proxy_opener=_ProxyOpener(),
+            _has_proxy_fn=lambda: True,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status_code"], 530)
+        self.assertEqual(proxy_called["n"], 0)
+
+    def test_direct_timeout_without_proxy_does_not_call_proxy(self) -> None:
+        import urllib.error
+
+        proxy_called = {"n": 0}
+
+        class _FailOpener:
+            def open(self, _req, timeout: float = 0):
+                raise urllib.error.URLError("timed out")
+
+        class _ProxyOpener:
+            def open(self, _req, timeout: float = 0):
+                proxy_called["n"] += 1
+                raise AssertionError("proxy opener must not be called when no proxy configured")
+
+        res = tunnel_manager.check_public_health(
+            "https://demo.example.com",
+            timeout=5.0,
+            _direct_opener=_FailOpener(),
+            _proxy_opener=_ProxyOpener(),
+            _has_proxy_fn=lambda: False,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status_code"], 0)
+        self.assertEqual(proxy_called["n"], 0)
+
+    def test_direct_timeout_proxy_http_530_returns_530_via_proxy(self) -> None:
+        import urllib.error
+
+        class _FailOpener:
+            def open(self, _req, timeout: float = 0):
+                raise urllib.error.URLError("timed out")
+
+        class _Proxy530Opener:
+            def open(self, _req, timeout: float = 0):
+                raise urllib.error.HTTPError("https://demo.example.com/health", 530, "Origin", {}, None)
+
+        res = tunnel_manager.check_public_health(
+            "https://demo.example.com",
+            timeout=5.0,
+            _direct_opener=_FailOpener(),
+            _proxy_opener=_Proxy530Opener(),
+            _has_proxy_fn=lambda: True,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status_code"], 530)
+        self.assertTrue(res.get("via_proxy"))
+
+
 if __name__ == "__main__":
     unittest.main()

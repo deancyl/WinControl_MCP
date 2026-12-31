@@ -583,8 +583,63 @@ class AccountsTabMixin:
 
 
     def _focus_gemini_browser(self) -> None:
-        if not cdp_driver.bring_chrome_window_to_front("Gemini"):
-            cdp_driver.bring_chrome_window_to_front("Chrome")
+        cfg = qt_core.read_cfg()
+        dcfg = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+        accs = [a for a in (dcfg.get("accounts") or []) if isinstance(a, dict)]
+        acc_port: dict[str, int] = {}
+        for a in accs:
+            aid = str(a.get("id") or "").strip()
+            try:
+                p = int(a.get("cdp_port") or 0)
+            except Exception:
+                p = 0
+            if aid and p > 0:
+                acc_port[aid] = p
+
+        ports: list[int] = []
+        for aid in getattr(self, "_human_banner_accounts", []) or []:
+            p = acc_port.get(str(aid).strip())
+            if p and p not in ports:
+                ports.append(p)
+        for a in accs:
+            try:
+                p = int(a.get("cdp_port") or 0)
+            except Exception:
+                p = 0
+            if p > 0 and p not in ports:
+                ports.append(p)
+
+        def _do() -> None:
+            for p in ports:
+                try:
+                    if cdp_driver.restore_chrome_window(p, wait_page_sec=0.3, timeout=1.5):
+                        return
+                except Exception:
+                    continue
+            if not cdp_driver.bring_chrome_window_to_front("Gemini"):
+                cdp_driver.bring_chrome_window_to_front("Chrome")
+
+        threading.Thread(target=_do, daemon=True).start()
+
+
+    def _mark_human_resolved(self) -> None:
+        tids = list(getattr(self, "_human_banner_task_ids", []) or [])
+        accs = list(getattr(self, "_human_banner_accounts", []) or [])
+        if hasattr(self, "_dismissed_human_task_ids"):
+            self._dismissed_human_task_ids.update(tids)
+        if hasattr(self, "human_banner"):
+            self.human_banner.setVisible(False)
+
+        def _do() -> None:
+            for aid in accs:
+                try:
+                    qt_core.internal_post("/_internal/delegate/cooldown", {"action": "clear", "account_id": aid}, timeout=2.5)
+                except Exception:
+                    pass
+            self._ui.call(lambda: self._set_subtitle_flash("已清除账号人工冷却，可以继续任务"))
+            self._refresh_once()
+
+        threading.Thread(target=_do, daemon=True).start()
 
 
     def _run_smoke_delegate_task(self) -> None:

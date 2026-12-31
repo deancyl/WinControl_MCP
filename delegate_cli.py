@@ -258,24 +258,27 @@ def _run_turn_with_self_heal(
     actual_mode = str(turn.get("resolved_ui_mode") or ui_mode)
     escalated_reason = ""
 
-    # 0. send_not_submitted / cdp_renderer_timeout -> bounded (max 2) cold-new-tab retry when strictly confirmed not dispatched
+    # 0. send_not_submitted / cdp_renderer_timeout / warm_tab_reset_failed -> bounded retry when strictly confirmed not dispatched
     cur_tab = tab
     for _retry_idx in range(2):
         err_code = str(turn.get("error_code") or "")
         if not (
             not is_resume
             and turn.get("status") == "failed"
-            and err_code in ("send_not_submitted", "cdp_renderer_timeout")
+            and err_code in ("send_not_submitted", "cdp_renderer_timeout", "warm_tab_reset_failed")
             and (can_retry_send_not_submitted_fn is None or bool(can_retry_send_not_submitted_fn()))
         ):
             break
         escalated_reason = f"{err_code}_cold_retry"
-        _emit(f"首轮遭遇 {err_code}（已确认零网关调用），关闭异常标签页并冷开新页自愈重试（第 {_retry_idx + 1}/2 次）。")
-        if close_tab_fn is not None and isinstance(cur_tab, dict) and cur_tab:
-            try:
-                close_tab_fn(cur_tab)
-            except Exception:
-                pass
+        if err_code == "warm_tab_reset_failed":
+            _emit("复用标签页切换新对话失败，正在回退冷开独立新标签页重试。")
+        else:
+            _emit(f"首轮遭遇 {err_code}（已确认零网关调用），关闭异常标签页并冷开新页自愈重试（第 {_retry_idx + 1}/2 次）。")
+            if close_tab_fn is not None and isinstance(cur_tab, dict) and cur_tab:
+                try:
+                    close_tab_fn(cur_tab)
+                except Exception:
+                    pass
         cur_tab = open_tab_fn(True)
         turn = run_turn_fn(
             ws_url=str(cur_tab["webSocketDebuggerUrl"]),
@@ -498,6 +501,14 @@ class GatewayClient:
 
     def set_cooldown(self, key: str, retry_after_sec: float, reason: str = "rate_limited") -> tuple[bool, Any]:
         return self._req("POST", "/_internal/delegate/cooldown", {"key": key, "retry_after_sec": retry_after_sec, "reason": reason}, timeout=5.0)
+
+    def clear_cooldown(self, *, key: str = "", account_id: str = "") -> tuple[bool, Any]:
+        return self._req(
+            "POST",
+            "/_internal/delegate/cooldown",
+            {"action": "clear", "key": key, "account_id": account_id},
+            timeout=5.0,
+        )
 
     def list_cooldowns(self) -> dict[str, Any]:
         ok, res = self._req("POST", "/_internal/delegate/cooldown", {}, timeout=5.0)

@@ -4,6 +4,43 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.12] - 2026-12-31
+
+### 防风控降频节流、空闲热标签页 SPA 内复用与冗余重定向消除 (`cdp_protocol.py`, `cdp_driver.py`, `task_bus.py`, `server_internal_api.py`, `worker_executor.py`, `delegate_cli.py`, `qt_tab_settings.py`, `config.example.json`, `test_v0612_captcha_hygiene.py`)
+- **白话**：批量连续委派任务时，以前相邻任务间隔只有几秒，而且每次都要冷开新标签页并可能撞上冗余的 `/u/1/app -> /u/0/app` 重定向，容易触发 Google 人机验证。现在默认开启「连续任务最小间隔（默认 25 秒 + 随机抖动）」与「复用空闲 Gemini 标签页（在已打开的页面里直接点新对话，不再整页重刷）」，独立托管浏览器也自动走 `/app` 避开无效重定向；两项功能都在「系统设置 → 让 Gemini 帮忙」里提供开关，随时可调或设为 0 关闭秒级回滚。
+- **技术细节**：
+  - **`cdp_protocol.py`**：`gemini_app_url(..., browser_mode="")` 在 `managed_profile` 且 `authuser` 为 `None`/`0` 时直出 `https://gemini.google.com/app`；`open_or_reuse_gemini_tab()` 在托管浏览器存在 `/u/0/app` 且无配置槽位时自动规范化路径；新增 `find_reusable_gemini_tab()` 过滤 `/sorry/`、登录页与已租用页，优先复用空白首页，其次最旧健康会话页；
+  - **`cdp_driver.py`**：新增 `_reset_tab_to_new_chat()` 静默点击 `new_chat_button` 并确认 URL 回到空白首页，失败返回结构化 `warm_tab_reset_failed`；`run_gemini_web_turn()` / `_prepare_turn_session()` 新增可选参数 `reset_to_new_chat`；
+  - **`task_bus.py` & `server_internal_api.py` & `delegate_cli.py`**：新增 `DEFAULT_MIN_TASK_INTERVAL_SEC = 25.0`、单账号末次完成时间戳跟踪与 `get_account_pacing_wait()`，`/_internal/delegate/slot` 返回 `pace_wait_sec`/`min_task_interval_sec`；新增 `clear_cooldown()` / `clear_account_cooldowns()` 与 `/_internal/delegate/cooldown` `action="clear"`；`_run_turn_with_self_heal()` 支持 `warm_tab_reset_failed` 单次无损回退冷开新标签页；
+  - **`worker_executor.py`**：保留 `_acquire_isolated_tab(..., allow_warm_reuse=False)` 并发隔离默认契约，按 `delegate.reuse_idle_tab` 开启热复用；非续聊非媒体任务自动执行带随机抖动的节流等待；命中 `needs_human` 时写入 `human_captcha_cooldown_sec`（默认 `300s`）账号冷却防后续任务继续撞墙；
+  - **`qt_tab_settings.py` & `config.example.json`**：在「让 Gemini 帮忙」同步接入 `min_task_interval_sec` 与 `reuse_idle_tab` 配置读写。
+
+### 控制台人工处理提醒条修复、最小化浏览器精准唤起与托盘 Toast (`cdp_protocol.py`, `cdp_driver.py`, `tray_app.py`, `qt_tab_accounts.py`, `test_v062_silent_chrome.py`)
+- **白话**：修复了触发人机验证或登录提示时控制台顶部不显示黄色提醒条、以及在「账号与接入」点「打开网页」唤不出已最小化浏览器的问题。现在需要人工介入时会弹出系统托盘通知并显示顶部提醒条，点「一键置顶浏览器窗口」会优先把人机验证/登录页切到前台，处理完点「已完成验证（恢复账号）」即可立刻清除冷却。
+- **技术细节**：
+  - **`cdp_protocol.py`**：新增 `restore_chrome_window()`（按 `/sorry/` -> `accounts.google.com` -> `gemini.google.com` 优先级选中标签页，执行 `Browser.setWindowBounds(normal)` + `Page.bringToFront` + Win32 置顶）；`launch_account_chrome(..., visible=True)` 在复用已运行实例时自动唤起窗口，`visible=False` 后台路径严格保持静默；
+  - **`tray_app.py` & `qt_tab_accounts.py`**：修复顶部提醒条误判 `"waiting_human"` 拼写错误及任务账号字段名，改为 `_extract_human_needed_tasks()` 识别 `awaiting_human` 与单账号最新 `needs_human`（兼容 `account_id`/`resolved_account`）；新增按 `task_id` 去重的 `QSystemTrayIcon.showMessage` 托盘 Toast 与 `_mark_human_resolved()` 一键清除冷却；`_focus_gemini_browser()` 优先按受阻账号端口调用 `restore_chrome_window()`。
+
+### 公网隧道健康探针直连优先 + 系统代理回退 (`tunnel_manager.py`, `tunnel_watchdog.py`, `test_v054_tunnel_ux.py`)
+- **白话**：修复了在开启本机系统代理且直连 Cloudflare 边缘 TLS 握手超时时，`wincontrol doctor` 与看门狗把正常在线的公网隧道误报成离线（`tunnel_offline`）的问题。现在探针仍优先直连，仅在直连连接/TLS 握手超时且本机启用了系统代理时自动通过代理复验，真实 HTTP `530`/`502` 状态码绝不掩盖。
+- **技术细节**：
+  - **`tunnel_manager.py`**：抽出 `_probe_health_once()`；`check_public_health()` 有系统代理时直连限时 `min(timeout, 2.5s)`，仅当 `status_code == 0` 且检测到系统代理时回退系统代理验证并标记 `via_proxy: True`；
+  - **`test_v054_tunnel_ux.py`**：新增 `TestPublicHealthProxyFallback` 4 条用例覆盖直连超时回退代理 `200`、直连 `530` 不回退、无代理不回退、经代理 `530` 透传。
+
+### WMI 脱钩控制台重启脚本与崩溃可观测性加固 (`restart-tray.ps1`, `tray_app.py`)
+- **白话**：新增 `restart-tray.ps1` 专用脚本通过 Windows WMI 脱离终端进程树重启控制台，避免从 IDE/终端重启后进程随终端会话结束被静默回收；同时补齐后台线程未捕获异常与原生崩溃堆栈落盘，排障有据可查。
+- **技术细节**：
+  - 新增 `restart-tray.ps1`（支持 `-Minimized` / `-KeepExisting`），严格仅匹配 `tray_app.py` 的 Python 进程并经 `Win32_Process.Create` 脱钩启动；
+  - **`tray_app.py`**：`_heal()` 补齐异常处理；`main()` 挂载 `threading.excepthook` 写 `.logs/tray.log` 与 `faulthandler.enable()` 写 `.logs/tray_crash.log`。
+
+### 回归测试与兼容性
+- 历史 tag 与 GitHub Releases 核对一致（`64/64`，无遗漏）；
+- `py_compile` 退出码 `0`；
+- `unittest`（8 个回归套件：`test_v0612_captcha_hygiene`, `test_v061_multitask`, `test_v062_silent_chrome`, `test_v067_multi_account_dedup`, `test_v051_settings_ux`, `test_v038_ui_fixes`, `test_v054_tunnel_ux`, `test_v044_tunnel_watchdog`）全绿通过；
+- `SKILL_VERSION` 保持 `0.6.3`（无 Skill 契约或 CLI 参数变更，已接入宿主端无需重装）。
+
+---
+
 ## [v0.6.11] - 2026-12-30
 
 ### 根治 Windows 静默启动托管 Chrome 仍以 `normal` 窗口打开 (`cdp_protocol.py`, `test_v062_silent_chrome.py`)

@@ -91,6 +91,44 @@ _RotatingTextStream = qt_core.RotatingTextStream
 
 TAB_NAMES = ("总览与控制", "账号与接入", "实时日志", "系统设置")
 
+
+def _extract_human_needed_tasks(
+    tasks: list[Any],
+    *,
+    dismissed_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return active awaiting_human tasks plus latest-per-account needs_human tasks."""
+    dismissed = dismissed_ids or set()
+    awaiting: list[dict[str, Any]] = []
+    latest_by_acc: dict[str, tuple[tuple[float, int], dict[str, Any]]] = {}
+    for idx, t in enumerate(tasks):
+        if not isinstance(t, dict):
+            continue
+        st = str(t.get("status") or "").strip().lower()
+        if st == "awaiting_human":
+            awaiting.append(t)
+        acc = str(t.get("account_id") or t.get("resolved_account") or t.get("account") or "").strip()
+        try:
+            ts = max(float(t.get("finished_at") or 0.0), float(t.get("created_at") or 0.0))
+        except Exception:
+            ts = 0.0
+        key = (ts, idx)
+        prev = latest_by_acc.get(acc)
+        if prev is None or key >= prev[0]:
+            latest_by_acc[acc] = (key, t)
+
+    result: list[dict[str, Any]] = list(awaiting)
+    seen_ids = {id(t) for t in awaiting}
+    for _key, t in latest_by_acc.values():
+        tid = str(t.get("task_id") or "").strip()
+        if tid and tid in dismissed:
+            continue
+        if str(t.get("status") or "").strip().lower() == "needs_human" and id(t) not in seen_ids:
+            result.append(t)
+            seen_ids.add(id(t))
+    return result
+
+
 class WinControlDesktopApp(ControlTabMixin, AccountsTabMixin, SettingsTabMixin, QMainWindow):
     def __init__(self, start_minimized: bool = False) -> None:
         super().__init__()
@@ -113,6 +151,10 @@ class WinControlDesktopApp(ControlTabMixin, AccountsTabMixin, SettingsTabMixin, 
         self._window_visible: bool = not start_minimized
         self._autostart_cached: bool = False
         self._active_approvals: set[str] = set()
+        self._notified_human_task_ids: set[str] = set()
+        self._dismissed_human_task_ids: set[str] = set()
+        self._human_banner_accounts: list[str] = []
+        self._human_banner_task_ids: list[str] = []
         self._dirty_restart = False
         self._dirty_hot = False
         self._loading_cfg = False
@@ -416,6 +458,9 @@ class WinControlDesktopApp(ControlTabMixin, AccountsTabMixin, SettingsTabMixin, 
         b_front.setProperty("variant", "amber")
         b_front.clicked.connect(self._focus_gemini_browser)
         hbl.addWidget(b_front)
+        b_done = QPushButton("已完成验证（恢复账号）")
+        b_done.clicked.connect(self._mark_human_resolved)
+        hbl.addWidget(b_done)
         self.human_banner.setVisible(False)
         outer.addWidget(self.human_banner)
 
@@ -761,10 +806,40 @@ class WinControlDesktopApp(ControlTabMixin, AccountsTabMixin, SettingsTabMixin, 
             self.chk_delegate_home.setChecked(del_enabled)
 
         # Human banner
-        need_human = [t for t in (d_snap.get("tasks") or []) if isinstance(t, dict) and t.get("status") == "waiting_human"]
+        need_human = _extract_human_needed_tasks(
+            d_snap.get("tasks") or [],
+            dismissed_ids=getattr(self, "_dismissed_human_task_ids", None),
+        )
+        self._human_banner_accounts = list(dict.fromkeys(
+            str(t.get("account_id") or t.get("resolved_account") or t.get("account") or "").strip()
+            for t in need_human
+            if str(t.get("account_id") or t.get("resolved_account") or t.get("account") or "").strip()
+        ))
+        self._human_banner_task_ids = [
+            str(t.get("task_id") or "").strip()
+            for t in need_human
+            if str(t.get("task_id") or "").strip()
+        ]
         self.human_banner.setVisible(bool(need_human))
         if need_human:
-            self._set_text_cached("human_banner", self.lbl_human_banner, f"⚠ 有 {len(need_human)} 个任务等待你在 Gemini 浏览器确认 (Allow/Deny 或登录)")
+            self._set_text_cached(
+                "human_banner",
+                self.lbl_human_banner,
+                f"⚠ 有 {len(need_human)} 个任务等待你在 Gemini 浏览器处理（人机验证 / 登录 / Allow）",
+            )
+            new_ids = [tid for tid in self._human_banner_task_ids if tid not in self._notified_human_task_ids]
+            if new_ids:
+                self._notified_human_task_ids.update(new_ids)
+                if getattr(self, "_tray", None) is not None:
+                    try:
+                        self._tray.showMessage(
+                            "WinControl 需要人工处理",
+                            f"检测到 {len(need_human)} 个任务等待处理（人机验证 / 登录），请打开控制台点「一键置顶浏览器窗口」完成。",
+                            QSystemTrayIcon.MessageIcon.Warning,
+                            8000,
+                        )
+                    except Exception:
+                        pass
 
         clients_snap = st.get("clients_snap") or self._cached_clients_snap or {}
         unified = precomputed_unified if precomputed_unified is not None else ui_state.build_unified_accounts(cfg, clients_snap, probes, d_snap)
@@ -1133,6 +1208,9 @@ class WinControlDesktopApp(ControlTabMixin, AccountsTabMixin, SettingsTabMixin, 
                     rc, _ = qt_core.run_ps("start-all.ps1", timeout=120)
                     qt_core.invalidate_cloudflared_cache()
                     ok_h = rc == 0
+                except Exception as exc:
+                    qt_core.log_warn("watchdog_heal", exc)
+                    ok_h = False
                 finally:
                     self._cf_healing = False
                     self._ui.call(
@@ -1195,7 +1273,11 @@ class WinControlDesktopApp(ControlTabMixin, AccountsTabMixin, SettingsTabMixin, 
 
 
 
+_FAULT_LOG_FH: Any = None
+
+
 def main() -> int:
+    global _FAULT_LOG_FH
     if sys.stdout is None or sys.stderr is None:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         _tlog = qt_core.RotatingTextStream(LOG_DIR / "tray.log", max_bytes=2 * 1024 * 1024)
@@ -1204,12 +1286,25 @@ def main() -> int:
         if sys.stderr is None:
             sys.stderr = _tlog
 
+    try:
+        import faulthandler
+
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        _FAULT_LOG_FH = open(LOG_DIR / "tray_crash.log", "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=_FAULT_LOG_FH, all_threads=True)
+    except Exception:
+        pass
+
     if not qt_core.acquire_singleton():
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         (LOG_DIR / "show_window.flag").write_text("1", encoding="utf-8")
         return 0
 
     sys.excepthook = qt_core.log_ui_exception
+    threading.excepthook = lambda args: qt_core.log_warn(
+        f"thread:{getattr(args.thread, 'name', '?')}",
+        args.exc_value or RuntimeError("thread_error"),
+    )
     qt_core.set_windows_app_id()
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)

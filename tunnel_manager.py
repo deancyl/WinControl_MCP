@@ -1021,18 +1021,10 @@ def stop_cf_quick_tunnel(base_dir: Path | str) -> list[int]:
 # Health probe, unified status & mode switch cleanup
 # ---------------------------------------------------------------------------
 
-def check_public_health(public_url: str, timeout: float = 6.0) -> dict[str, Any]:
-    """Probe <public_url>/health directly (no proxy) and return plain-Chinese result."""
-    base = normalize_public_url(public_url)
-    if not base or not (base.startswith("http://") or base.startswith("https://")):
-        return {"ok": False, "status_code": 0, "message_cn": "公网地址格式无效", "detail": "invalid_url"}
-    req = urllib.request.Request(
-        f"{base}/health",
-        headers={"User-Agent": f"WinControl-TunnelManager/{_APP_VERSION}", "Accept": "application/json"},
-        method="GET",
-    )
+def _probe_health_once(opener: Any, req: urllib.request.Request, timeout_sec: float) -> dict[str, Any]:
+    """Run a single GET /health probe via the provided urllib opener."""
     try:
-        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout_sec) as resp:
             code = int(getattr(resp, "status", 200) or 200)
             body = resp.read(2048).decode("utf-8", errors="ignore")
             if code == 200:
@@ -1049,6 +1041,45 @@ def check_public_health(public_url: str, timeout: float = 6.0) -> dict[str, Any]
         return {"ok": False, "status_code": code, "message_cn": msg, "detail": f"http_{code}"}
     except Exception as exc:
         return {"ok": False, "status_code": 0, "message_cn": "暂时无法从公网连上该地址，请检查网络或隧道状态", "detail": str(exc)[:160]}
+
+
+def check_public_health(
+    public_url: str,
+    timeout: float = 6.0,
+    *,
+    _direct_opener: Any | None = None,
+    _proxy_opener: Any | None = None,
+    _has_proxy_fn: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Probe <public_url>/health direct-first, falling back to system proxy on transport/TLS failure."""
+    base = normalize_public_url(public_url)
+    if not base or not (base.startswith("http://") or base.startswith("https://")):
+        return {"ok": False, "status_code": 0, "message_cn": "公网地址格式无效", "detail": "invalid_url"}
+    req = urllib.request.Request(
+        f"{base}/health",
+        headers={"User-Agent": f"WinControl-TunnelManager/{_APP_VERSION}", "Accept": "application/json"},
+        method="GET",
+    )
+    has_proxy = bool((_has_proxy_fn or (lambda: bool(urllib.request.getproxies())))())
+    direct_opener = _direct_opener or _NO_PROXY_OPENER
+    direct_timeout = min(float(timeout), 2.5) if has_proxy else float(timeout)
+    direct_res = _probe_health_once(direct_opener, req, direct_timeout)
+    if direct_res.get("ok") or int(direct_res.get("status_code") or 0) != 0:
+        return direct_res
+    if not has_proxy:
+        return direct_res
+
+    proxy_opener = _proxy_opener or urllib.request.build_opener()
+    proxy_timeout = max(float(timeout), 6.0)
+    proxy_res = _probe_health_once(proxy_opener, req, proxy_timeout)
+    if proxy_res.get("ok"):
+        proxy_res["via_proxy"] = True
+        proxy_res["message_cn"] = "公网连通正常（经本机代理验证），Gemini 可以访问本机！"
+        return proxy_res
+    if int(proxy_res.get("status_code") or 0) != 0:
+        proxy_res["via_proxy"] = True
+        return proxy_res
+    return direct_res
 
 
 def probe_tunnel_status(

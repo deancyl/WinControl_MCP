@@ -58,6 +58,9 @@ class _WorkerRuntime:
     image_resolution: str = ""
     model_override: str = ""
     is_resume_turn: bool = False
+    allow_warm_reuse: bool = False
+    reused_warm_tab: bool = False
+    human_captcha_cooldown_sec: int = 300
     resume_conv_url: str = ""
     resume_exp_cid: str = ""
     image_engine_policy: str = "flow_first"
@@ -279,13 +282,40 @@ def _acquire_isolated_tab(
     is_resume: bool = False,
     force_new: bool = False,
     max_attempts: int = 3,
+    allow_warm_reuse: bool = False,
+    warm_finder_fn: Callable[..., dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Open an isolated tab and register its exclusive lease on TaskBus.
 
-    For non-resume tasks, always passes `force_new=True` so concurrent tasks never
-    share a blank `/u/0/app` tab or stomp on each other's drafts.
+    When `allow_warm_reuse=True` (opt-in) and `not is_resume` and `not force_new`, tries to
+    claim an idle healthy Gemini tab for SPA-internal New-chat reuse before cold-creating a tab.
+    Default `allow_warm_reuse=False` preserves the strict force_new=True contract.
     """
     claim_fn = getattr(gw, "claim_tab_lease", None)
+    if allow_warm_reuse and not is_resume and not force_new:
+        list_leased = getattr(gw, "list_leased_tabs", None)
+        leased_ids: set[str] = set()
+        if callable(list_leased):
+            try:
+                leased_ids = {str(x) for x in (list_leased(cdp_port=ctx.port, exclude_task_id=ctx.task_id) or []) if x}
+            except Exception:
+                leased_ids = set()
+        finder = warm_finder_fn or getattr(_cli().cdp_driver, "find_reusable_gemini_tab", None)
+        if callable(finder):
+            try:
+                warm_tab = finder(ctx.port, exclude_tab_ids=leased_ids)
+            except Exception:
+                warm_tab = None
+            if isinstance(warm_tab, dict):
+                w_id = str(warm_tab.get("id") or warm_tab.get("webSocketDebuggerUrl") or "").strip()
+                if w_id and warm_tab.get("webSocketDebuggerUrl"):
+                    if not callable(claim_fn):
+                        warm_tab["_reused_warm"] = True
+                        return warm_tab
+                    ok_w, _ = claim_fn(ctx.task_id, w_id, cdp_port=ctx.port, account_id=ctx.acc_id)
+                    if ok_w:
+                        warm_tab["_reused_warm"] = True
+                        return warm_tab
     last_owner = ""
     attempts = 1 if is_resume else max(1, int(max_attempts))
     for _ in range(attempts):
@@ -422,6 +452,7 @@ def _make_worker_callbacks(
 
     def _open_tab(force_new: bool) -> dict[str, Any]:
         if ctx.is_resume_turn:
+            ctx.reused_warm_tab = False
             return _acquire_isolated_tab(
                 ctx,
                 gw,
@@ -429,7 +460,7 @@ def _make_worker_callbacks(
                 is_resume=True,
                 force_new=force_new,
             )
-        return _acquire_isolated_tab(
+        chosen = _acquire_isolated_tab(
             ctx,
             gw,
             lambda req_new: _cli().cdp_driver.open_or_reuse_gemini_tab(
@@ -440,8 +471,11 @@ def _make_worker_callbacks(
                 force_new_tab=req_new,
             ),
             is_resume=False,
-            force_new=True,
+            force_new=bool(force_new),
+            allow_warm_reuse=bool(ctx.allow_warm_reuse and not force_new),
         )
+        ctx.reused_warm_tab = bool(isinstance(chosen, dict) and chosen.get("_reused_warm"))
+        return chosen
 
     def _can_retry_send_not_submitted() -> bool:
         if ctx.is_resume_turn:
@@ -500,6 +534,7 @@ def _make_worker_callbacks(
             diag_dir=_cli().RUNTIME_DIR / "diag",
             task_id=ctx.task_id,
             resume_existing=ctx.is_resume_turn,
+            reset_to_new_chat=bool(ctx.reused_warm_tab and not ctx.is_resume_turn),
             expected_conversation_id=ctx.resume_exp_cid,
             media_mode=(ctx.exec_mode == "image_gen"),
             tool=req_tool,
@@ -1472,6 +1507,29 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                 "exit_code": 16,
             })
             return 16
+        # Inter-task pacing gate (non-resume, non-media web turns only)
+        if (
+            ok_slot
+            and isinstance(slot_res, dict)
+            and exec_mode not in ("image_gen", "video_gen")
+            and not str(getattr(args, "resume_url", "") or "").strip()
+        ):
+            pace_wait = float(slot_res.get("pace_wait_sec") or 0.0)
+            min_iv = float(slot_res.get("min_task_interval_sec") or dcfg.get("min_task_interval_sec", 25) or 0.0)
+            if pace_wait > 0.0:
+                import random as _rnd
+
+                jitter = _rnd.uniform(0.0, min(8.0, max(0.0, min_iv) * 0.25))
+                wait_s = min(300.0, pace_wait + jitter)
+                sys.stderr.write(
+                    f"[wincontrol] pacing wait {wait_s:.1f}s for account={acc_id} (min_task_interval_sec={min_iv:g})\n"
+                )
+                sys.stderr.flush()
+                rem_w = wait_s
+                while rem_w > 0.0:
+                    step = min(0.5, rem_w)
+                    time.sleep(step)
+                    rem_w -= step
     gw.update_task({"task_id": task_id, "resolved_account": acc_id, "execution_mode": exec_mode, "status": "dispatched"})
     if exec_mode == "bundle_fallback" and dg_reason:
         gw.update_task({"task_id": task_id, "downgrade_reason": dg_reason, "fix_hint": dg_fix})
@@ -1559,6 +1617,19 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         artifact_name=str(getattr(args, "artifact_name", "") or "").strip(),
         artifact_output_dir=str(getattr(args, "output_dir", "") or "").strip(),
         show_browser=bool(getattr(args, "show_browser", False) or dcfg.get("show_browser_window", False)),
+        allow_warm_reuse=bool(
+            dcfg.get("reuse_idle_tab", True)
+            and exec_mode not in ("image_gen", "video_gen")
+            and not str(getattr(args, "resume_url", "") or "").strip()
+        ),
+        human_captcha_cooldown_sec=max(
+            0,
+            int(
+                dcfg.get("human_captcha_cooldown_sec", 300)
+                if dcfg.get("human_captcha_cooldown_sec") is not None
+                else 300
+            ),
+        ),
     )
 
     try:
@@ -1678,6 +1749,12 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
         if turn.get("status") == "rate_limited":
             return _handle_rate_limited_turn(ctx, cfg, turn, gw)
         if turn.get("status") == "needs_human":
+            human_cd = max(0, int(getattr(ctx, "human_captcha_cooldown_sec", 300) or 0))
+            if human_cd > 0:
+                try:
+                    gw.set_cooldown(f"account:{ctx.acc_id}", human_cd, "needs_human")
+                except Exception:
+                    pass
             gw.report_done({"task_id": task_id, "status": "needs_human", "error": turn.get("error", ""), "exit_code": 4})
             return 4
         if turn.get("status") != "completed":

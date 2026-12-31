@@ -53,8 +53,11 @@ from cdp_protocol import (
     default_profiles_dir,
     extract_conversation_id,
     find_chrome_executable,
+    find_reusable_gemini_tab,
     gemini_app_url,
     gemini_devmode_url,
+    minimize_chrome_window,
+    restore_chrome_window,
     gemini_skills_url,
     is_account_profile_initialized,
     is_blank_gemini_home,
@@ -2056,6 +2059,60 @@ def _wait_external_web_enrichment(
     return best_web, reported_conv_url
 
 
+def _reset_tab_to_new_chat(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    probe_js: str,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Click SPA-internal New chat button on a warm Gemini tab and confirm blank home."""
+    sels = list(selectors.get("new_chat_button") or [])
+    if not sels:
+        return False, None
+    sels_js = json.dumps(sels)
+    click_js = f"""(() => {{
+      const sels = {sels_js};
+      for (const s of sels) {{
+        const els = document.querySelectorAll(s);
+        for (const el of els) {{
+          const r = el.getBoundingClientRect();
+          const st = window.getComputedStyle(el);
+          if (r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none' && !el.disabled && el.getAttribute('aria-disabled') !== 'true') {{
+            try {{
+              el.dispatchEvent(new PointerEvent('pointerdown', {{bubbles: true, cancelable: true}}));
+              el.dispatchEvent(new MouseEvent('mousedown', {{bubbles: true, cancelable: true}}));
+              el.dispatchEvent(new PointerEvent('pointerup', {{bubbles: true, cancelable: true}}));
+              el.dispatchEvent(new MouseEvent('mouseup', {{bubbles: true, cancelable: true}}));
+            }} catch (_) {{}}
+            el.click();
+            return true;
+          }}
+        }}
+      }}
+      return false;
+    }})()"""
+    try:
+        clicked = bool(cdp.eval_js(click_js, await_promise=False, timeout=5.0))
+    except Exception:
+        clicked = False
+    if not clicked:
+        return False, None
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        sleep_fn(0.4)
+        try:
+            st = cdp.eval_js(probe_js, await_promise=False, timeout=5.0) or {}
+        except Exception:
+            continue
+        if st.get("needsLogin") or st.get("hasCaptcha"):
+            return False, None
+        cid = extract_conversation_id(str(st.get("url") or ""))
+        if not cid and st.get("hasInput"):
+            return True, st
+    return False, None
+
+
 def _prepare_turn_session(
     cdp: Any,
     selectors: dict[str, list[str]],
@@ -2067,6 +2124,7 @@ def _prepare_turn_session(
     attach_files: list[Path] | None,
     strict_non_image_attach: bool = False,
     resume_existing: bool,
+    reset_to_new_chat: bool = False,
     expected_conversation_id: str,
     media_mode: bool,
     tool: str = "none",
@@ -2118,6 +2176,24 @@ def _prepare_turn_session(
         )
         if res_err is not None:
             return None, {}, False, "", res_err
+    elif reset_to_new_chat and extract_conversation_id(str(probe.get("url") or "")):
+        ok_reset, fresh_probe = _reset_tab_to_new_chat(cdp, selectors, probe_js, sleep_fn=sleep_fn)
+        if not ok_reset or fresh_probe is None:
+            return (
+                None,
+                {},
+                False,
+                "",
+                {
+                    "status": "failed",
+                    "exit_code": 1,
+                    "error_code": "warm_tab_reset_failed",
+                    "error": "复用标签页切换新对话失败，将自动回退新建标签页",
+                    "reply": "",
+                    "resolved_model": "",
+                },
+            )
+        probe = fresh_probe
 
     probe, mode_meta, image_tool_activated, image_tool_detail = _configure_turn_mode_and_image_tool(
         cdp, selectors, probe, probe_js,
@@ -2831,6 +2907,7 @@ def run_gemini_web_turn(
     diag_dir: Path | None = None,
     task_id: str = "",
     resume_existing: bool = False,
+    reset_to_new_chat: bool = False,
     expected_conversation_id: str = "",
     media_mode: bool = False,
     tool: str = "none",
@@ -2862,6 +2939,7 @@ def run_gemini_web_turn(
                 ui_mode=ui_mode, thinking_level=thinking_level, model_candidates=model_candidates,
                 attach_files=attach_files, strict_non_image_attach=strict_non_image_attach,
                 resume_existing=resume_existing,
+                reset_to_new_chat=reset_to_new_chat,
                 expected_conversation_id=expected_conversation_id, media_mode=media_mode,
                 tool=tool, allow_tool_fallback=allow_tool_fallback,
                 allow_foreground=allow_foreground,

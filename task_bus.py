@@ -301,6 +301,8 @@ def _pid_alive(pid: int | None) -> bool:
 class TaskBus:
     """Thread-safe persistent duplex task bus and global cooldown tracker."""
 
+    DEFAULT_MIN_TASK_INTERVAL_SEC: float = 25.0
+
     def __init__(self, runtime_dir: Path, redactor: SecretRedactor | None = None) -> None:
         self.runtime_dir = Path(runtime_dir)
         self.tasks_file = self.runtime_dir / "tasks.json"
@@ -313,6 +315,7 @@ class TaskBus:
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self._tasks: dict[str, dict[str, Any]] = {}
         self._cooldowns: dict[str, dict[str, Any]] = {}
+        self._last_account_done_ts: dict[str, float] = {}
         self._last_reap_ts: float = 0.0
         self._last_hb_persist: dict[str, float] = {}
         self.heartbeat_persist_interval_sec: float = 25.0
@@ -1045,6 +1048,10 @@ class TaskBus:
             t["updated_at"] = now
             t["redacted_secrets"] = int(t.get("redacted_secrets", 0)) + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10
             self._compact_terminal_task(t)
+            if norm_status in ("completed", "failed", "needs_human") and str(t.get("execution_mode") or "") not in ("image_gen", "video_gen"):
+                done_acc = str(t.get("account_id") or t.get("resolved_account") or "").strip()
+                if done_acc:
+                    self._last_account_done_ts[done_acc] = now
             self._last_hb_persist.pop(task_id, None)
             self._release_task_leases_locked(task_id)
             self._save_tasks_locked()
@@ -1270,6 +1277,43 @@ class TaskBus:
             self._cooldowns[key] = entry
             self._save_cooldowns_locked()
         return entry
+
+    def get_account_pacing_wait(self, account_id: str, min_interval_sec: float) -> float:
+        """Return seconds remaining before the next web turn for `account_id`."""
+        acc = str(account_id or "").strip()
+        interval = max(0.0, float(min_interval_sec or 0.0))
+        if not acc or interval <= 0.0:
+            return 0.0
+        with self._lock:
+            last_ts = float(self._last_account_done_ts.get(acc, 0.0) or 0.0)
+        if last_ts <= 0.0:
+            return 0.0
+        return round(max(0.0, last_ts + interval - time.time()), 2)
+
+    def clear_cooldown(self, key: str) -> bool:
+        k = str(key or "").strip()
+        if not k:
+            return False
+        with self._lock:
+            existed = k in self._cooldowns
+            if existed:
+                self._cooldowns.pop(k, None)
+                self._save_cooldowns_locked()
+            return existed
+
+    def clear_account_cooldowns(self, account_id: str) -> int:
+        acc = str(account_id or "").strip()
+        if not acc:
+            return 0
+        exact = f"account:{acc}"
+        prefix = f"account:{acc}:"
+        with self._lock:
+            to_rm = [k for k in list(self._cooldowns.keys()) if k == exact or k.startswith(prefix)]
+            for k in to_rm:
+                self._cooldowns.pop(k, None)
+            if to_rm:
+                self._save_cooldowns_locked()
+            return len(to_rm)
 
     def get_cooldown_remaining(self, key: str) -> int:
         with self._lock:
