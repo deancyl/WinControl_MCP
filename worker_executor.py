@@ -478,6 +478,22 @@ def _make_worker_callbacks(
                 "grace_sec": human_grace_sec,
             },
         })
+        if ctx.port and int(ctx.port) > 0:
+            try:
+                import cdp_protocol
+                pref: list[str] = []
+                cid = cdp_protocol.extract_conversation_id(page_url or "")
+                if cid:
+                    pref.append(cid)
+                elif page_url:
+                    pref.append(page_url)
+                pref.extend(("/sorry/", "accounts.google.com", "gemini.google.com"))
+                cdp_protocol.restore_chrome_window(
+                    ctx.port,
+                    preferred_url_substrings=tuple(pref),
+                )
+            except Exception as exc:
+                _cli()._stderr_warn("restore_window_on_human", exc)
 
     def _on_human_resolved() -> None:
         gw.update_task({"task_id": ctx.task_id, "clear_awaiting_human": True})

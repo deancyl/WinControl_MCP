@@ -509,6 +509,56 @@ class TestV0613ReqWc001(unittest.TestCase):
         self.assertIn("acc_beta", str(gw.done_payload.get("error", "")))
         self.assertIn("mcp_extension_not_mounted", str(gw.done_payload.get("error", "")))
 
+    def test_12_on_human_pops_browser_window_to_front(self) -> None:
+        acc = {"id": "acc_alpha", "label": "Alpha", "cdp_port": 9234, "app_mention": "WinControl", "browser_mode": "managed_profile"}
+        task = {"task_id": "dl_pop_human", "cwd": str(delegate_cli.BASE_DIR), "prompt": "hi"}
+        gw = _FakeGateway(task)
+        ctx = worker_executor._WorkerRuntime(
+            task_id="dl_pop_human",
+            acc=acc,
+            acc_id="acc_alpha",
+            exec_mode="mcp_duplex",
+            port=9234,
+            authuser=0,
+            bmode="managed_profile",
+            effective_cwd=delegate_cli.BASE_DIR,
+            strategy={"ui_mode": "task", "thinking_level": "task_native"},
+            live_prog={"ui_mode": "task", "thinking_level": "task_native", "model": "", "mcp_calls": 0, "last_stderr_mono": 0.0},
+            exec_started_mono=0.0,
+            nonce="n",
+            start_tag="<s>",
+            end_tag="</s>",
+        )
+        captured_restore: list[tuple] = []
+        captured_run_kwargs: dict = {}
+
+        def fake_run_turn(**kwargs):
+            captured_run_kwargs.update(kwargs)
+            cb = kwargs.get("on_awaiting_human")
+            if callable(cb):
+                cb("approval", "Allow/Deny", "https://gemini.google.com/u/0/app/convdemo12345678")
+            return {"status": "needs_human", "exit_code": 4, "error_code": "approval_timeout"}
+
+        cbs = worker_executor._make_worker_callbacks(ctx, task, gw, 180, lambda _: None)
+        with mock.patch.object(delegate_cli.cdp_driver, "run_gemini_web_turn", side_effect=fake_run_turn), \
+             mock.patch.object(
+                 cdp_protocol,
+                 "restore_chrome_window",
+                 side_effect=lambda port, **kw: (captured_restore.append((port, kw)) or True),
+             ):
+            cbs["run_one_turn"](
+                ws_url="ws://127.0.0.1:9234/page",
+                ui_mode="task",
+                thinking_level="task_native",
+                model_candidates=["Neon"],
+                timeout_sec=120.0,
+                idle_timeout_sec=60.0,
+            )
+
+        self.assertEqual(len(captured_restore), 1)
+        self.assertEqual(captured_restore[0][0], 9234)
+        self.assertEqual(captured_restore[0][1]["preferred_url_substrings"][0], "convdemo12345678")
+
 
 if __name__ == "__main__":
     unittest.main()

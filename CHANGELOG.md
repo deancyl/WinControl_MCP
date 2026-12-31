@@ -4,6 +4,16 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.14] - 2026-12-31
+
+### 人工审批 / 验证 / 登录门控自动置顶浏览器 (`worker_executor.py`, `test_v0613_req_wc_001.py`)
+- **白话**：默认后台静默运行时，遇到需要人工点击的弹窗（如新绑定账号首次调用弹出的 `Allow / 始终允许` 审批卡片、人机验证或重新登录），以前浏览器可能留在最小化状态容易被漏看直到 `180s` 超时。现在一旦触发这类人工门控，程序会自动把对应账号的浏览器窗口恢复并弹出到屏幕最上层，并优先切到当前会话标签页，平时无人工操作时仍保持静默不抢焦点。
+- **技术细节**：
+  - **`worker_executor.py`**：在 `_make_worker_callbacks()` 的 `_on_human()` 回调中直接调用 `cdp_protocol.restore_chrome_window(ctx.port, preferred_url_substrings=...)`，按 `conversation_id` / `page_url` -> `/sorry/` -> `accounts.google.com` -> `gemini.google.com` 优先级恢复并置顶目标标签页窗口，异常仅记告警不中断任务上报；
+  - **`test_v0613_req_wc_001.py`**：新增 `test_12_on_human_pops_browser_window_to_front` 覆盖 `approval` 门控自动置顶与会话 ID 优先级契约。
+
+---
+
 ## [v0.6.13] - 2026-12-31
 
 ### 中英文未登录/验证码精准识别、触发词防交错损坏与零调用假阳性守卫 (`cdp_driver.py`, `worker_executor.py`, `test_v0613_req_wc_001.py`)
