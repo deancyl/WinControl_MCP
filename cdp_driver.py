@@ -155,10 +155,15 @@ def open_or_reuse_gemini_tab(
     )
 
 
+normalize_gemini_conversation_url = cdp_protocol.normalize_gemini_conversation_url
+
+
 def open_or_attach_conversation_tab(
     port: int,
     conversation_url: str,
     *,
+    authuser: int | None = None,
+    browser_mode: str = "",
     wait_ready_sec: float = 4.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -166,6 +171,8 @@ def open_or_attach_conversation_tab(
     return cdp_protocol.open_or_attach_conversation_tab(
         port,
         conversation_url,
+        authuser=authuser,
+        browser_mode=browser_mode,
         wait_ready_sec=wait_ready_sec,
         sleep_fn=sleep_fn,
         _http_get_json_fn=_http_get_json,
@@ -576,13 +583,27 @@ def _build_probe_js(sel: dict[str, list[str]] | None = None) -> str:
     stopBtnPoint = {{ x: sr.left + sr.width / 2, y: sr.top + sr.height / 2 }};
   }}
 
+  const hasLoginLink = Boolean(
+    document.querySelector("a[href*='accounts.google.com/ServiceLogin'], a[href*='accounts.google.com/v3/signin']")
+  );
+  const hasVisibleSignInBtn = !inputEl && Array.from(document.querySelectorAll("button, a[role='button'], a")).some((b) => {{
+    if (!isVisible(b)) return false;
+    const t = ((b.innerText || b.textContent || "") + "").replace(/\\s+/g, " ").trim();
+    const aria = (b.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
+    const re = /^(sign in|log in|sign in to google|登录|登入|立即登录|使用\\s*google\\s*账号登录)$/i;
+    return re.test(t) || re.test(aria);
+  }});
   const needsLogin =
     url.includes("accounts.google.com") ||
-    (lowerBody.includes("sign in") && !inputEl);
+    (!inputEl && (hasLoginLink || hasVisibleSignInBtn || lowerBody.includes("sign in")));
   const hasCaptcha =
+    url.includes("/sorry/") ||
     Boolean(document.querySelector("iframe[src*='recaptcha'], iframe[src*='signin/challenge'], #captcha-form")) ||
     lowerBody.includes("verify you are human") ||
-    lowerBody.includes("verify it's you");
+    lowerBody.includes("verify it's you") ||
+    lowerBody.includes("异常流量") ||
+    lowerBody.includes("unusual traffic") ||
+    lowerBody.includes("人机身份验证");
 
   // Detect active Allow/Deny approval cards or visible inline allow buttons
   let activeApprovalCard = false;
@@ -1506,6 +1527,106 @@ def _find_send_button_point(cdp: Any, selectors: dict[str, list[str]]) -> dict[s
     return pt if isinstance(pt, dict) else None
 
 
+def _get_editor_text(cdp: Any, selectors: dict[str, list[str]]) -> str | None:
+    """Return stripped editor text if JS returns a string, else None (mock-safe)."""
+    s_json = json.dumps(selectors["prompt_input"], ensure_ascii=False)
+    try:
+        res = cdp.eval_js(
+            f"""(() => {{
+  const sels = {s_json};
+  for (const q of sels) {{
+    const el = Array.from(document.querySelectorAll(q)).find(n => {{
+      const r = n.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }});
+    if (el) return ((el.innerText || el.textContent || "").replace(/\\u200b/g, ""));
+  }}
+  return null;
+}})()""",
+            await_promise=False,
+            timeout=3.0,
+        )
+        return res if isinstance(res, str) else None
+    except Exception:
+        return None
+
+
+def _collapse_caret_to_end(cdp: Any, selectors: dict[str, list[str]]) -> None:
+    """Focus the editor and collapse the selection caret strictly to the end."""
+    s_json = json.dumps(selectors["prompt_input"], ensure_ascii=False)
+    try:
+        cdp.eval_js(
+            f"""(() => {{
+  const sels = {s_json};
+  for (const q of sels) {{
+    const el = Array.from(document.querySelectorAll(q)).find(n => {{
+      const r = n.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }});
+    if (!el) continue;
+    el.focus();
+    const sel = window.getSelection();
+    if (sel) {{
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }}
+    return true;
+  }}
+  return false;
+}})()""",
+            await_promise=False,
+            timeout=3.0,
+        )
+    except Exception:
+        pass
+
+
+def _clear_editor_reliably(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Clear Quill/contenteditable editor reliably using DOM clear plus CDP Ctrl+A/Backspace fallback."""
+    pt = _focus_and_clear_editor(cdp, selectors)
+    rem = _get_editor_text(cdp, selectors)
+    if not (isinstance(rem, str) and rem.strip()):
+        return pt, rem
+
+    # Quill sometimes retains state across DOM mutations; use trusted CDP select-all + Backspace.
+    if hasattr(cdp, "press_key"):
+        try:
+            cdp.press_key("a", "KeyA", 65, modifiers=2)
+            cdp.press_key("Backspace", "Backspace", 8)
+            sleep_fn(0.12)
+        except TypeError:
+            pass
+        except Exception:
+            pass
+        rem = _get_editor_text(cdp, selectors)
+        if not (isinstance(rem, str) and rem.strip()):
+            return pt, rem
+
+        try:
+            cdp.press_key("a", "KeyA", 65, modifiers=2)
+            cdp.press_key("Delete", "Delete", 46)
+            cdp.eval_js(
+                "(() => { const el = document.querySelector(\"div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true'], div[role='textbox'][contenteditable='true']\"); if (el) { el.focus(); try { document.execCommand('selectAll', false); document.execCommand('delete', false); } catch (_) {} } })()",
+                await_promise=False,
+                timeout=3.0,
+            )
+            sleep_fn(0.12)
+        except TypeError:
+            pass
+        except Exception:
+            pass
+        rem = _get_editor_text(cdp, selectors)
+    return pt, rem
+
+
 def _insert_mention_and_prompt(
     cdp: Any,
     *,
@@ -1582,29 +1703,48 @@ def _insert_mention_and_prompt(
 
         # Attempt 2: two-beat '@' + pause + 'WinControl' (reliably triggers Connectors popup in Task & Chat)
         if not chip_confirmed:
-            pt2 = _focus_and_clear_editor(cdp, selectors)
-            if pt2:
-                _safe_focus_editor_click(pt2)
-                sleep_fn(0.15)
-            cdp.insert_text("@")
-            sleep_fn(0.35)
-            cdp.insert_text(mention_clean)
-            opt_deadline2 = time.time() + 2.4
-            while time.time() < opt_deadline2:
-                opt_pt = _find_mention_option(cdp, selectors, mention_clean)
-                if opt_pt:
-                    if _safe_click_mention_option(opt_pt):
-                        sleep_fn(0.35)
-                        chip_confirmed = True
-                    break
-                sleep_fn(0.25)
+            pt2, rem2 = _clear_editor_reliably(cdp, selectors, sleep_fn=sleep_fn)
+            if isinstance(rem2, str) and rem2.strip():
+                # Editor refused to clear (Quill retained text): avoid clicking at x+40 or double-inserting '@'
+                sys.stderr.write(
+                    f"[cdp_driver] WARN: editor not empty before mention retry (len={len(rem2.strip())}); skipping duplicate insert\n"
+                )
+                _collapse_caret_to_end(cdp, selectors)
+            else:
+                if pt2:
+                    _safe_focus_editor_click(pt2)
+                    sleep_fn(0.15)
+                cdp.insert_text("@")
+                sleep_fn(0.35)
+                cdp.insert_text(mention_clean)
+                opt_deadline2 = time.time() + 2.4
+                while time.time() < opt_deadline2:
+                    opt_pt = _find_mention_option(cdp, selectors, mention_clean)
+                    if opt_pt:
+                        if _safe_click_mention_option(opt_pt):
+                            sleep_fn(0.35)
+                            chip_confirmed = True
+                        break
+                    sleep_fn(0.25)
 
         if not chip_confirmed:
-            # Ensure editor stays focused and separate mention text from body
+            # Guard against interleaved duplicate @mention (e.g. '@Win@WinControl ... Control')
+            cur_txt = _get_editor_text(cdp, selectors)
+            m_low = mention_clean.lower()
+            if isinstance(cur_txt, str):
+                cur_low = cur_txt.lower()
+                if cur_low.count(f"@{m_low}") >= 2 or (cur_txt.count("@") >= 2 and m_low in cur_low):
+                    _, rem3 = _clear_editor_reliably(cdp, selectors, sleep_fn=sleep_fn)
+                    if not (isinstance(rem3, str) and rem3.strip()):
+                        cdp.insert_text(f"@{mention_clean}")
+                        sleep_fn(0.15)
+            # Collapse caret strictly to end before appending separator & body
+            _collapse_caret_to_end(cdp, selectors)
             cdp.insert_text(" ")
             sleep_fn(0.15)
         else:
-            # Verify chip/text exists and append leading space before body
+            # Verify chip/text exists, keep caret at end, and append leading space before body
+            _collapse_caret_to_end(cdp, selectors)
             cdp.insert_text(" ")
             sleep_fn(0.1)
 
@@ -1805,12 +1945,14 @@ def _wait_for_editor_ready(
         probe = cdp.eval_js(probe_js, await_promise=False, timeout=8.0) or {}
         if probe.get("needsLogin") or probe.get("hasCaptcha"):
             kind = "captcha" if probe.get("hasCaptcha") else "login"
+            err_cd = "captcha" if kind == "captcha" else "needs_login"
             if on_awaiting_human:
                 on_awaiting_human(kind, "Gemini Web 需要登录或完成人机验证", str(probe.get("url", "")))
             diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage=f"init_{kind}", diag_dir=diag_dir)
             return None, {
                 "status": "needs_human",
                 "exit_code": 4,
+                "error_code": err_cd,
                 "error": f"Gemini Web 需要人工处理 ({kind})",
                 "reply": "",
                 "resolved_model": "",
@@ -2253,6 +2395,73 @@ def _prepare_turn_session(
     return probe, mode_meta, image_tool_activated, image_tool_detail, (None if attach_ok else {"status": "_attach_failed"})
 
 
+def _retry_submit_once(
+    cdp: Any,
+    selectors: dict[str, list[str]],
+    *,
+    allow_foreground: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Best-effort single re-submit when text stays stuck in the editor after initial send."""
+    _enable_silent_background_focus(cdp)
+    if allow_foreground and hasattr(cdp, "ensure_window_visible"):
+        try:
+            cdp.ensure_window_visible(sleep_fn=sleep_fn)
+        except Exception:
+            pass
+    pt = _find_send_button_point(cdp, selectors)
+    if pt and not pt.get("disabled"):
+        try:
+            cdp.mouse_click(float(pt["x"]), float(pt["y"]))
+            return
+        except TimeoutError as exc:
+            sys.stderr.write(f"[cdp_driver] WARN: early resubmit mouse_click timed out: {exc}\n")
+    try:
+        overlay_open = bool(
+            cdp.eval_js(
+                "(() => Boolean(document.querySelector(\".cdk-overlay-pane [role='option'], .cdk-overlay-pane mat-option, [role='listbox'] [role='option']\")))()",
+                await_promise=False,
+                timeout=3.0,
+            )
+        )
+        if not overlay_open and hasattr(cdp, "press_key"):
+            cdp.eval_js(
+                "(() => { const el = document.querySelector(\"div.ql-editor[contenteditable='true'], rich-textarea [contenteditable='true']\"); if (el) el.focus(); })()",
+                await_promise=False,
+                timeout=3.0,
+            )
+            cdp.press_key("Enter", "Enter", 13)
+            return
+    except Exception:
+        pass
+    try:
+        send_sels_json = json.dumps(selectors["send_button"], ensure_ascii=False)
+        cdp.eval_js(
+            f"""(() => {{
+  const sels = {send_sels_json};
+  for (const q of sels) {{
+    for (const b of Array.from(document.querySelectorAll(q))) {{
+      const r = b.getBoundingClientRect();
+      const cs = getComputedStyle(b);
+      if (r.width <= 0 || r.height <= 0 || cs.display === 'none' || cs.visibility === 'hidden') continue;
+      if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+      try {{ b.dispatchEvent(new PointerEvent('pointerdown', {{bubbles: true, cancelable: true}})); }} catch (_) {{}}
+      try {{ b.dispatchEvent(new MouseEvent('mousedown', {{bubbles: true, cancelable: true}})); }} catch (_) {{}}
+      try {{ b.dispatchEvent(new PointerEvent('pointerup', {{bubbles: true, cancelable: true}})); }} catch (_) {{}}
+      try {{ b.dispatchEvent(new MouseEvent('mouseup', {{bubbles: true, cancelable: true}})); }} catch (_) {{}}
+      b.click();
+      return true;
+    }}
+  }}
+  return false;
+}})()""",
+            await_promise=False,
+            timeout=4.0,
+        )
+    except Exception:
+        pass
+
+
 def _submit_turn_prompt(
     cdp: Any,
     selectors: dict[str, list[str]],
@@ -2265,9 +2474,11 @@ def _submit_turn_prompt(
     resume_existing: bool,
     media_mode: bool,
     allow_foreground: bool = False,
+    require_mention_chip: bool = False,
     task_id: str,
     diag_dir: Path | None,
     on_conversation_url: Callable[[str], None] | None,
+    on_awaiting_human: Callable[[str, str, str], None] | None = None,
     sleep_fn: Callable[[float], None],
 ) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, Any] | None]:
     """Phase 2 of a Gemini Web turn: snapshot baselines, insert @mention + prompt, and verify submission."""
@@ -2305,6 +2516,33 @@ def _submit_turn_prompt(
         sleep_fn=sleep_fn,
     )
     if not ok_ins:
+        try:
+            st_chk = cdp.eval_js(probe_js, await_promise=False, timeout=5.0) or {}
+        except Exception:
+            st_chk = {}
+        if isinstance(st_chk, dict) and (st_chk.get("needsLogin") or st_chk.get("hasCaptcha")):
+            kind = "captcha" if st_chk.get("hasCaptcha") else "login"
+            err_cd = "captcha" if kind == "captcha" else "needs_login"
+            if on_awaiting_human:
+                on_awaiting_human(kind, "Gemini Web 需要登录或完成人机验证", str(st_chk.get("url", "")))
+            diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage=f"insert_{kind}", diag_dir=diag_dir)
+            return (
+                {},
+                baselines,
+                "",
+                {
+                    "status": "needs_human",
+                    "exit_code": 4,
+                    "error_code": err_cd,
+                    "error": f"Gemini Web 需要人工处理 ({kind})",
+                    "reply": "",
+                    "resolved_model": resolved_model,
+                    "resolved_ui_mode": resolved_ui_mode,
+                    "resolved_thinking_level": resolved_thinking_level,
+                    "ui_mode_fallback_reason": ui_mode_fallback_reason,
+                    "diag_path": diag_p,
+                },
+            )
         diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage="insert_failed", diag_dir=diag_dir)
         return (
             {},
@@ -2316,6 +2554,35 @@ def _submit_turn_prompt(
                 "error_code": "insert_failed",
                 "error": ins_err,
                 "reply": "",
+                "resolved_model": resolved_model,
+                "resolved_ui_mode": resolved_ui_mode,
+                "resolved_thinking_level": resolved_thinking_level,
+                "ui_mode_fallback_reason": ui_mode_fallback_reason,
+                "diag_path": diag_p,
+            },
+        )
+
+    baselines["mention_chip_confirmed"] = bool(chip_confirmed)
+    if require_mention_chip and (not media_mode) and (mention_app or "").strip() and not chip_confirmed:
+        _clear_editor_reliably(cdp, selectors, sleep_fn=sleep_fn)
+        diag_p = capture_dom_diagnostics(
+            cdp,
+            task_id=task_id,
+            stage="mcp_extension_not_mounted",
+            diag_dir=diag_dir,
+            extra={"mention_app": mention_app, "mention_chip_confirmed": False},
+        )
+        return (
+            {},
+            baselines,
+            "",
+            {
+                "status": "failed",
+                "exit_code": 1,
+                "error_code": "mcp_extension_not_mounted",
+                "error": f"账号未检测到 @{mention_app} 扩展/连接器挂载，已取消发送",
+                "reply": "",
+                "mention_chip_confirmed": False,
                 "resolved_model": resolved_model,
                 "resolved_ui_mode": resolved_ui_mode,
                 "resolved_thinking_level": resolved_thinking_level,
@@ -2397,9 +2664,11 @@ def _handle_turn_human_gate(
             on_awaiting_human(kind, msg, st_url)
     if (now - human_wait_started) >= human_grace_sec:
         diag_p = capture_dom_diagnostics(cdp, task_id=task_id, stage=f"human_{kind}_timeout", diag_dir=diag_dir)
+        err_cd = "captcha" if kind == "captcha" else ("needs_login" if kind == "login" else "approval_timeout")
         return human_wait_started, {
             "status": "needs_human",
             "exit_code": 4,
+            "error_code": err_cd,
             "error": f"等待人工确认 ({kind}) 超过宽限期 {int(human_grace_sec)}s",
             "reply": sanitize_gemini_dom_text(str(st.get("lastReply", ""))),
             "resolved_model": mode_meta["resolved_model"],
@@ -2574,9 +2843,11 @@ def _poll_turn_until_done(
     last_gw_sig: tuple[Any, ...] = (0.0, 0, False)
     last_gw_poll = 0.0
     early_checked = False
+    early_resubmit_at: float | None = None
     last_reply = ""
     stable_ticks = 0
     pending_first_st: dict[str, Any] | None = sub_st if isinstance(sub_st, dict) and sub_st else None
+    mention_chip_confirmed = baselines.get("mention_chip_confirmed")
 
     while time.time() < deadline:
         now = time.time()
@@ -2710,7 +2981,7 @@ def _poll_turn_until_done(
                 task_id=task_id, diag_dir=diag_dir, sleep_fn=sleep_fn,
             )
 
-        # Early 25s self-check if neither MCP nor DOM showed any sign of life
+        # Early 12s fast submit-stall probe if neither MCP nor DOM showed any sign of life
         if (
             not early_checked
             and early_check_sec > 0
@@ -2722,12 +2993,46 @@ def _poll_turn_until_done(
         ):
             early_checked = True
             if int(st.get("editorTextLen", 0) or 0) > 0:
-                pt = _find_send_button_point(cdp, selectors)
-                if pt and not pt.get("disabled"):
-                    cdp.mouse_click(float(pt["x"]), float(pt["y"]))
-                    last_progress_at = now
-                    sleep_fn(1.0)
-                    continue
+                _retry_submit_once(cdp, selectors, sleep_fn=sleep_fn)
+                early_resubmit_at = now
+                last_progress_at = now
+                sleep_fn(1.0)
+                continue
+
+        # Phase B: if text is still stuck in editor 5s after early resubmit, fast-fail so caller can cold-retry
+        if early_resubmit_at is not None and (now - early_resubmit_at) >= 5.0:
+            early_resubmit_at = None
+            if (
+                not is_gen
+                and resp_cnt <= baseline_count
+                and think_len == 0
+                and not last_gw_sig[2]
+                and int(st.get("editorTextLen", 0) or 0) > 0
+            ):
+                diag_p = capture_dom_diagnostics(
+                    cdp,
+                    task_id=task_id,
+                    stage="send_not_submitted",
+                    diag_dir=diag_dir,
+                    extra={
+                        "after_early_resubmit": True,
+                        "elapsed_sec": round(now - start_ts, 1),
+                    },
+                )
+                return {
+                    "status": "failed",
+                    "exit_code": 1,
+                    "error_code": "send_not_submitted",
+                    "error": "发送后快速探针确认原文仍滞留输入框且补点发送无效，已提前终止并触发自愈重试（未白等 idle_timeout）。",
+                    "reply": last_reply,
+                    "resolved_model": resolved_model,
+                    "resolved_ui_mode": resolved_ui_mode,
+                    "resolved_thinking_level": resolved_thinking_level,
+                    "ui_mode_fallback_reason": ui_mode_fallback_reason,
+                    "conversation_url": reported_conv_url,
+                    "diag_path": diag_p,
+                    "mention_chip_confirmed": mention_chip_confirmed,
+                }
 
         is_stale_baseline = bool(resume_existing and baseline_reply and cur_reply == baseline_reply and resp_cnt <= baseline_count)
         last_user_q = str(st.get("lastUserQuery", "") or "").strip()
@@ -2780,6 +3085,7 @@ def _poll_turn_until_done(
                         "resolved_thinking_level": resolved_thinking_level,
                         "ui_mode_fallback_reason": ui_mode_fallback_reason,
                         "conversation_url": reported_conv_url,
+                        **({"mention_chip_confirmed": bool(mention_chip_confirmed)} if mention_chip_confirmed is not None else {}),
                     },
                     mode_meta=mode_meta,
                     tool=tool,
@@ -2809,6 +3115,7 @@ def _poll_turn_until_done(
                             "resolved_thinking_level": resolved_thinking_level,
                             "ui_mode_fallback_reason": ui_mode_fallback_reason,
                             "conversation_url": reported_conv_url,
+                            **({"mention_chip_confirmed": bool(mention_chip_confirmed)} if mention_chip_confirmed is not None else {}),
                         },
                         mode_meta=mode_meta,
                         tool=tool,
@@ -2894,7 +3201,7 @@ def run_gemini_web_turn(
     attach_files: list[Path] | None = None,
     timeout_sec: float = 240.0,
     idle_timeout_sec: float = 90.0,
-    early_check_sec: float = 25.0,
+    early_check_sec: float = 12.0,
     chat_pending_stall_sec: float = 90.0,
     human_grace_sec: float = 120.0,
     poll_external_done: Callable[[], dict[str, Any] | None] | None = None,
@@ -2924,6 +3231,7 @@ def run_gemini_web_turn(
     strict_non_image_attach: bool = False,
     fallback_prompt_body: str = "",
     allow_foreground: bool = False,
+    require_mention_chip: bool = False,
     cdp_factory: Callable[[str], Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -2981,8 +3289,11 @@ def run_gemini_web_turn(
                 cdp, selectors, probe, probe_js, mode_meta,
                 prompt=effective_prompt, mention_app=mention_app, resume_existing=resume_existing,
                 media_mode=media_mode, allow_foreground=allow_foreground,
+                require_mention_chip=require_mention_chip,
                 task_id=task_id, diag_dir=diag_dir,
-                on_conversation_url=on_conversation_url, sleep_fn=sleep_fn,
+                on_conversation_url=on_conversation_url,
+                on_awaiting_human=on_awaiting_human,
+                sleep_fn=sleep_fn,
             )
         except TimeoutError as exc:
             return {
@@ -3063,10 +3374,12 @@ def harvest_gemini_conversation(
             if media_mode:
                 _collect_network_image_requests(cdp, net_reqs)
             if st.get("needsLogin") or st.get("hasCaptcha"):
+                err_cd = "captcha" if st.get("hasCaptcha") else "needs_login"
                 return {
                     "ok": False,
                     "status": "needs_human",
                     "exit_code": 4,
+                    "error_code": err_cd,
                     "error": "拾取会话页需要人工登录或验证",
                     "conversation_url": final_url,
                 }

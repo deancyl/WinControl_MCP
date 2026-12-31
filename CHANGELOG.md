@@ -4,6 +4,24 @@ All notable changes to **WinControl_MCP** are documented in this file.
 
 ---
 
+## [v0.6.13] - 2026-12-31
+
+### 中英文未登录/验证码精准识别、触发词防交错损坏与零调用假阳性守卫 (`cdp_driver.py`, `worker_executor.py`, `test_v0613_req_wc_001.py`)
+- **白话**：以前账号掉登录跳转到中文未登录 `/app` 页面时，程序会误报通用“无法定位输入框”（`rc=1`）导致外层脚本盲目重试；此外连续重试注入 `@WinControl` 时偶发文字交错损坏（变成 `@Win@WinControl ... Control`），并且当账号未挂载扩展、全程零工具调用时仍可能误返回 `ok: true`。本次修复后，掉登录和验证码会准确返回 `needs_human`（`exit_code=4`）与对应 `error_code`（`needs_login`/`captcha`），触发词注入前会可靠清空编辑器并折叠光标到末尾，零 MCP 调用的失败回复也会如实返回 `mcp_tool_unavailable` 失败态。
+- **技术细节**：
+  - **`cdp_driver.py`**：升级 `_build_probe_js()` 中英文 `needsLogin`（`登录`/`登入`/`立即登录`/`ServiceLogin`/`Sign in`）与 `hasCaptcha`（`/sorry/`、`异常流量`、`unusual traffic`、`人机身份验证`）；`_wait_for_editor_ready()`、`_submit_turn_prompt()`、`_handle_turn_human_gate()`、`harvest_gemini_conversation()` 统一回传 `error_code`（`needs_login` / `captcha` / `approval_timeout`），并在 `insert_failed` 分支补做登录/验证码复核；
+  - **`cdp_driver.py`**：新增 `_get_editor_text()`、`_collapse_caret_to_end()`、`_clear_editor_reliably()`（DOM 清空 + `Ctrl+A`/`Backspace`/`Delete` 回退），在 `_insert_mention_and_prompt()` 第 2 轮重试前若编辑器仍非空则禁止重复插入 `@mention`，并统一在正文插入前折叠光标至末尾；新增 `require_mention_chip` 参数在未检测到扩展 chip 时零发送中止并返回 `mcp_extension_not_mounted`；
+  - **`worker_executor.py`**：新增 `_snapshot_account_mcp_calls()` 计算单任务 `mcp_calls` 增量（隔离历史累计调用计数，不再阻断重试与故障转移）；新增 `_detect_mcp_tool_unavailable()` 与 `_apply_mcp_zero_call_guard()`，在 `mcp_duplex` 零调用且出现工具不可用/未挂载特征或未确认 chip / Task 零调用时强制转为 `failed` + `error_code="mcp_tool_unavailable"`。
+
+### `delegate` 双号自动故障转移、`harvest` 槽位路径对齐与 12s 快速提交探针 (`delegate_cli.py`, `worker_executor.py`, `cdp_protocol.py`, `cdp_driver.py`, `test_v0613_req_wc_001.py`)
+- **白话**：`delegate --account auto` 现在不仅在限流时会自动切到备用账号，在主账号遇到人机验证、掉登录或 MCP 扩展不可用（且确认零副作用）时也会自动尝试备用账号接力；如果备用账号没挂扩展会直接跳过并说明原因，绝不误发浪费额度。同时修复了 `harvest` 零额度拾取与续聊时可能拼错 `/u/0` 与 `/u/1`/`/u/2` 槽位路径的问题，并将“提示词填进输入框但没发出去”的检测时间从 240s 缩短到约 17s（12s 补点一次 + 5s 未发送即快退自愈）。
+- **技术细节**：
+  - **`delegate_cli.py` & `worker_executor.py`**：保留 `can_failover_after_rate_limit()` 兼容契约，新增 `can_failover_after_turn_failure()`（放行零副作用 `rate_limited`、`needs_human`/`captcha`/`needs_login`、`mcp_tool_unavailable`、`mcp_extension_not_mounted`，严禁对 `approval_timeout` 故障转移）；扩展 `select_failover_account()` 支持 `exclude_account_ids` 与 `skip_reasons`；`_maybe_failover_worker_account()` 支持多跳接力并在备用账号开启 `require_mention_chip=True`，所有备用账号均被跳过时保留主账号 `needs_human`（`exit_code=4`）并附带清晰跳过原因；
+  - **`cdp_protocol.py` & `cdp_driver.py` & `delegate_cli.py`**：新增 `normalize_gemini_conversation_url()` 对齐 `managed_profile` 真实槽位（存在 `/u/0/app` 且无配置槽位时归一到 `/u/0/app/<id>`）；`open_or_attach_conversation_tab()`、`cmd_harvest` 与续聊 `_open_tab` 统一透传 `authuser` 与 `browser_mode`；
+  - **`cdp_driver.py`**：新增 `_retry_submit_once()`，将 `early_check_sec` 默认值从 `25.0` 调优至 `12.0`，补点发送后 `5s` 仍滞留输入框且零进展时立刻返回 `error_code="send_not_submitted"` 触发上层冷开新标签页自愈。
+
+---
+
 ## [v0.6.12] - 2026-12-31
 
 ### 防风控降频节流、空闲热标签页 SPA 内复用与冗余重定向消除 (`cdp_protocol.py`, `cdp_driver.py`, `task_bus.py`, `server_internal_api.py`, `worker_executor.py`, `delegate_cli.py`, `qt_tab_settings.py`, `config.example.json`, `test_v0612_captcha_hygiene.py`)

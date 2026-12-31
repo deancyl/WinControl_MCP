@@ -1253,10 +1253,65 @@ def open_or_reuse_gemini_tab(
     return created
 
 
+def normalize_gemini_conversation_url(
+    conversation_url: str,
+    *,
+    authuser: int | None = None,
+    browser_mode: str = "",
+    targets: list[dict[str, Any]] | None = None,
+) -> str:
+    """Normalize a Gemini conversation URL to match the account's active authuser slot.
+
+    Mirrors `open_or_reuse_gemini_tab`'s managed_profile rule: when a dedicated
+    managed profile configured with `authuser > 0` actually runs on `/u/0/` tabs
+    only, rewrite the URL to `/u/0/app/<conv_id>` so zero-quota harvest and resume
+    do not hit the wrong Google account slot.
+    """
+    raw = (conversation_url or "").strip()
+    if not raw or "gemini.google.com" not in raw.lower():
+        return raw
+    conv_id = extract_conversation_id(raw)
+    if not conv_id:
+        return raw
+
+    if browser_mode == "managed_profile":
+        if authuser is None or int(authuser) == 0:
+            return f"https://gemini.google.com/u/0/app/{conv_id}"
+        slot = int(authuser)
+        if isinstance(targets, list) and targets:
+            has_u0 = any(
+                isinstance(t, dict)
+                and t.get("type") == "page"
+                and (
+                    "gemini.google.com/u/0/app" in str(t.get("url") or "").lower()
+                    or (
+                        is_blank_gemini_home(str(t.get("url") or ""))
+                        and "/u/" not in str(t.get("url") or "").lower()
+                    )
+                )
+                for t in targets
+            )
+            has_cfg_slot = any(
+                isinstance(t, dict)
+                and t.get("type") == "page"
+                and f"gemini.google.com/u/{slot}/" in str(t.get("url") or "").lower()
+                for t in targets
+            )
+            if has_u0 and not has_cfg_slot:
+                return f"https://gemini.google.com/u/0/app/{conv_id}"
+        return f"https://gemini.google.com/u/{slot}/app/{conv_id}"
+
+    if authuser is not None and int(authuser) >= 0:
+        return f"https://gemini.google.com/u/{int(authuser)}/app/{conv_id}"
+    return raw
+
+
 def open_or_attach_conversation_tab(
     port: int,
     conversation_url: str,
     *,
+    authuser: int | None = None,
+    browser_mode: str = "",
     wait_ready_sec: float = 4.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     _http_get_json_fn: Callable[..., Any] | None = None,
@@ -1267,21 +1322,35 @@ def open_or_attach_conversation_tab(
     put_json = _http_put_json_fn or _http_put_json
     target_id = extract_conversation_id(conversation_url)
     targets = get_json(f"http://127.0.0.1:{int(port)}/json/list", timeout=4.0)
+    effective_url = normalize_gemini_conversation_url(
+        conversation_url,
+        authuser=authuser,
+        browser_mode=browser_mode,
+        targets=targets if isinstance(targets, list) else None,
+    )
+    expected_slot_match = re.search(r"/u/(\d+)/app/", effective_url)
+    expected_slot = f"/u/{expected_slot_match.group(1)}/" if expected_slot_match else ""
     if isinstance(targets, list) and target_id:
+        fallback_tab: dict[str, Any] | None = None
         for t in targets:
             u = str(t.get("url", ""))
             if t.get("type") == "page" and target_id in u and t.get("webSocketDebuggerUrl"):
-                return t
+                if expected_slot and expected_slot in u:
+                    return t
+                if fallback_tab is None:
+                    fallback_tab = t
+        if fallback_tab is not None:
+            return fallback_tab
     created = create_tab_in_background(
         port,
-        conversation_url,
+        effective_url,
         background=True,
         timeout=5.0,
         _http_get_json_fn=get_json,
         _http_put_json_fn=put_json,
     )
     if not isinstance(created, dict) or not created.get("webSocketDebuggerUrl"):
-        raise RuntimeError(f"无法在 CDP:{port} 打开会话页进行拾取: {conversation_url}")
+        raise RuntimeError(f"无法在 CDP:{port} 打开会话页进行拾取: {effective_url}")
     if target_id and wait_ready_sec > 0:
         deadline = time.time() + float(wait_ready_sec)
         tab_id = str(created.get("id", "") or "")

@@ -777,6 +777,35 @@ def can_failover_after_rate_limit(
     return True
 
 
+def can_failover_after_turn_failure(
+    *,
+    requested_account: str,
+    is_resume: bool,
+    already_failed_over: bool,
+    turn: dict[str, Any],
+    gateway_tool_calls: int = 0,
+    task_started: bool = False,
+) -> bool:
+    """Allow cross-account failover on zero-side-effect rate_limited, captcha/needs_login, or MCP extension unavailable."""
+    if str(requested_account or "auto").strip().lower() not in ("", "auto"):
+        return False
+    if is_resume or already_failed_over:
+        return False
+    if bool(turn.get("external_closed")) or bool(turn.get("images")):
+        return False
+    if int(gateway_tool_calls or 0) > 0 or bool(task_started):
+        return False
+    status = str(turn.get("status") or "").strip().lower()
+    err_cd = str(turn.get("error_code") or "").strip().lower()
+    if status == "rate_limited":
+        return True
+    if status == "needs_human" and err_cd in ("", "captcha", "needs_login"):
+        return True
+    if status == "failed" and err_cd in ("mcp_tool_unavailable", "mcp_extension_not_mounted"):
+        return True
+    return False
+
+
 def select_failover_account(
     cfg: dict[str, Any],
     *,
@@ -784,28 +813,39 @@ def select_failover_account(
     exec_mode: str,
     cooldowns: dict[str, Any],
     tunnel_online: bool,
+    exclude_account_ids: set[str] | None = None,
+    skip_reasons: list[dict[str, str]] | None = None,
 ) -> dict[str, Any] | None:
-    """Pick one healthy backup account (excluding failed_account_id) matching exec_mode readiness."""
+    """Pick one healthy backup account (excluding failed/excluded IDs) matching exec_mode readiness."""
     accounts = get_accounts(cfg)
     public_url = str(cfg.get("public_url", "") or "").strip()
-    failed_low = str(failed_account_id or "").strip().lower()
+    excluded_low = {str(failed_account_id or "").strip().lower()}
+    if exclude_account_ids:
+        excluded_low.update(str(x or "").strip().lower() for x in exclude_account_ids if str(x or "").strip())
 
     for a in accounts:
         aid = str(a.get("id", "default") or "default")
-        if aid.strip().lower() == failed_low:
+        if aid.strip().lower() in excluded_low:
             continue
         if exec_mode == "image_gen":
-            if get_account_image_cooldown(cooldowns, aid) == 0:
+            img_cd = get_account_image_cooldown(cooldowns, aid)
+            if img_cd == 0:
                 return a
+            if skip_reasons is not None:
+                skip_reasons.append({"account_id": aid, "reason": f"cooldown:{img_cd}s"})
             continue
         g_rem, c_rem, t_rem = get_account_mode_cooldowns(cooldowns, aid)
         eff_cd = min(c_rem, t_rem) if g_rem == 0 else g_rem
         if eff_cd > 0:
+            if skip_reasons is not None:
+                skip_reasons.append({"account_id": aid, "reason": f"cooldown:{eff_cd}s"})
             continue
         if exec_mode == "mcp_duplex":
             rd = cdp_driver.probe_account_readiness(a, tunnel_online=tunnel_online, public_url=public_url)
             if rd.get("mcp_ready"):
                 return a
+            if skip_reasons is not None:
+                skip_reasons.append({"account_id": aid, "reason": str(rd.get("downgrade_reason") or "mcp_not_ready")})
         else:
             return a
     return None
@@ -1441,7 +1481,12 @@ def cmd_harvest(args: argparse.Namespace) -> int:
             expected_project_url=conv_url,
         )
     else:
-        tab = cdp_driver.open_or_attach_conversation_tab(port, conv_url)
+        tab = cdp_driver.open_or_attach_conversation_tab(
+            port,
+            conv_url,
+            authuser=acc.get("authuser"),
+            browser_mode=str(acc.get("browser_mode", "managed_profile") or "managed_profile"),
+        )
         hv = cdp_driver.harvest_gemini_conversation(
             ws_url=str(tab["webSocketDebuggerUrl"]),
             nonce=str(task.get("nonce", "") or ""),

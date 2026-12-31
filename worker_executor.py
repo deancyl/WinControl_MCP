@@ -8,6 +8,7 @@ symbols are resolved dynamically via `_cli()` to preserve 100% test compatibilit
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 import uuid
@@ -61,6 +62,8 @@ class _WorkerRuntime:
     allow_warm_reuse: bool = False
     reused_warm_tab: bool = False
     human_captcha_cooldown_sec: int = 300
+    initial_account_mcp_calls: int = 0
+    require_mention_chip: bool = False
     resume_conv_url: str = ""
     resume_exp_cid: str = ""
     image_engine_policy: str = "flow_first"
@@ -339,6 +342,111 @@ def _acquire_isolated_tab(
     )
 
 
+_MCP_UNAVAILABLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"状态\s*[:：]\s*failed", re.IGNORECASE),
+    re.compile(r"工具不可用"),
+    re.compile(r"未挂载\s*wincontrol", re.IGNORECASE),
+    re.compile(r"未检测到\s*wincontrol\s*工具", re.IGNORECASE),
+    re.compile(r"缺少\s*win_get_pending_task", re.IGNORECASE),
+    re.compile(r"win_get_pending_task.{0,24}(不可用|不存在|无法调用|missing|unavailable)", re.IGNORECASE),
+    re.compile(r"win_report_task_done.{0,24}(不可用|不存在|无法调用|missing|unavailable)", re.IGNORECASE),
+    re.compile(r"wincontrol.{0,24}(未启用|未连接|未挂载|不可用|not\s+(?:available|connected|enabled|mounted)|unavailable)", re.IGNORECASE),
+)
+
+
+def _snapshot_account_mcp_calls(gw: Any, acc: dict[str, Any], acc_id: str) -> int:
+    """Read cumulative MCP gateway tool_calls for an account so per-task delta can be computed."""
+    list_fn = getattr(gw, "list_clients", None)
+    if not callable(list_fn):
+        return 0
+    try:
+        ok_c, csnap = list_fn()
+    except Exception:
+        return 0
+    if not ok_c or not isinstance(csnap, dict):
+        return 0
+    acc_lbl = str((acc or {}).get("label", "") or "").strip().lower()
+    cur_id = str(acc_id or "").strip().lower()
+    total_calls = 0
+    for b in (csnap.get("accounts") or []):
+        if not isinstance(b, dict) or b.get("is_local"):
+            continue
+        b_raw = str(b.get("raw_account", "") or "").strip().lower()
+        b_name = str(b.get("account_name", "") or "").strip().lower()
+        if b_raw in (cur_id, acc_lbl) or b_name in (cur_id, acc_lbl):
+            total_calls += int(b.get("tool_calls", 0) or 0)
+    return total_calls
+
+
+def _detect_mcp_tool_unavailable(
+    turn: dict[str, Any],
+    *,
+    exec_mode: str,
+    task_started: bool,
+    task_mcp_calls: int,
+    is_resume: bool,
+) -> tuple[bool, str]:
+    """Reject false-positive completed mcp_duplex turns when zero gateway calls occurred."""
+    if exec_mode != "mcp_duplex":
+        return False, ""
+    if str(turn.get("status") or "") != "completed":
+        return False, ""
+    if bool(turn.get("external_closed")):
+        return False, ""
+    if bool(task_started) or int(task_mcp_calls or 0) > 0:
+        return False, ""
+
+    combined = f"{turn.get('reply') or ''}\n{turn.get('raw_reply') or ''}"
+    for pat in _MCP_UNAVAILABLE_PATTERNS:
+        if pat.search(combined):
+            return True, f"reply_marker:{pat.pattern[:32]}"
+    if turn.get("mention_chip_confirmed") is False:
+        return True, "mention_chip_not_confirmed"
+    if (
+        str(turn.get("resolved_ui_mode") or "").strip().lower() == "task"
+        and not is_resume
+        and bool(turn.get("conversation_url"))
+    ):
+        return True, "task_turn_zero_mcp_calls"
+    return False, ""
+
+
+def _apply_mcp_zero_call_guard(
+    ctx: _WorkerRuntime,
+    turn: dict[str, Any],
+    cbs: dict[str, Callable[..., Any]] | None = None,
+) -> dict[str, Any]:
+    """Convert false-positive completed mcp_duplex turns with zero MCP calls into explicit failure."""
+    if ctx.exec_mode != "mcp_duplex" or str(turn.get("status") or "") != "completed" or bool(turn.get("external_closed")):
+        return turn
+    task_calls = int(ctx.live_prog.get("mcp_calls", 0) or 0)
+    task_started = bool(ctx.live_prog.get("task_started", False))
+    if cbs and callable(cbs.get("poll_gateway_progress")) and task_calls == 0 and not task_started:
+        try:
+            _, polled_calls, polled_started = cbs["poll_gateway_progress"]()
+            task_calls = max(task_calls, int(polled_calls or 0))
+            task_started = task_started or bool(polled_started)
+        except Exception:
+            pass
+    bad, reason = _detect_mcp_tool_unavailable(
+        turn,
+        exec_mode=ctx.exec_mode,
+        task_started=task_started,
+        task_mcp_calls=task_calls,
+        is_resume=ctx.is_resume_turn,
+    )
+    if not bad:
+        return turn
+    out = dict(turn)
+    out.update({
+        "status": "failed",
+        "exit_code": 1,
+        "error_code": "mcp_tool_unavailable",
+        "error": f"MCP 双向模式执行失败（零网关调用，{reason}）：当前账号可能未挂载 @WinControl 扩展或工具不可用。",
+    })
+    return out
+
+
 def _make_worker_callbacks(
     ctx: _WorkerRuntime,
     task: dict[str, Any],
@@ -447,8 +555,10 @@ def _make_worker_callbacks(
                     total_calls += int(b.get("tool_calls", 0) or 0)
                     if b.get("current_calls"):
                         last_act = max(last_act, time.time())
-        ctx.live_prog["mcp_calls"] = total_calls
-        return (round(last_act, 1), total_calls, started)
+        task_calls = max(0, total_calls - int(ctx.initial_account_mcp_calls or 0))
+        ctx.live_prog["mcp_calls"] = task_calls
+        ctx.live_prog["task_started"] = started
+        return (round(last_act, 1), task_calls, started)
 
     def _open_tab(force_new: bool) -> dict[str, Any]:
         if ctx.is_resume_turn:
@@ -456,7 +566,12 @@ def _make_worker_callbacks(
             return _acquire_isolated_tab(
                 ctx,
                 gw,
-                lambda _fn: _cli().cdp_driver.open_or_attach_conversation_tab(ctx.port, ctx.resume_conv_url),
+                lambda _fn: _cli().cdp_driver.open_or_attach_conversation_tab(
+                    ctx.port,
+                    ctx.resume_conv_url,
+                    authuser=ctx.authuser,
+                    browser_mode=ctx.bmode,
+                ),
                 is_resume=True,
                 force_new=force_new,
             )
@@ -549,6 +664,7 @@ def _make_worker_callbacks(
             strict_non_image_attach=ctx.strict_non_image_attach,
             fallback_prompt_body=ctx.prompt_txt_fallback_body,
             allow_foreground=bool(ctx.show_browser),
+            **({"require_mention_chip": True} if ctx.require_mention_chip else {}),
         )
 
     return {
@@ -574,88 +690,170 @@ def _maybe_failover_worker_account(
     emit_notice: Callable[[str], None],
     stderr_fn: Callable[[str], None],
 ) -> dict[str, Any]:
-    """Bounded single-hop cross-account failover when rate-limited with zero side effects."""
+    """Bounded cross-account failover for zero-side-effect rate_limited, captcha/needs_login, or MCP-unavailable turns."""
     req_acc_name = str(task.get("account_id", "auto") or "auto")
-    gw_calls_for_failover = int(ctx.live_prog.get("mcp_calls", 0) or 0)
-    if ctx.exec_mode == "mcp_duplex" and turn.get("status") == "rate_limited" and gw_calls_for_failover == 0:
-        try:
-            _, polled_calls, started_flag = cbs["poll_gateway_progress"]()
-            gw_calls_for_failover = max(gw_calls_for_failover, int(polled_calls or 0))
-            if started_flag:
-                gw_calls_for_failover = max(gw_calls_for_failover, 1)
-        except Exception:
-            gw_calls_for_failover = 1
+    primary_turn = dict(turn)
+    primary_status = str(primary_turn.get("status") or "").strip().lower()
+    primary_err_cd = str(primary_turn.get("error_code") or "").strip().lower()
 
-    if not _cli().can_failover_after_rate_limit(
+    gw_calls_for_failover = int(ctx.live_prog.get("mcp_calls", 0) or 0)
+    task_started_for_failover = bool(ctx.live_prog.get("task_started", False))
+    if ctx.exec_mode == "mcp_duplex" and gw_calls_for_failover == 0 and not task_started_for_failover:
+        if primary_status in ("rate_limited", "needs_human") or (
+            primary_status == "failed" and primary_err_cd in ("mcp_tool_unavailable", "mcp_extension_not_mounted")
+        ):
+            try:
+                _, polled_calls, started_flag = cbs["poll_gateway_progress"]()
+                gw_calls_for_failover = max(gw_calls_for_failover, int(polled_calls or 0))
+                task_started_for_failover = task_started_for_failover or bool(started_flag)
+            except Exception:
+                gw_calls_for_failover = 1
+
+    if not _cli().can_failover_after_turn_failure(
         requested_account=req_acc_name,
         is_resume=ctx.is_resume_turn,
         already_failed_over=False,
-        turn=turn,
+        turn=primary_turn,
         gateway_tool_calls=gw_calls_for_failover,
+        task_started=task_started_for_failover,
     ):
         return turn
 
-    alt_acc = _cli().select_failover_account(
-        cfg,
-        failed_account_id=ctx.acc_id,
-        exec_mode=ctx.exec_mode,
-        cooldowns=gw.list_cooldowns(),
-        tunnel_online=tunnel_ok,
-    )
-    if alt_acc is None:
-        return turn
+    tried_accounts: set[str] = {ctx.acc_id}
+    skip_reasons: list[dict[str, str]] = []
+    accounts_all = _cli().get_accounts(cfg)
+    max_hops = max(1, len(accounts_all) - 1) if isinstance(accounts_all, list) and accounts_all else 1
+    current_turn = primary_turn
+    failed_over_any = False
 
-    prev_acc_id = ctx.acc_id
-    dcfg_fo = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
-    alt_acc_id = str(alt_acc.get("id", "default"))
-    acquire_fn = getattr(gw, "acquire_slot", None)
-    if callable(acquire_fn):
-        max_c_fo = max(1, int(dcfg_fo.get("max_concurrent_per_account", _cli().task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT) or _cli().task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT))
-        ok_slot_fo, slot_fo = acquire_fn(ctx.task_id, alt_acc_id, max_concurrent=max_c_fo, wait_timeout_sec=0.0)
-        if not ok_slot_fo and isinstance(slot_fo, dict) and slot_fo.get("error_code") == "account_concurrency_limit":
-            emit_notice(f"备用账号 {alt_acc_id} 已达并发上限 ({slot_fo.get('active_count')}/{slot_fo.get('max_concurrent')})，跳过切换。")
-            return turn
-    ok_alt_ch, alt_ch_msg = _cli()._ensure_account_chrome(gw, alt_acc, chrome_path=chrome_path, visible=False)
-    if not ok_alt_ch:
-        emit_notice(f"备用账号 {alt_acc.get('id', '')} 浏览器未就绪，跳过切换：{alt_ch_msg}")
-        return turn
+    def _cooldown_failed_account(acc_id_cd: str, t_fail: dict[str, Any]) -> None:
+        st_cd = str(t_fail.get("status") or "").strip().lower()
+        ec_cd = str(t_fail.get("error_code") or "").strip().lower()
+        if st_cd == "needs_human":
+            h_cd = max(0, int(getattr(ctx, "human_captcha_cooldown_sec", 300) or 0))
+            if h_cd > 0:
+                try:
+                    gw.set_cooldown(f"account:{acc_id_cd}", h_cd, ec_cd or "needs_human")
+                except Exception:
+                    pass
+        elif ec_cd == "mcp_extension_not_mounted":
+            try:
+                gw.set_cooldown(f"account:{acc_id_cd}", 180, "mcp_extension_not_mounted")
+            except Exception:
+                pass
+        elif ec_cd == "mcp_tool_unavailable":
+            try:
+                gw.set_cooldown(f"account:{acc_id_cd}", 120, "mcp_tool_unavailable")
+            except Exception:
+                pass
 
-    ctx.acc = alt_acc
-    ctx.acc_id = alt_acc_id
-    ctx.port = int(alt_acc.get("cdp_port", 9222) or 9222)
-    ctx.authuser = alt_acc.get("authuser")
-    ctx.bmode = str(alt_acc.get("browser_mode", "managed_profile") or "managed_profile")
-    if ctx.exec_mode == "mcp_duplex":
-        ctx.mention_app = str(alt_acc.get("app_mention", "WinControl") or "WinControl").lstrip("@")
-    ctx.strategy = _cli().resolve_web_session_strategy(
-        cfg,
-        ctx.acc,
-        task,
-        ctx.exec_mode,
-        cooldowns=gw.list_cooldowns(),
-        explicit_max_wait=getattr(args, "max_wait_sec", None),
-        explicit_idle_timeout=getattr(args, "idle_timeout_sec", None),
-    )
-    if ctx.exec_mode == "image_gen":
-        gw.media_guard("start", account_id=ctx.acc_id)
-    gw.update_task({"task_id": ctx.task_id, "resolved_account": ctx.acc_id})
-    emit_notice(f"账号 {prev_acc_id} 触发限流（已确认零副作用），自动切换备用账号 {ctx.acc_id} 接力执行。")
-    stderr_fn(f"account_failover task={ctx.task_id} from={prev_acc_id} to={ctx.acc_id} mode={ctx.exec_mode}")
-    turn = _cli()._run_turn_with_self_heal(
-        acc_id=ctx.acc_id,
-        strategy=ctx.strategy,
-        model_cands=model_cands,
-        open_tab_fn=cbs["open_tab"],
-        run_turn_fn=cbs["run_one_turn"],
-        set_cooldown_fn=lambda k, sec, r: gw.set_cooldown(k, sec, r),
-        notice_fn=emit_notice,
-        is_resume=ctx.is_resume_turn,
-        cooldown_channel="image" if ctx.exec_mode == "image_gen" else "",
-        can_retry_send_not_submitted_fn=cbs["can_retry_send"],
-        close_tab_fn=lambda tb: (_cli().cdp_protocol._default_close_tab_http(ctx.port, str(tb.get("id") or "")) if tb.get("id") else None),
-    )
-    turn["account_failover_from"] = prev_acc_id
-    return turn
+    for _hop in range(max_hops):
+        alt_acc = _cli().select_failover_account(
+            cfg,
+            failed_account_id=ctx.acc_id,
+            exec_mode=ctx.exec_mode,
+            cooldowns=gw.list_cooldowns(),
+            tunnel_online=tunnel_ok,
+            exclude_account_ids=tried_accounts,
+            skip_reasons=skip_reasons,
+        )
+        if alt_acc is None:
+            break
+
+        prev_acc_id = ctx.acc_id
+        dcfg_fo = cfg.get("delegate") if isinstance(cfg.get("delegate"), dict) else {}
+        alt_acc_id = str(alt_acc.get("id", "default"))
+        tried_accounts.add(alt_acc_id)
+
+        acquire_fn = getattr(gw, "acquire_slot", None)
+        if callable(acquire_fn):
+            max_c_fo = max(1, int(dcfg_fo.get("max_concurrent_per_account", _cli().task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT) or _cli().task_bus.DEFAULT_MAX_CONCURRENT_PER_ACCOUNT))
+            ok_slot_fo, slot_fo = acquire_fn(ctx.task_id, alt_acc_id, max_concurrent=max_c_fo, wait_timeout_sec=0.0)
+            if not ok_slot_fo and isinstance(slot_fo, dict) and slot_fo.get("error_code") == "account_concurrency_limit":
+                msg_sk = f"备用账号 {alt_acc_id} 已达并发上限 ({slot_fo.get('active_count')}/{slot_fo.get('max_concurrent')})，跳过切换。"
+                emit_notice(msg_sk)
+                skip_reasons.append({"account_id": alt_acc_id, "reason": "account_concurrency_limit"})
+                continue
+
+        ok_alt_ch, alt_ch_msg = _cli()._ensure_account_chrome(gw, alt_acc, chrome_path=chrome_path, visible=False)
+        if not ok_alt_ch:
+            emit_notice(f"备用账号 {alt_acc_id} 浏览器未就绪，跳过切换：{alt_ch_msg}")
+            skip_reasons.append({"account_id": alt_acc_id, "reason": "chrome_not_ready"})
+            continue
+
+        _cooldown_failed_account(prev_acc_id, current_turn)
+        failed_over_any = True
+        ctx.acc = alt_acc
+        ctx.acc_id = alt_acc_id
+        ctx.port = int(alt_acc.get("cdp_port", 9222) or 9222)
+        ctx.authuser = alt_acc.get("authuser")
+        ctx.bmode = str(alt_acc.get("browser_mode", "managed_profile") or "managed_profile")
+        if ctx.exec_mode == "mcp_duplex":
+            ctx.mention_app = str(alt_acc.get("app_mention", "WinControl") or "WinControl").lstrip("@")
+            ctx.require_mention_chip = True
+        ctx.initial_account_mcp_calls = _snapshot_account_mcp_calls(gw, ctx.acc, ctx.acc_id)
+        ctx.live_prog["mcp_calls"] = 0
+        ctx.live_prog["task_started"] = False
+        ctx.strategy = _cli().resolve_web_session_strategy(
+            cfg,
+            ctx.acc,
+            task,
+            ctx.exec_mode,
+            cooldowns=gw.list_cooldowns(),
+            explicit_max_wait=getattr(args, "max_wait_sec", None),
+            explicit_idle_timeout=getattr(args, "idle_timeout_sec", None),
+        )
+        if ctx.exec_mode == "image_gen":
+            gw.media_guard("start", account_id=ctx.acc_id)
+        gw.update_task({"task_id": ctx.task_id, "resolved_account": ctx.acc_id})
+        fail_reason_lbl = primary_err_cd or primary_status
+        emit_notice(f"账号 {prev_acc_id} 触发 {fail_reason_lbl}（已确认零副作用），自动切换备用账号 {ctx.acc_id} 接力执行。")
+        stderr_fn(f"account_failover task={ctx.task_id} from={prev_acc_id} to={ctx.acc_id} mode={ctx.exec_mode} reason={fail_reason_lbl}")
+
+        current_turn = _cli()._run_turn_with_self_heal(
+            acc_id=ctx.acc_id,
+            strategy=ctx.strategy,
+            model_cands=model_cands,
+            open_tab_fn=cbs["open_tab"],
+            run_turn_fn=cbs["run_one_turn"],
+            set_cooldown_fn=lambda k, sec, r: gw.set_cooldown(k, sec, r),
+            notice_fn=emit_notice,
+            is_resume=ctx.is_resume_turn,
+            cooldown_channel="image" if ctx.exec_mode == "image_gen" else "",
+            can_retry_send_not_submitted_fn=cbs["can_retry_send"],
+            close_tab_fn=lambda tb: (_cli().cdp_protocol._default_close_tab_http(ctx.port, str(tb.get("id") or "")) if tb.get("id") else None),
+        )
+        current_turn = _apply_mcp_zero_call_guard(ctx, current_turn, cbs)
+        current_turn["account_failover_from"] = prev_acc_id
+        if current_turn.get("status") == "completed":
+            return current_turn
+
+        alt_err_cd = str(current_turn.get("error_code") or "").strip().lower()
+        alt_status = str(current_turn.get("status") or "").strip().lower()
+        if alt_err_cd in ("mcp_extension_not_mounted", "mcp_tool_unavailable"):
+            skip_reasons.append({"account_id": alt_acc_id, "reason": alt_err_cd})
+            emit_notice(f"备用账号 {alt_acc_id} 未能接力（{alt_err_cd}），继续检查其他候选账号。")
+            continue
+        if alt_status == "needs_human" and alt_err_cd in ("", "captcha", "needs_login"):
+            skip_reasons.append({"account_id": alt_acc_id, "reason": alt_err_cd or "needs_human"})
+            continue
+        break
+
+    if skip_reasons:
+        # Preserve primary needs_human (exit_code=4) when backup was only skipped for missing MCP extension / readiness
+        if primary_status == "needs_human" and (
+            not failed_over_any
+            or str(current_turn.get("error_code") or "").strip().lower() in ("mcp_extension_not_mounted", "mcp_tool_unavailable")
+        ):
+            out = dict(primary_turn)
+        else:
+            out = dict(current_turn)
+        out["failover_skipped"] = skip_reasons
+        reason_txt = "；".join(f"{r['account_id']}: {r['reason']}" for r in skip_reasons)
+        base_err = str(out.get("error") or "").strip()
+        out["error"] = f"{base_err}（备用账号已跳过：{reason_txt}）" if base_err else f"备用账号已跳过：{reason_txt}"
+        return out
+    return current_turn
 
 
 def _handle_rate_limited_turn(
@@ -1410,6 +1608,18 @@ def _finalize_non_image_turn(
         })
         ctx.wt_info = None
 
+    turn = _apply_mcp_zero_call_guard(ctx, turn)
+    if turn.get("status") != "completed":
+        err_rc = int(turn.get("exit_code") or 1)
+        gw.report_done({
+            "task_id": ctx.task_id,
+            "status": "failed",
+            "error_code": str(turn.get("error_code") or "mcp_tool_unavailable"),
+            "error": str(turn.get("error") or "MCP 双向模式执行失败"),
+            "exit_code": err_rc,
+        })
+        return err_rc
+
     if not turn.get("external_closed"):
         done_payload: dict[str, Any] = {
             "task_id": ctx.task_id,
@@ -1696,6 +1906,7 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             return early_rc
 
         model_cands = list(task.get("model_candidates") or dcfg.get("default_model_candidates") or _cli().DEFAULT_MODEL_CANDIDATES)
+        ctx.initial_account_mcp_calls = _snapshot_account_mcp_calls(gw, ctx.acc, ctx.acc_id) if exec_mode == "mcp_duplex" else 0
         cbs = _make_worker_callbacks(ctx, task, gw, human_grace_sec, _stderr_progress)
 
         fallback_reason = ""
@@ -1717,6 +1928,7 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
                 can_retry_send_not_submitted_fn=cbs["can_retry_send"],
                 close_tab_fn=lambda tb: (_cli().cdp_protocol._default_close_tab_http(ctx.port, str(tb.get("id") or "")) if tb.get("id") else None),
             )
+            turn = _apply_mcp_zero_call_guard(ctx, turn, cbs)
             turn = _maybe_failover_worker_account(
                 ctx, cfg, task, args, gw, turn,
                 tunnel_ok=tunnel_ok, chrome_path=chrome_path, model_cands=model_cands,
@@ -1752,10 +1964,16 @@ def _execute_worker_task(args: argparse.Namespace, task_id: str, cfg: dict[str, 
             human_cd = max(0, int(getattr(ctx, "human_captcha_cooldown_sec", 300) or 0))
             if human_cd > 0:
                 try:
-                    gw.set_cooldown(f"account:{ctx.acc_id}", human_cd, "needs_human")
+                    gw.set_cooldown(f"account:{ctx.acc_id}", human_cd, str(turn.get("error_code") or "needs_human"))
                 except Exception:
                     pass
-            gw.report_done({"task_id": task_id, "status": "needs_human", "error": turn.get("error", ""), "exit_code": 4})
+            gw.report_done({
+                "task_id": task_id,
+                "status": "needs_human",
+                "error_code": str(turn.get("error_code") or "needs_human"),
+                "error": turn.get("error", ""),
+                "exit_code": 4,
+            })
             return 4
         if turn.get("status") != "completed":
             if exec_mode == "image_gen" and turn.get("soft_refusal"):
